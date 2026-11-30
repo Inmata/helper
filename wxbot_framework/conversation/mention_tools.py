@@ -219,11 +219,17 @@ def _error_note(error, tool):
 
 
 def _within(work, timeout, stopped=None):
-    """在单独线程里执行 ``work``，最多等 ``timeout`` 秒；超时抛 ``TimeoutError``，迟到的结果丢弃。"""
+    """在单独线程执行工具，等待指定时限或插件停止。"""
     from contextvars import copy_context
+    from ..integrations.deadline_http import HTTP_CANCEL
     from ..integrations.reply_budget import remaining
-    timeout = remaining(timeout)
     context = copy_context()
+    cancel = None
+    if timeout is None:
+        cancel = threading.Event()
+        context.run(HTTP_CANCEL.set, cancel)
+    else:
+        timeout = remaining(timeout)
     box = {}
 
     def target():
@@ -236,16 +242,23 @@ def _within(work, timeout, stopped=None):
         raise SnapshotExpired("艾特插件已停止")
     thread = threading.Thread(target=target, name="mention-tool", daemon=True)
     thread.start()
-    if stopped is None:
-        thread.join(timeout)
-    else:
-        deadline = time.monotonic() + timeout
-        while thread.is_alive() and (remaining := deadline - time.monotonic()) > 0:
-            if stopped.is_set():
-                raise SnapshotExpired("艾特插件已停止")
-            thread.join(min(0.05, remaining))
-    if thread.is_alive():
-        raise TimeoutError("超过本轮截止时间")
+    try:
+        if stopped is None:
+            thread.join(timeout)
+        else:
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while thread.is_alive():
+                if stopped.is_set():
+                    raise SnapshotExpired("艾特插件已停止")
+                interval = 0.05 if deadline is None else min(0.05, deadline - time.monotonic())
+                if interval <= 0:
+                    raise TimeoutError("超过本轮截止时间")
+                thread.join(interval)
+        if thread.is_alive():
+            raise TimeoutError("超过本轮截止时间")
+    finally:
+        if cancel is not None:
+            cancel.set()
     if "error" in box:
         raise box["error"]
     return box["value"]
@@ -276,8 +289,14 @@ class MentionTools:
                 return result.value
 
     def search(self, query):
-        """根据已发现的信息缺口补查一次，使用独立的工具调用预算。"""
-        return self._search(query, self.clock() + self.budget)
+        """等待搜索结果，等待期间暂停本轮回复计时。"""
+        from contextlib import nullcontext
+        from ..integrations.reply_budget import CURRENT
+
+        budget = CURRENT.get()
+        with budget.searching() if budget is not None else nullcontext():
+            return self._call(SEARCH, None, lambda client, timeout: client.search(
+                query, max_chars=min(SEARCH_RESULT_CHARS, client.max_result_chars), timeout=timeout))
 
     def steps(self, *, question, room, sender, received_at, quote=None, context_question="", image_choices=(),
               previous_search="", followup_topic=None, previous_subject="", focus=None, search_date="",
@@ -302,7 +321,7 @@ class MentionTools:
             outcome.search_query = previous_search
             outcome.search_subject = previous_subject
             yield
-            result = self._search(previous_search, deadline)
+            result = self.search(previous_search)
             outcome.results.append(replace(result, search_target=previous_search))
             return self._finish(outcome, started)
         if followup_topic is not None:
@@ -311,7 +330,7 @@ class MentionTools:
                 return outcome
             outcome.search_query = f"核对对象：{followup_topic}\n问题：{question[:400]}\n请优先核对官方来源，只返回相关结果。"
             yield
-            result = self._search(outcome.search_query, deadline)
+            result = self.search(outcome.search_query)
             outcome.results.append(result)
             return self._finish(outcome, started)
         all_images = not has_quote and bool(ALL_IMAGES.fullmatch(question.strip()))
@@ -404,7 +423,7 @@ class MentionTools:
                              "版本或场次。只查本轮问题；资料只支持一部分时说明哪些细节没核实。")
                 outcome.search_query = query[:1000]
                 yield
-                result = self._search(outcome.search_query, deadline)
+                result = self.search(outcome.search_query)
                 outcome.results.append(result)
                 if result.ok:
                     turn.record_search(result.text)
@@ -449,19 +468,15 @@ class MentionTools:
             image.path, _vision_prompt(question), max_chars=min(VISION_RESULT_CHARS, client.max_result_chars),
             timeout=timeout))
 
-    def _search(self, query, deadline):
-        return self._call(SEARCH, deadline, lambda client, timeout: client.search(
-            query, max_chars=min(SEARCH_RESULT_CHARS, client.max_result_chars), timeout=timeout))
-
     def _call(self, tool, deadline, invoke):
-        if deadline - self.clock() < MIN_CALL_SECONDS:
+        if deadline is not None and deadline - self.clock() < MIN_CALL_SECONDS:
             return ToolResult(tool, False, note="这轮时间不够，没来得及调用")
         client = self._client()
         if client is None:
             return ToolResult(tool, False, note="工具服务不可用")
         try:
-            remaining = max(0.1, deadline - self.clock())
-            text = _within(lambda: invoke(client, remaining), remaining, self.stopped).text.strip()
+            timeout = None if deadline is None else max(0.1, deadline - self.clock())
+            text = _within(lambda: invoke(client, timeout), timeout, self.stopped).text.strip()
         except SnapshotExpired:
             raise
         except Exception as error:  # 原始错误可能带路径或服务端细节，只转述类别

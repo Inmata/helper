@@ -234,8 +234,10 @@ class Plugin:
         except Exception as error:
             ctx.logger.warning("Jev 不可用，只按明确说法看图或搜索：%s", type(error).__name__)
             jev = None
+        budget = CURRENT.get()
         return MentionTools(router=JevToolRouter(jev, **self.tools), magpie=lambda: ctx.magpie,
                             images=RECENT_IMAGES, image_supported=IMAGE_CAPABILITY in getattr(ctx, "capabilities", ()),
+                            clock=budget.clock if budget is not None else time.monotonic,
                             logger=ctx.logger, stopped=self._slow.stopped if self._slow is not None else None,
                             members=self.members)
 
@@ -272,7 +274,7 @@ class Plugin:
             previous = self.members.turns.continuation(message)
             if previous is not None:
                 focus = replace(focus, anchor=previous.question[:180], reference=previous.text[:220])
-        elif snapshot is not None and not raw_quote and question and (stop_at is None or time.monotonic() < stop_at):
+        elif snapshot is not None and not raw_quote and question and (stop_at is None or tools.clock() < stop_at):
             anchor, reference = recent_exchange(snapshot.history, now)
             intent = exchange_intent(question, reference) if anchor else ""
             if intent and self._turn_judge(ctx, intent, anchor, previous=reference, new=question):

@@ -86,7 +86,7 @@ _opener = build_deadline_opener()
 
 
 def urlopen(request, timeout):
-    """模块内的 ``urlopen``：整次请求受 timeout 硬截止（含响应头阶段）、不跟随重定向；便于测试替换。"""
+    """不跟随重定向。设置 timeout 时，整次请求受硬截止。"""
     return _opener.open(request, timeout=timeout)
 
 
@@ -270,7 +270,7 @@ class _McpEndpoint:
 
     def _post(self, payload, deadline, expect_id=None):
         """发送一条 JSON-RPC 消息并返回响应事件；``expect_id`` 为空表示通知，不读响应体。"""
-        remaining = _deadline_remaining(deadline)
+        remaining = None if deadline is None else _deadline_remaining(deadline)
         headers = {"Content-Type": "application/json",
                    "Accept": "application/json, text/event-stream"}
         session = self._session
@@ -307,7 +307,8 @@ class _McpEndpoint:
         stream = _iter_body_chunks(response, CHUNK_SIZE)
         try:
             while True:
-                _set_read_timeout(response, _deadline_remaining(deadline))
+                if deadline is not None:
+                    _set_read_timeout(response, _deadline_remaining(deadline))
                 chunk = next(stream, b"")
                 if not chunk:
                     break
@@ -373,21 +374,26 @@ class _McpEndpoint:
     def call_raw(self, name, arguments, *, timeout=None):
         """调用一个工具并返回原始结果；同一请求最多重试一次（仅会话过期时）。
 
-        ``timeout`` 是调用方剩余的时间，只能缩短、不能超过配置的总超时。
+        ``timeout`` 可缩短配置的时限。搜索未指定时限时，仅初始化受配置约束。
         """
         from .reply_budget import remaining
         seconds = self.timeout if timeout is None else min(self.timeout, timeout)
-        deadline = time.monotonic() + remaining(seconds, kind="search" if name == "web_search" else None)
+        is_search = name == "web_search"
+        unbounded = is_search and timeout is None
+        allowed = remaining(seconds, kind="search" if is_search else None)
+        deadline = time.monotonic() + (seconds if unbounded else allowed)
         self._initialize(deadline)
         request = {"jsonrpc": "2.0", "method": "tools/call",
                    "params": {"name": name, "arguments": arguments}}
         for attempt in (0, 1):
             request["id"] = next(self._ids)
             try:
-                events = self._post(request, deadline, request["id"])
+                events = self._post(request, None if unbounded else deadline, request["id"])
             except _SessionExpired:
                 if attempt:
                     raise MagpieToolsUnavailableError("Magpie MCP 会话失效且重新初始化后仍被拒绝") from None
+                if unbounded:
+                    deadline = time.monotonic() + seconds
                 self._reset(deadline)
                 self._initialize(deadline)
                 continue
@@ -486,7 +492,7 @@ class MagpieTools:
         return self._bounded(self._vision.call("analyze_image", arguments, timeout=timeout), limit)
 
     def search(self, query, *, max_chars=None, timeout=None):
-        """联网搜索；返回网页摘要和 URL，文本受 ``max_result_chars`` 限制。"""
+        """等待搜索服务返回网页摘要和 URL。可选 timeout 限制整次调用。"""
         if not isinstance(query, str) or not query.strip():
             raise ValueError("搜索词不能为空")
         query = query.strip()

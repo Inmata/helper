@@ -5,8 +5,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 import test_image_generation as images_test
+from test_magpie_tools import slow_mcp_server
 from wxbot_framework.conversation.mention_tools import MentionTools, ToolResult, read_tool_options
+from wxbot_framework.conversation.members import SnapshotExpired
 from wxbot_framework.conversation.reply_wait import ReplyWait
+from wxbot_framework.integrations.magpie_tools import MagpieTools
 from wxbot_framework.integrations.reply_budget import CURRENT, ReplyBudget, ReplyDraft, remaining
 
 
@@ -72,6 +75,71 @@ class ChatEvidenceTests(unittest.TestCase):
         with patch("plugins.mention_chat.material_needs", return_value=(True, False)):
             self._reply(message, message.text)
         self.assertEqual(self.fixture.backend.texts, [])
+
+    def test_slow_public_search_keeps_time_to_finish_the_original_reply(self):
+        self.plugin.tools = read_tool_options({})
+        message = self.fixture.message("公开公司的 CEO 已经卸任？")
+        now = [0]
+        budget = ReplyBudget(0, clock=lambda: now[0])
+
+        class Model:
+            def complete_json(self, system, user, **options):
+                remaining(45, kind="llm")
+                trace = json.loads(user)["取材记录"]
+                if not trace:
+                    now[0] = 18
+                    return images_test.lookup("search_public", query="公开公司 CEO 卸任公告")
+                source = trace[0][0]["结果"]["资料"]["来源编号"]
+                return {"依据": [source]}
+
+            def complete_text(self, system, user, **options):
+                remaining(60, kind="llm")
+                return "公告确认他已卸任。"
+
+        class Judge:
+            def noul(self, state, questions, **options):
+                return [0.98 if "本轮公开资料" in state else 0.02] * len(questions)
+
+        def search_response(request_id):
+            now[0] += 120
+            response = {"jsonrpc": "2.0", "id": request_id,
+                        "result": {"content": [{"type": "text", "text": "公司公告确认 CEO 已卸任。"}]}}
+            return [(f"data: {json.dumps(response)}\n\n", 1.1)]
+
+        self.ctx._llm, self.ctx._jev = Model(), Judge()
+        with slow_mcp_server(search_response) as base_url:
+            self.ctx._magpie = MagpieTools({"base_url": base_url, "timeout_seconds": 1})
+            token = CURRENT.set(budget)
+            try:
+                with patch("plugins.mention_chat.material_needs", return_value=(True, False)):
+                    self._reply(message, message.text)
+            finally:
+                CURRENT.reset(token)
+        self.assertIn("已卸任", "\n".join(text for _, text in self.fixture.backend.texts))
+        self.assertEqual(budget.clock(), 18)
+        self.assertEqual(budget.calls["search"], 1)
+
+    def test_stopping_the_plugin_interrupts_the_search_connection(self):
+        stopped, finished = threading.Event(), threading.Event()
+
+        def pending_search(request_id):
+            stopped.set()
+            return [(": keep-alive\n\n", 5)]
+
+        class SearchClient(MagpieTools):
+            def search(self, query, **options):
+                try:
+                    return super().search(query, **options)
+                finally:
+                    finished.set()
+
+        with slow_mcp_server(pending_search) as base_url:
+            client = SearchClient({"base_url": base_url})
+            runner = MentionTools(router=None, magpie=lambda: client, images=None, image_supported=False,
+                                  logger=self.ctx.logger, stopped=stopped)
+            with self.assertRaises(SnapshotExpired):
+                runner.search("查询")
+            self.assertTrue(finished.wait(1), "插件停止后，搜索 HTTP 连接应随即结束")
 
     def test_nonempty_old_search_results_do_not_confirm_current_status(self):
         self.plugin.tools = read_tool_options({})

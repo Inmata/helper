@@ -553,20 +553,22 @@ class MentionToolsTests(unittest.TestCase):
         outcome, _ = self.run_tools("帮我搜一下天气", magpie=FakeMagpie(error=error))
         self.assertEqual(outcome.results[0].note, "工具服务连不上或超时")
 
-    def test_every_call_is_bounded_by_the_remaining_budget(self):
+    def test_vision_and_jev_are_bounded_by_the_remaining_budget(self):
         index = RecentImages(clock=Clock(990))
         image(index, message_id=1)
         jev, clock = FakeJev(vision=0.9, search=0.9), Clock()
         outcome, magpie = self.run_tools("这个现在多少钱", index=index, jev=jev, clock=clock, budget=30)
-        self.assertEqual(len(magpie.timeouts), 2)
-        self.assertTrue(all(0 < value <= 30 for value in magpie.timeouts + jev.timeouts))
+        vision_timeout, search_timeout = magpie.timeouts
+        self.assertGreater(vision_timeout, 0)
+        self.assertLessEqual(vision_timeout, 30)
+        self.assertIsNone(search_timeout)
         self.assertTrue(all(value <= 10 for value in jev.timeouts))
         # 剩余时间不够判断加一次调用时，含糊提问不再问 Jev，也不调用工具。
         jev = FakeJev(search=0.9)
         outcome, magpie = self.run_tools("Python 最新版本是多少", jev=jev, budget=8.5)
         self.assertEqual((jev.calls, outcome.used), ([], False))
 
-    def test_hung_jev_or_tool_is_abandoned_at_the_deadline(self):
+    def test_hung_jev_is_abandoned_at_the_deadline(self):
         class Hung:
             max_result_chars = 4000
 
@@ -577,10 +579,6 @@ class MentionToolsTests(unittest.TestCase):
                 self.release.wait(5)  # 客户端自己的超时失效时（如慢发响应头）也不能拖住这一轮
                 return [0.9]
 
-            def search(self, query, *, max_chars=None, timeout=None):
-                self.release.wait(5)
-                return MagpieResult("迟到的结果")
-
         hung = Hung()
         self.addCleanup(hung.release.set)
         module = "wxbot_framework.conversation.mention_tools."
@@ -589,10 +587,7 @@ class MentionToolsTests(unittest.TestCase):
             runner, _ = tools(RecentImages(), hung, hung, clock=time.monotonic, budget=0.3)
             outcome = runner.run(question="Python 最新版本是多少", room=ROOM, sender=SENDER, received_at=0)
             self.assertFalse(outcome.used)
-            runner, _ = tools(RecentImages(), None, hung, clock=time.monotonic, budget=0.3)
-            outcome = runner.run(question="帮我搜一下天气", room=ROOM, sender=SENDER, received_at=0)
         self.assertLess(time.monotonic() - started, 1.5)
-        self.assertEqual(outcome.results[0].note, "工具服务连不上或超时")
 
     def test_unavailable_client_and_exhausted_budget(self):
         index = RecentImages(clock=Clock())
@@ -601,8 +596,8 @@ class MentionToolsTests(unittest.TestCase):
         outcome = runner.run(question="搜一下天气", room=ROOM, sender=SENDER, received_at=1000)
         self.assertEqual(outcome.results[0].note, "工具服务不可用")
         outcome, magpie = self.run_tools("搜一下天气", budget=5)
-        self.assertEqual(outcome.results[0].note, "这轮时间不够，没来得及调用")
-        self.assertEqual(magpie.queries, [])
+        self.assertTrue(outcome.results[0].ok)
+        self.assertEqual(len(magpie.queries), 1)
 
 
 class ClientTimeoutTests(unittest.TestCase):

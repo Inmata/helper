@@ -279,7 +279,7 @@ class SlowStreamTests(unittest.TestCase):
             tools = MagpieTools({"base_url": base_url, "timeout_seconds": 1})
             started = time.monotonic()
             with self.assertRaises(MagpieToolsUnavailableError):
-                tools.search("查询")
+                tools.search("查询", timeout=1)
             elapsed = time.monotonic() - started
         self.assertLess(elapsed, 1.8)
 

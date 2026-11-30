@@ -8,11 +8,33 @@
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 import http.client
 import socket
 import threading
 import time
 from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, build_opener
+
+HTTP_CANCEL = ContextVar("http_cancel", default=None)
+
+
+def _close_connection(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    finally:
+        sock.close()
+
+
+def _watch_cancel(sock, cancel):
+    guard = sock.dup()
+
+    def close_when_cancelled():
+        cancel.wait()
+        _close_connection(guard)
+
+    threading.Thread(target=close_when_cancelled, name="http-cancel", daemon=True).start()
 
 
 def _watch(sock, deadline):
@@ -24,15 +46,7 @@ def _watch(sock, deadline):
     """
     guard = sock.dup()
 
-    def expire():
-        try:
-            guard.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        finally:
-            guard.close()
-
-    timer = threading.Timer(max(0.0, deadline - time.monotonic()), expire)
+    timer = threading.Timer(max(0.0, deadline - time.monotonic()), _close_connection, args=(guard,))
     timer.daemon = True
     timer.start()
 
@@ -41,14 +55,18 @@ class _DeadlineConnection:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         timeout = self.timeout
-        if type(timeout) not in (int, float):
+        deadline = time.monotonic() + timeout if type(timeout) in (int, float) else None
+        cancel = HTTP_CANCEL.get() if deadline is None else None
+        if deadline is None and cancel is None:
             return
-        deadline = time.monotonic() + timeout
         create = self._create_connection
 
         def create_watched(*create_args, **create_kwargs):
             sock = create(*create_args, **create_kwargs)
-            _watch(sock, deadline)
+            if deadline is None:
+                _watch_cancel(sock, cancel)
+            else:
+                _watch(sock, deadline)
             return sock
 
         self._create_connection = create_watched

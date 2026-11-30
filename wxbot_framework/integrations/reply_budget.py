@@ -24,7 +24,9 @@ class ReplyDraft:
 
 class ReplyBudget:
     def __init__(self, arrived, seconds=90, *, clock=time.monotonic):
-        self.clock = clock
+        self._clock = clock
+        self._search_started = None
+        self._search_elapsed = 0.0
         self.deadline = arrived + seconds
         self.prepare_until = self.deadline - 70
         self.answer_until = self.deadline - 10
@@ -40,6 +42,24 @@ class ReplyBudget:
         self.reviewing_additions = False
         self.ready = None
         self.lock = threading.RLock()
+
+    def clock(self):
+        with self.lock:
+            now = self._clock() if self._search_started is None else self._search_started
+            return now - self._search_elapsed
+
+    @contextmanager
+    def searching(self):
+        with self.lock:
+            self.remaining(1)
+            self._search_started = self._clock()
+            self.stage = "检索资料"
+        try:
+            yield
+        finally:
+            with self.lock:
+                self._search_elapsed += self._clock() - self._search_started
+                self._search_started = None
 
     def revise(self):
         with self.lock:
@@ -66,6 +86,8 @@ class ReplyBudget:
 
     def remaining(self, cap, *, kind=None, until=None):
         with self.lock:
+            if kind == "search" and self._search_started is not None:
+                until = None
             deadline = self.deadline if until is None else min(self.deadline, until)
             remaining = deadline - self.clock()
             if self.closed or remaining <= 0:

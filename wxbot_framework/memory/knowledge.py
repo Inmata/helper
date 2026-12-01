@@ -300,8 +300,10 @@ class KnowledgeStore(KnowledgeAdminMixin):
         with self.lock:
             self._room(room)
             entities = {e["wxid"]: e for e in self._entities(room) if e["status"] == "active" and e["wxid"]}
-            seen = self.connection().execute("SELECT wxid FROM room_members WHERE account=? AND room=? ORDER BY wxid",
-                                             (self.account, room)).fetchall()
+            seen_sql = "SELECT wxid FROM room_members WHERE account=:account AND room=:room"
+            if for_search:
+                seen_sql += " UNION SELECT wxid FROM people WHERE account=:account AND room=:room AND wxid IS NOT NULL AND wxid<>''"
+            seen = self.connection().execute(seen_sql + " ORDER BY wxid", {"account": self.account, "room": room}).fetchall()
             observed = {}
             if for_search:
                 for row in self.connection().execute("SELECT wxid,name FROM room_wechat_names WHERE account=? AND room=?",

@@ -48,6 +48,13 @@ class ReplyBudget:
             now = self._clock() if self._search_started is None else self._search_started
             return now - self._search_elapsed
 
+    def local_research(self):
+        """本轮已认领本群取材，给多次观察留时间，并保留正文、复核和发送的时间。"""
+        with self.lock:
+            self.llm_limit = max(7, self.llm_limit)
+            self.prepare_until = max(self.prepare_until, self.deadline - 35)
+            return self.prepare_until
+
     @contextmanager
     def searching(self):
         with self.lock:
@@ -75,16 +82,16 @@ class ReplyBudget:
                     and not (draft.needs_review is not None and draft.needs_review()))
 
     @contextmanager
-    def work(self, stage, until):
+    def work(self, stage, until, *, reserve_llm=0):
         with self.lock:
             self.stage = stage
-        token = _WORK.set((self, until))
+        token = _WORK.set((self, until, reserve_llm))
         try:
             yield
         finally:
             _WORK.reset(token)
 
-    def remaining(self, cap, *, kind=None, until=None):
+    def remaining(self, cap, *, kind=None, until=None, reserve_llm=0):
         with self.lock:
             if kind == "search" and self._search_started is not None:
                 until = None
@@ -93,7 +100,7 @@ class ReplyBudget:
             if self.closed or remaining <= 0:
                 raise ReplyExpired("本轮回复已到截止时间")
             if kind:
-                limit = {"llm": self.llm_limit, "jev": 8, "search": 2}[kind]
+                limit = {"llm": self.llm_limit - reserve_llm, "jev": 8, "search": 2}[kind]
                 if self.calls.get(kind, 0) >= limit:
                     raise ReplyExpired("本轮调用额度已用完")
                 self.calls[kind] = self.calls.get(kind, 0) + 1
@@ -125,4 +132,6 @@ def remaining(cap, *, kind=None):
     if budget is None:
         return cap
     work = _WORK.get()
-    return budget.remaining(cap, kind=kind, until=work[1] if work and work[0] is budget else None)
+    if work and work[0] is budget:
+        return budget.remaining(cap, kind=kind, until=work[1], reserve_llm=work[2])
+    return budget.remaining(cap, kind=kind)

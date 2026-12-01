@@ -142,7 +142,7 @@ class ReplyReview:
 
 
 def reply_evidence(snapshot, context, *, quote=None, quote_is_bot=False, tools=(), room_game=None,
-                   turn_context="", self_facts=None):
+                   turn_context="", self_facts=None, person_sources=()):
     rows = {}
     for row in (*snapshot.messages, *snapshot.group_messages, *snapshot.history):
         key = row.get("id", (row.get("speaker_name"), row["text"]))
@@ -164,6 +164,9 @@ def reply_evidence(snapshot, context, *, quote=None, quote_is_bot=False, tools=(
         "本次引用": {"角色": "机器人" if quote_is_bot else "群友", **quote} if quote else None,
         "本轮接话": turn_context, "工具资料": list(tools), "接龙进度": room_game,
     }
+    if person_sources:
+        evidence["历史记忆"].extend(row for row in person_sources if "条目编号" in row)
+        evidence["聊天总结"] = [row for row in person_sources if row["类别"] == "聊天总结"]
     if self_facts:
         evidence["本轮确认事实"] = self_facts
     return evidence

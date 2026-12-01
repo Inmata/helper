@@ -161,6 +161,8 @@ def _render(payload):
     lines.append(f"【当前提问】{payload['name']}：{payload['current'] or '（只艾特了机器人，没有正文）'}")
     if payload.get("turn_context"):
         lines.append("【本轮接话】\n" + payload["turn_context"])
+    if payload.get("person_sources"):
+        lines.append("【本轮已找到的群聊资料】\n" + json.dumps(payload["person_sources"], ensure_ascii=False))
     if payload.get("self_facts"):
         lines.append("【程序确认的聊天证据与动作】\n" + json.dumps(payload["self_facts"], ensure_ascii=False))
     if payload.get("corrections"):
@@ -266,7 +268,7 @@ class Dialogue:
 
     def reply(self, snapshot, *, knowledge=(), style=None, speaker_profile=None, people=(), room_game=None,
               detail=False, examples=(), system=None, quote=None, avoid=None, question=None, tool_results=(), turn_context="",
-              revision=None, person_messages=(), self_facts=None, corrections=()):
+              revision=None, person_messages=(), self_facts=None, corrections=(), person_sources=()):
         """``quote`` 为本次提问引用的消息 ``{"name", "text"}``；``avoid`` 为刚说过、这次要换个角度的那句。
 
         ``question`` 是清理过手打 @ 标签的提问；缺省用快照里的原文。原文仍作为上下文锚点。
@@ -304,6 +306,9 @@ class Dialogue:
             payload["tools"] = [dict(item) for item in tool_results]
         if turn_context:
             payload["turn_context"] = turn_context
+        if person_sources:
+            payload["person_sources"] = list(person_sources)
+            system = (system or SYSTEM) + "\n人物档案按条目的类别归因；聊天总结是归纳，引用原话须采用相关成员原话。"
         if corrections:
             payload["corrections"] = corrections
             system = (system or SYSTEM) + ("\n已核实纠错用于匹配对象、关系及时点。直接答案用来回答，承接前提只供承接。"

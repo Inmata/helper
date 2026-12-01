@@ -7,7 +7,7 @@ import re
 import threading
 import time
 
-from ..integrations.reply_budget import CURRENT, ReplyBudget, ReplyExpired
+from ..integrations.reply_budget import CURRENT, ReplyBudget, ReplyCallLimit, ReplyExpired
 from ..messaging.text_receipts import PendingText, TEXT_RECEIPT_SECONDS, TextNotSubmitted
 from .members import SnapshotExpired
 from .turns import CLARIFICATION_SECONDS, FOLLOW_SECONDS, judge_turn, turn_key
@@ -129,8 +129,16 @@ class ReplyWait:
                 finally:
                     CURRENT.reset(token)
                 yield
+        except ReplyCallLimit:
+            if budget.research_started is not None:
+                self.finish(budget, "这次给我的模型调用预算不够用，历史资料还没查完，不是不想查", quiet=False)
+            else:
+                self.finish(budget, timeout_reason(budget.stage), quiet=True)
         except ReplyExpired:
-            self.finish(budget, timeout_reason(budget.stage), quiet=True)
+            if budget.research_started is not None:
+                self.finish(budget, "这次查历史资料的时间预算到了，还没查完，不是不想查", quiet=False)
+            else:
+                self.finish(budget, timeout_reason(budget.stage), quiet=True)
         except SnapshotExpired:
             return
         except Exception as error:

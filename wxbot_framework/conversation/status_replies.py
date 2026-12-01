@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 import time
 
+from ..integrations.jev import JevError
 from ..integrations.llm import LLMError
 from ..integrations.reply_budget import CURRENT, ReplyBudget
 from .members import SnapshotExpired
@@ -15,6 +16,13 @@ RECEIPT_CHECK = {
     "instructions": "这是一句发给群友的画图接单回话。它是否自然表达了已收到或实际记录的进度？",
     "true": "简短应声、接单、轻松表示交给自己，或提到已证实的排队或开画。",
     "false": "问群友要素材、刚收到就说已经在画、编出具体进度或完成时间、答非所问，或声称已出图。",
+}
+RESEARCH_RECEIPT_SYSTEM = ("按当前人格，用一句简短中文自然应一声，表示自己这就去翻翻群里的旧记录查一下。"
+                           "省去追问、猜测结果和具体时间承诺。")
+RESEARCH_RECEIPT_CHECK = {
+    "instructions": "这是一句发给群友的查群记录接单回话。它是否自然表示自己这就去查或翻记录了？",
+    "true": "简短应声，轻松表示去翻翻群里以前的记录或查一下。",
+    "false": "已经给出答案、编出进度或完成时间、追问对方、答非所问，或使用生硬系统报错口吻。",
 }
 QUESTION_CHECK = {
     "instructions": "拟发送的问句是否准确问出了待确认的那件事，保留了指定的人物与图片来源？",
@@ -34,6 +42,7 @@ SYSTEM = """用一句简短中文接群友眼前这句话，像群聊里随口�
 已经失败或被拦截就准确说出，不否认、不说还在处理。原因未知就说不知道，不自行判断群友是否违规。
 回复失败原因时直接说卡在哪里，省去自嘲、道歉和提示用户说重试。
 状态只列事实，不是让你照读的台词。若列出了待确认的问题，只用自己的话向群友问清这一件事。
+若是查群记录时模型预算或时间不够没查完，像真人一样随口说明是给自己的预算或时间没够，不是不想查。
 别回答尚在处理的问题，别复述或要求重提被拦截的请求，别复述画图描述。
 生图受理时按当前人格自然应一声，不追问素材。刚接下或在选素材时只说收到或准备，确认已开始生成才说在画。
 按列出的能力回复，不猜档案库里有没有某张照片。
@@ -75,11 +84,14 @@ class StatusReplies:
                 token = CURRENT.set(budget)
                 try:
                     clarification = "待确认" in state and not choices
+                    research_receipt = "本群取材受理" in state
                     if "公开资料核对" in state:
                         prompt = PUBLIC_LIMIT
+                    elif research_receipt:
+                        prompt = RESEARCH_RECEIPT_SYSTEM
                     elif clarification:
                         prompt = "用当前人格问一句，把实际状态中需要对方确认的素材问清。保留对象和来源。"
-                    options = {"brief_persona": True} if receipt_deadline is not None or clarification else {}
+                    options = {"brief_persona": True} if receipt_deadline is not None or clarification or research_receipt else {}
                     text = " ".join(strip_links(model.complete_text(prompt, json.dumps(payload, ensure_ascii=False),
                                                                     max_tokens=128, **options)).split())
                     if 0 < len(text) <= 120:
@@ -91,6 +103,9 @@ class StatusReplies:
                         if receipt_deadline is not None:
                             accepted = ctx.jev.noul({"实际状态": state, "拟发送回复": text},
                                                    [RECEIPT_CHECK], timeout=2)[0] >= 0.7
+                        elif research_receipt:
+                            accepted = ctx.jev.noul({"实际状态": state, "拟发送回复": text},
+                                                    [RESEARCH_RECEIPT_CHECK], timeout=2)[0] >= 0.7
                         elif "公开资料核对" in state:
                             accepted = ctx.jev.noul({**payload, "拟发送回复": text},
                                                     [PUBLIC_LIMIT_CHECK], timeout=2)[0] >= 0.75
@@ -108,7 +123,7 @@ class StatusReplies:
                     CURRENT.reset(token)
         except SnapshotExpired:
             pass
-        except (LLMError, TimeoutError, RuntimeError, ValueError) as error:
+        except (LLMError, JevError, TimeoutError, RuntimeError, ValueError) as error:
             ctx.logger.info("状态回复未提交：%s", type(error).__name__)
         return ""
 

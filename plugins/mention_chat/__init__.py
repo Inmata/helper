@@ -18,10 +18,10 @@ from .portraits import MAX_REFERENCES, SELF_AVATAR_HINT, asks_portrait_list
 from wxbot_framework.conversation.slow_replies import SlowReplies
 from wxbot_framework.conversation.evidence_tools import ConversationEvidence
 from wxbot_framework.conversation.evidence_answer import CITATION_PROMPT, PROFILE_PROMPT, extract_references, source_view
-from wxbot_framework.conversation.person_search import requested_history, resolve_request, search_reply
+from wxbot_framework.conversation.person_search import requested_history, resolve_request
 from wxbot_framework.conversation.reply_wait import ReplyWait
 from wxbot_framework.conversation.status_replies import StatusReplies
-from wxbot_framework.integrations.reply_budget import CURRENT, ReplyDraft, ReplyExpired
+from wxbot_framework.integrations.reply_budget import CURRENT, ReplyCallLimit, ReplyDraft, ReplyExpired
 from .voice_reply import (COMMAND as VOICE_COMMAND, READ_COMMAND as VOICE_READ_COMMAND,
                           REPLY_COMMAND as VOICE_REPLY_COMMAND, FIXED_VOICE_PROMPT,
                           VOICE_PROMPT, VoiceReply, voice_reply_format)
@@ -109,6 +109,9 @@ def _remember_tool_followup(cache, key, received_at, value):
     cache.move_to_end(key)
     if len(cache) > TOOL_FOLLOWUP_LIMIT:
         cache.popitem(last=False)
+
+
+RESEARCH_ACK_DELAY = 1.5
 
 
 class Plugin:
@@ -655,7 +658,7 @@ class Plugin:
                     with budget.work("核实制作所需资料", until, reserve_llm=1) if budget else nullcontext():
                         value, ask, material = self.actions.lookup(ctx, message, snapshot, question, requirement, guard, previous)
                 except (LLMError, ReplyExpired):
-                    value, ask = "", "这次没能核实制作所需的资料。能引用一下最后确定的那条消息吗？"
+                    value, ask = "", "没能核实制作所需的群内资料，请对方引用最后确定的那条消息"
                 if value:
                     inputs[index] = value, material
                 else:
@@ -680,7 +683,12 @@ class Plugin:
                     song = replace(song, title=title, artist=artist, version=version)
                 self.songs.respond(message, ctx, song, guard, send_guard)
         if missing and self.actions.claim_step(message, 0):
-            ctx.reply_at(message, next(iter(missing.values())), delivery_guard=send_guard)
+            note = next(iter(missing.values()))
+            reply = (self._status.compose(message, ctx, {"本群资料核对": note},
+                                          question=question, personality=personality, guard=send_guard)
+                     if self._status is not None else "")
+            if reply:
+                ctx.reply_at(message, reply, delivery_guard=send_guard)
 
     def _reply_turn(self, message, ctx, clean_query, game, *, turns=None, source=None, depth=0, prepared=None):
         if self._wait is not None:
@@ -829,6 +837,34 @@ class Plugin:
             investigation = prepared
             evidence = None
             inventory = asks_portrait_list(clean_query)
+            research_acked = False
+
+            def submit_research_ack(done_event):
+                nonlocal research_acked
+                if research_acked or self._status is None:
+                    return
+                research_acked = True
+                @contextmanager
+                def ack_guard():
+                    with self._delivery_guard(message, ctx.response_guard, routing_snapshot, personality):
+                        if done_event.is_set() or (active_budget is not None and (active_budget.sent or active_budget.sending or active_budget.closed)):
+                            raise SnapshotExpired("取材已结束")
+                        yield
+                def run():
+                    yield
+                    if RESEARCH_ACK_DELAY > 0 and done_event.wait(RESEARCH_ACK_DELAY):
+                        return
+                    if done_event.is_set() or self._status.queue.stopped.is_set():
+                        return
+                    text = self._status.compose(message, ctx, {"本群取材受理": "已收到问题，正在去翻群里的历史记录"},
+                                                personality=personality, guard=ack_guard, question=clean_query)
+                    if text:
+                        try:
+                            ctx.reply_at(message, text, delivery_guard=ack_guard)
+                        except (SnapshotExpired, RuntimeError):
+                            ctx.logger.info("取材受理回话已失效")
+                self._status.queue.handoff(object(), run())
+
             if prepared is None and not inventory and raw_quote.get("ref_type") not in ("3", "47"):
                 @contextmanager
                 def research_guard():
@@ -867,9 +903,14 @@ class Plugin:
                         model = None
                     evidence.summary_model = model
                     yield
-                    with work("查人物资料", prepare_until, reserve_llm=2):
-                        investigation = gather_local_material(model, evidence, clean_query, quote_hint, request if not request.issue else None, previous=previous, route=route,
-                                                               guard=research_guard, logger=ctx.logger, plan=plan)
+                    done_event = threading.Event()
+                    submit_research_ack(done_event)
+                    try:
+                        with work("查人物资料", prepare_until, reserve_llm=2):
+                            investigation = gather_local_material(model, evidence, clean_query, quote_hint, request if not request.issue else None, previous=previous, route=route,
+                                                                   guard=research_guard, logger=ctx.logger, plan=plan)
+                    finally:
+                        done_event.set()
                     personal = investigation.person_queries if investigation else ()
                     if request.question != clean_query:
                         for item in personal:
@@ -1034,6 +1075,32 @@ class Plugin:
                     question=clean_query, personality=personality,
                     guard=lambda: self._delivery_guard(message, ctx.response_guard, snapshot, personality))
 
+            def local_status(facts, *, choices=()):
+                if self._status is None:
+                    return ""
+                return self._status.compose(message, ctx, facts,
+                    question=clean_query, personality=personality, choices=choices,
+                    guard=lambda: self._delivery_guard(message, ctx.response_guard, snapshot, personality))
+
+            def person_status(items, *, unverified=False):
+                if unverified:
+                    return {"本群资料核对": "查到了相关群内资料，但没能核实出可以回答当前问题的可靠结论"}
+                notes = []
+                for item in items:
+                    name, state = item["对象"], item["状态"]
+                    if state == "需要消歧":
+                        notes.append(f"「{name}」对应多个不同身份，需要对方 @ 我并引用他自己发过的一条消息，或同时 @ 我和他")
+                    elif state == "未找到人物":
+                        subject = f"「{name}」" if name else "对方提到的那个人"
+                        notes.append(f"还没从本群记录里确认{subject}是哪个账号，需要补微信昵称，或 @ 我并引用他自己发过的一条消息")
+                    elif state == "没有本人原话":
+                        notes.append(f"找到了{name}的账号，{item['范围']}里没有查到他的发言")
+                    elif state == "关键词未命中":
+                        notes.append(f"{item['范围']}里有{name}的发言，没搜到包含「{'、'.join(item['关键词'])}」的原话")
+                    else:
+                        notes.append(f"{name}：{state}" if not item.get("范围") else f"{name}（{item['范围']}）：{state}")
+                return {"本群资料查询": "；".join(dict.fromkeys(notes))}
+
             fresh = False
             quoted_image = raw_quote.get("ref_type") in ("3", "47")
             learned = False
@@ -1064,7 +1131,9 @@ class Plugin:
                 if not quoted_image:
                     matches = find_corrections(facts)
                 if matches.ambiguous:
-                    yield from respond(matches.clarification(), QA)
+                    reply = local_status({"话题不明确": "这句话可能指不同话题，需要问清对方问的是哪一个"}, choices=matches.ambiguous)
+                    if reply:
+                        yield from respond(reply, QA)
                     return
             try:
                 planning_model = getattr(ctx, "llm", None)
@@ -1112,6 +1181,9 @@ class Plugin:
                             else:
                                 active_budget.llm_limit = max(5, active_budget.llm_limit)
                     lookup = self._tools(ctx).search if fresh and self.tools is not None else None
+                    done_event = threading.Event() if not fresh else None
+                    if done_event is not None:
+                        submit_research_ack(done_event)
                     try:
                         yield  # 与原有联网流程一样，让同群其他人的任务先运行。
                         with work("联网查资料" if fresh else "查群聊资料", prepare_until, reserve_llm=0 if fresh else 2):
@@ -1125,6 +1197,9 @@ class Plugin:
                         raise
                     except (LLMError, TimeoutError) as error:
                         ctx.logger.info("群聊取材未完成：%s", type(error).__name__)
+                    finally:
+                        if done_event is not None:
+                            done_event.set()
                     if investigation is not None and facts and not matches.facts and not matches.refresh:
                         more = [{"消息编号": item.get("消息编号"), "发言人": item.get("发言人"),
                                  "内容": item["内容"][:300]} for item in investigation.local
@@ -1149,11 +1224,12 @@ class Plugin:
                             yield from respond(reply, QA)
                     return
             if matches.ambiguous:
-                yield from respond(matches.clarification(), QA)
+                reply = local_status({"话题不明确": "这句话可能指不同话题，需要问清对方问的是哪一个"}, choices=matches.ambiguous)
+                if reply:
+                    yield from respond(reply, QA)
                 return
             answer_question = clean_query
             cited_local = bool(investigation and investigation.coverage and investigation.local and not fresh)
-            incomplete = "这次查到了群内资料，但没能核实出可以回答这个问题的结论。"
             if investigation and investigation.coverage:
                 quote = None
                 facts, matches = (), CorrectionMatches()
@@ -1168,25 +1244,28 @@ class Plugin:
                     return
                 if not investigation.local and not personal:
                     note = investigation.coverage.get("判断")
-                    failures = {"取材调用次数已用完": "这次查询次数用完了，还没找到可以核实答案的资料。",
-                                "等待取材计划超时": "这次等查询计划时超时了，还没拿到能回答问题的资料。",
-                                "取材计划无法执行": "这次生成的查询计划没能执行出可用结果。",
-                                "取材模型请求失败": "这次请求查询计划失败了，还没拿到能回答问题的资料。"}
+                    failures = {"取材调用次数已用完": "这次给我的模型调用预算不够用，还没把群里的历史资料查完，不是不想查",
+                                "等待取材计划超时": "这次查历史资料的时间预算到了，还没查完，不是不想查",
+                                "取材计划无法执行": "这次翻群记录时没顺利查出可用结果，不是不想查",
+                                "取材模型请求失败": "这次去查群记录时模型请求没连上，还没查到资料"}
                     if note in failures:
-                        text = failures[note]
+                        state = {"本群资料查询": failures[note]}
                     elif investigation.coverage.get("来源"):
                         labels = {"read_profile": "档案", "search_messages": "原话", "summarize_person": "总结", "read_corrections": "更正"}
                         sources = "、".join(labels[name] for name in investigation.coverage["来源"])
                         people = "、".join(investigation.coverage.get("人物", ()))
-                        text = f"从{people or '本群'}允许查的{sources}里，没有找到能回答这个问题的资料。"
+                        state = {"本群资料查询": f"从{people or '本群'}允许查的{sources}里没有找到能回答这个问题的资料"}
                     else:
-                        text = "这次还没确认可以查哪些资料、查哪个时段。能再说具体一点吗？"
-                    yield from respond(text, QA)
+                        state = {"本群资料查询": "还没确认可以查哪些群内资料或哪个时段，需要对方说具体一点"}
+                    text = local_status(state)
+                    if text:
+                        yield from respond(text, QA)
                     return
             if personal:
-                person_fallback = search_reply(personal)
                 if not any(item["消息"] or item.get("资料") for item in personal) and not (investigation and investigation.local):
-                    yield from respond(person_fallback, QA)
+                    text = local_status(person_status(personal))
+                    if text:
+                        yield from respond(text, QA)
                     return
                 earlier = personal[0].get("承接的问题")
                 if earlier:
@@ -1198,9 +1277,6 @@ class Plugin:
                                 [[row["消息编号"] for row in item["消息"]] for item in personal])
                 snapshot = replace(snapshot, messages=(), group_messages=(), history=(), participants=())
                 quote = None
-                if cited_local:
-                    person_fallback = incomplete
-                remember_draft(person_fallback)
             if catch_up and not missing_quote and not self_facts and investigation is None and not matches.facts:
                 rows = snapshot.group_messages
                 with work("写回复", active_budget.deadline if active_budget else None):
@@ -1347,29 +1423,48 @@ class Plugin:
                 raise
             except LLMConnectionError:
                 if personal or cited_local:
-                    yield from respond(incomplete if cited_local else person_fallback, QA)
+                    text = local_status(person_status(personal, unverified=True) if personal and not cited_local else {
+                        "本群资料核对": "查到了部分群内资料，但生成回复时连接失败，没能给出核实结论"})
+                    if text:
+                        yield from respond(text, QA)
                     return
                 if active_budget is None:
                     raise
                 if before_send is not None:
                     before_send()
                 reply, voice_preference = generate()
-            except (LLMError, ReplyExpired):
+            except (LLMError, ReplyExpired) as error:
                 if not (personal or cited_local):
                     raise
-                yield from respond(incomplete if cited_local else person_fallback, QA)
+                if isinstance(error, ReplyCallLimit):
+                    state = {"本群资料查询": "这次给我的模型调用预算不够用，历史资料还没查完或回复没来得及写完，不是不想查"}
+                elif isinstance(error, ReplyExpired):
+                    state = {"本群资料查询": "这次查历史资料的时间预算到了，还没查完，不是不想查"}
+                else:
+                    state = person_status(personal, unverified=True) if personal and not cited_local else {
+                        "本群资料核对": "查到了部分群内资料，但没能完成核实回复"}
+                text = local_status(state)
+                if text:
+                    yield from respond(text, QA)
                 return
             self._ensure_running()
             if reply.strip() == "<查本群资料>":
                 if discover:
                     yield
                     until = active_budget.local_research() if active_budget else None
-                    with work("按正文需要查资料", until, reserve_llm=2):
-                        checked = gather_local_material(planning_model, evidence, clean_query, quote, None, previous=previous, route="按需",
-                            guard=lambda:ctx.response_guard(routing_snapshot, personality), logger=ctx.logger)
+                    done_event = threading.Event()
+                    submit_research_ack(done_event)
+                    try:
+                        with work("按正文需要查资料", until, reserve_llm=2):
+                            checked = gather_local_material(planning_model, evidence, clean_query, quote, None, previous=previous, route="按需",
+                                guard=lambda:ctx.response_guard(routing_snapshot, personality), logger=ctx.logger)
+                    finally:
+                        done_event.set()
                     if checked and (checked.local or checked.person_queries or checked.coverage):
                         raise ReplyNeedsMaterial(checked)
-                yield from respond("现有群聊资料还没能核实这件事。可以引用一下你指的那条消息吗？", QA)
+                text = local_status({"本群资料核对": "现有群聊资料没能核实这件事，如果对方指某条具体消息，请对方引用那条消息"})
+                if text:
+                    yield from respond(text, QA)
                 return
             review_facts = self_facts
             if not review_facts and VOICE_ACTION_WORDS.search(reply):
@@ -1441,9 +1536,16 @@ class Plugin:
                 if inventory:
                     return
                 if cited_local:
-                    reply = incomplete
+                    fact = ("这次给我的模型调用预算不够用，查到的资料还没来得及核实完，不是不想查"
+                            if decision.error == "ReplyCallLimit" else
+                            "查到了部分群内资料，但没能核实出可以回答当前问题的可靠结论")
+                    reply = local_status({"本群资料核对": fact})
+                    if not reply:
+                        return
                 elif personal:
-                    reply = person_fallback
+                    reply = local_status(person_status(personal, unverified=True))
+                    if not reply:
+                        return
                 elif contradicts and matches.answers:
                     reply = "；".join(row.statement.rstrip("。") for row in matches.answers) + "。"
                 elif fresh and public_review == REJECTED:

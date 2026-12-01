@@ -408,11 +408,14 @@ class ChatEvidenceTests(unittest.TestCase):
             self.fixture.message("私下说过的话", sender=sender, data={"sender_wechat_name": "同名者"})
         message = self.fixture.message("他的微信昵称叫同名者，根据聊天记录分析")
         self.ctx._llm = Mock()
+        self.ctx._llm.complete_text.return_value = "同名者这边有两个账号，你直接 @ 我并引用他自己发过的一句话吧。"
+        self.ctx._jev = Mock()
+        self.ctx._jev.noul.return_value = [0.95, 0.02]
         self._reply(message, message.text)
         reply = self.fixture.backend.texts[-1][1]
         self.assertIn("引用", reply)
         self.assertNotIn("私下说过", reply)
-        self.ctx._llm.complete_text.assert_not_called()
+        self.assertIn("多个不同身份", self.ctx._llm.complete_text.call_args.args[1])
 
     def test_named_local_search_with_search_verb_never_calls_public_search(self):
         self.fixture.members.register("阿青", ROOM, "wxid_qing")
@@ -441,11 +444,90 @@ class ChatEvidenceTests(unittest.TestCase):
         self.ctx._jev.noul.side_effect = JevError("复核连接中断")
         self._reply(message,message.text)
         texts = [v for _,v in self.fixture.backend.texts]
-        self.assertEqual(len(texts),1)
-        self.assertIn("没能核实",texts[0])
-        self.assertNotIn("杯子",texts[0])
-        self.assertNotIn("马虎",texts[0])
-        self.assertNotIn("<依据>",texts[0])
+        self.assertEqual(texts, [])
+
+    def test_rejected_local_reply_uses_status_compose_instead_of_fixed_template(self):
+        self.fixture.members.register("阿青", ROOM, "wxid_qing")
+        self.fixture.message("早上摔碎了一个杯子。", sender="wxid_qing")
+        message = self.fixture.message("结合群聊分析一下阿青")
+        self.ctx._llm = Mock()
+        self.ctx._llm.complete_json.side_effect = [
+            {"需要群内资料": True, "来源": ["原话"], "人物": ["阿青"]}, images_test.lookup("search_messages"), {"完成": True}]
+        self.ctx._llm.complete_text.side_effect = [
+            "阿青做事总是很马虎。<依据>E1</依据>",
+            "阿青还是太马虎了。<依据>E1</依据>",
+            "我翻了点阿青的聊天，不过单凭这几句还真不好下定论。",
+        ]
+        self.ctx._jev = Mock()
+        self.ctx._jev.noul.side_effect = [[0.95], [0.95], [0.92, 0.02]]
+        with patch("plugins.mention_chat.material_needs", return_value=(False, "人物详析", False)):
+            self._reply(message, message.text)
+        texts = [v for _, v in self.fixture.backend.texts]
+        self.assertEqual(len(texts), 1)
+        self.assertIn("不好下定论", texts[0])
+        self.assertNotIn("这次查到了群内资料，但没能核实出可以回答这个问题的结论", texts[0])
+
+    def test_casual_rumor_question_routes_to_normal_chat_without_local_research(self):
+        from types import SimpleNamespace
+        from wxbot_framework.conversation.answer_material import material_needs
+        snapshot = SimpleNamespace(speaker_name="测试群友", history=())
+        judge = Mock()
+        judge.choices.return_value = {
+            "scope": {"recent": 0.12, "profile": 0.01, "fact": 0.45, "research": 0.01, "other": 0.41},
+            "public": {"yes": 0.05, "no": 0.95},
+            "correction": {"yes": 0.01, "no": 0.99},
+        }
+        public, route, correction = material_needs(judge, "有人说他看见鬼了这是真的吗", snapshot, None, None)
+        self.assertEqual((public, route, correction), (False, "按需", False))
+
+    def test_local_research_timeout_and_call_limit_notify_naturally_instead_of_silence(self):
+        from wxbot_framework.integrations.reply_budget import ReplyCallLimit, ReplyExpired
+        for exc, expected in ((ReplyCallLimit(), "模型调用预算不够用"), (ReplyExpired(), "时间预算到了")):
+            with self.subTest(exc=type(exc).__name__):
+                status = Mock()
+                waiter = ReplyWait(status)
+                self.addCleanup(waiter.close)
+                message = self.fixture.message("帮我查一下群里之前定好的路线")
+                budget = waiter.accept(message, self.ctx, 90)
+                budget.local_research()
+
+                def failing_turn():
+                    raise exc
+                    yield
+
+                for _ in waiter.wrap(failing_turn(), budget):
+                    pass
+                status.submit.assert_called_once()
+                facts = status.submit.call_args.args[2]
+                self.assertIn(expected, facts["结果"])
+
+    def test_slow_local_research_sends_natural_receipt_ack(self):
+        import threading
+        self.fixture.members.register("阿青", ROOM, "wxid_qing")
+        self.fixture.message("今天走北门。", sender="wxid_qing")
+        message = self.fixture.message("详细分析阿青这个人")
+        ack_sent = threading.Event()
+        model = self.ctx._llm = Mock()
+        def slow_plan(system, user, **kw):
+            if "当前日期" in json.loads(user):
+                return {"需要群内资料": True, "来源": ["原话"], "人物": ["阿青"]}
+            ack_sent.wait(2)
+            return {"完成": True}
+        def fake_text(system, user, **kw):
+            if "本群取材受理" in user:
+                ack_sent.set()
+                return "好嘞，我去翻翻群里之前的记录哈。"
+            return "翻了下没找到够下结论的记录。"
+        model.complete_json.side_effect = slow_plan
+        model.complete_text.side_effect = fake_text
+        self.ctx._jev = Mock()
+        self.ctx._jev.noul.return_value = [0.95, 0.02]
+        with patch("plugins.mention_chat.RESEARCH_ACK_DELAY", 0), \
+             patch("plugins.mention_chat.material_needs", return_value=(False, "人物详析", False)):
+            self._reply(message, message.text)
+        self.assertTrue(ack_sent.is_set())
+        texts = [v for _, v in self.fixture.backend.texts]
+        self.assertTrue(any("翻翻群里之前的记录" in t for t in texts))
 
     def test_room_research_preserves_time_to_write_from_earlier_evidence(self):
         self.fixture.message("路线定了，走北门。", sender="wxid_other")
@@ -485,15 +567,18 @@ class ChatEvidenceTests(unittest.TestCase):
         from wxbot_framework.integrations.llm import LLMConnectionError, LLMTimeoutError
         self.fixture.members.register("阿青", ROOM, "wxid_qing")
         self.fixture.message("今天走北门。", sender="wxid_qing")
-        for failure, expected in ((LLMConnectionError(), "请求查询计划失败"), (LLMTimeoutError(), "查询计划时超时")):
+        for failure, expected in ((LLMConnectionError(), "模型请求没连上"), (LLMTimeoutError(), "时间预算到了")):
             with self.subTest(failure=type(failure).__name__):
                 message = self.fixture.message("详细分析阿青这个人")
                 model = self.ctx._llm = Mock()
                 model.complete_json.side_effect = [{"需要群内资料": True, "来源": ["原话"], "人物": ["阿青"]}, failure]
+                model.complete_text.return_value = "刚想翻记录查一下，结果计划那步卡住了，这会儿没法答你。"
+                self.ctx._jev = Mock()
+                self.ctx._jev.noul.return_value = [0.95, 0.02]
                 with patch("plugins.mention_chat.material_needs", return_value=(False, "人物详析", False)):
                     self._reply(message, message.text)
-                self.assertIn(expected, self.fixture.backend.texts[-1][1])
-                model.complete_text.assert_not_called()
+                self.assertIn("卡住了", self.fixture.backend.texts[-1][1])
+                self.assertIn(expected, model.complete_text.call_args.args[1])
 
     def test_scope_selects_depth_for_writing_and_review_in_the_normal_reply_path(self):
         self.fixture.members.register("阿青", ROOM, "wxid_qing")

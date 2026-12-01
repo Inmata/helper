@@ -1,11 +1,13 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 from tests import test_mention_tools
 from tests.test_mention_tools import FakeJev, FakeMagpie
 from tests.test_mention_chat import mention
 from wxbot_framework.conversation.context_tools import MentionContext
 from wxbot_framework.conversation.members import ConversationSnapshot
-from wxbot_framework.conversation.reply_review import reply_evidence, review_reply
-from wxbot_framework.conversation.tool_router import REJECTED, UNAVAILABLE
+from wxbot_framework.conversation.reply_review import reply_evidence, review_cited_reply, review_reply
+from wxbot_framework.conversation.tool_router import ACCEPTED, REJECTED, UNAVAILABLE
 
 
 class ReviewJev(FakeJev):
@@ -25,6 +27,63 @@ class ReviewJev(FakeJev):
 
 
 class ReplyReviewTests(unittest.TestCase):
+    def test_citation_before_punctuation_and_uncited_scope_note_get_independent_checks(self):
+        from wxbot_framework.conversation.evidence_answer import extract_references
+        source = {"来源编号": "E1", "内容": "我先问完再定。"}
+        text, claims = extract_references("他提议先问<依据>E1</依据>。只看到了样本。")
+        self.assertEqual(claims, [("他提议先问。", ["E1"]), ("只看到了样本。", [])])
+        self.assertEqual(text, "他提议先问。只看到了样本。")
+        material = SimpleNamespace(local=(source,), coverage={"本轮已读条数": 1})
+        judge = Mock()
+        judge.noul.return_value = [0.01, 0.01]
+        result, answer, _, checked, cited = review_cited_reply(judge, "他怎么定的？", text, claims, material)
+        self.assertEqual((result.status, answer, checked, cited), (ACCEPTED, text, 1, 1))
+        self.assertIn("这项没有引用", judge.noul.call_args.args[1][1]["instructions"])
+        self.assertFalse(extract_references("原句<依据>E1</依据>。又一句<依据>坏编号</依据>")[1])
+
+    def test_partial_answer_must_still_answer_the_question_with_its_exceptions(self):
+        records = ({"来源编号": "E1", "内容": "青禾说，周末可以先试一趟。"},
+                   {"来源编号": "E2", "内容": "小满说，今天赶时间，没有试走。"})
+        material = SimpleNamespace(local=records, coverage={"本轮已读条数": 2})
+        claims = [("青禾建议周末先试一趟。", ["E1"]), ("小满每次也都会先试走。", ["E2"])]
+        for question, incomplete, expected in (("青禾提了什么建议？", 0.02, ACCEPTED),
+                                                ("两个人是否都先试走？也说例外。", 0.99, REJECTED)):
+            with self.subTest(question=question):
+                judge = Mock()
+                judge.noul.side_effect = [[0.01, 0.98], [incomplete]]
+                result, answer, batches, checked, cited = review_cited_reply(
+                    judge, question, "".join(s for s, _ in claims), claims, material)
+                self.assertEqual((result.status, batches, checked, cited), (expected, 2, 2, 1 if expected == ACCEPTED else 0))
+                self.assertEqual(answer, claims[0][0] if expected == ACCEPTED else "")
+                first, second = judge.noul.call_args_list
+                self.assertEqual(len(first.args[1]), 2)
+                self.assertEqual(second.args[0]["拟发送的回答"], claims[0][0])
+                self.assertEqual(second.args[0]["已剔除的待证说法"], [claims[1][0]])
+
+    def test_each_judgment_keeps_its_support_and_counterexample_without_a_fixed_citation_count(self):
+        from wxbot_framework.conversation.evidence_answer import extract_references, review_packets
+        records = [{"来源编号":f"E{i}", "类别":"群友原话","内容":f"日期{i}的本人观察"} for i in range(1,19)]
+        text, claims = extract_references("一次有明确原话。<依据>E1</依据>\n第二项涉及多个日期，也有例外。"
+                                         "<依据>" + ",".join(f"E{i}" for i in range(2,19)) + "</依据>")
+        self.assertNotIn("<依据>",text)
+        self.assertEqual(len(claims[0][1]),1)
+        self.assertEqual(len(claims[1][1]),17)
+        packets = review_packets(records,text,claims)
+        self.assertEqual(len(packets),1)
+        self.assertEqual(len(packets[0][1]),18)
+        _, unknown = extract_references("未经证实的说法。<依据>E200</依据>")
+        self.assertFalse(review_packets(records,text,unknown))
+        self.assertFalse(review_packets(records,text,[]))
+
+    def test_long_review_splits_between_conclusions_and_never_silently_loses_a_source(self):
+        from wxbot_framework.conversation.evidence_answer import review_packets
+        records = [{"来源编号":f"E{i}","类别":"本人陈述","内容":"证"*650} for i in range(8)]
+        claims = [(f"判断{i}",[f"E{i}"]) for i in range(8)]
+        packets = review_packets(records,"全部观察",claims)
+        self.assertGreater(len(packets),1)
+        self.assertEqual([s["来源编号"] for _,rows in packets for s in rows], [r["来源编号"] for r in records])
+        self.assertFalse(review_packets(records,"过大的单项结论",[("一句话",[r["来源编号"] for r in records])]))
+
     def test_evidence_retains_speakers_dates_bot_roles_and_memory_status(self):
         own = {"id": 1, "received_at": "2026-11-13T12:00:00Z", "text": "我买了鸡蛋"}
         other = {"id": 2, "received_at": "2026-11-13T12:01:00Z", "speaker_name": "小红", "speaker": "P2",

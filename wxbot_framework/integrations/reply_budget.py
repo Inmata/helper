@@ -14,6 +14,71 @@ class ReplyExpired(TimeoutError):
     pass
 
 
+def allocate_limits(requests, available):
+    """先满足小额需求，余量由仍有需求的项平分。"""
+    result = [0] * len(requests)
+    for remaining, i in zip(range(len(requests), 0, -1), sorted(range(len(requests)), key=requests.__getitem__)):
+        result[i] = min(requests[i], (available + remaining - 1) // remaining)
+        available -= result[i]
+    return result
+
+
+class ReadingBudget:
+    """整次艾特共用的资料额度。相同原话或档案修订再次出现时复用原额度。"""
+    items = 100
+    text_bytes = 16000
+
+    def __init__(self):
+        self.sources = {}
+        self.used_bytes = 0
+        self.call_limit = self.items
+        self.call_bytes = self.text_bytes
+
+    @property
+    def left(self):
+        return max(0, self.items - len(self.sources))
+
+    @property
+    def available(self):
+        return min(self.left, max(0, self.call_limit - len(self.sources)))
+
+    @property
+    def available_bytes(self):
+        return self.call_bytes - self.used_bytes
+
+    @contextmanager
+    def allot(self, additional, *, byte_share=None):
+        previous_limit, previous_bytes = self.call_limit, self.call_bytes
+        self.call_limit = min(previous_limit, len(self.sources) + additional)
+        if byte_share:
+            weight, remaining_weight = byte_share
+            self.call_bytes = self.used_bytes + self.available_bytes * weight // remaining_weight
+        try:
+            yield
+        finally:
+            self.call_limit, self.call_bytes = previous_limit, previous_bytes
+
+    @property
+    def exhausted(self):
+        return not self.left or self.used_bytes >= self.text_bytes
+
+    def excerpt(self, source, text, offset=0, *, additional_bytes=None):
+        fragments = self.sources.get(source)
+        if fragments is None and not self.available:
+            return ""
+        prior = (fragments or {}).get(offset, 0)
+        available = self.available_bytes
+        if additional_bytes is not None:
+            available = min(available, additional_bytes)
+        raw = text.encode("utf-8")[:prior + available]
+        excerpt = raw.decode("utf-8", errors="ignore")
+        if excerpt:
+            size = len(excerpt.encode("utf-8"))
+            self.sources.setdefault(source, {})[offset] = max(prior, size)
+            self.used_bytes += max(0, size - prior)
+        return excerpt
+
+
 @dataclass(frozen=True)
 class ReplyDraft:
     revision: int
@@ -33,6 +98,7 @@ class ReplyBudget:
         self.answer_until = self.deadline - 10
         self.calls = {}
         self.llm_limit = 3
+        self.reading = ReadingBudget()
         self.source_id = 0
         self.stage = "排队"
         self.closed = False

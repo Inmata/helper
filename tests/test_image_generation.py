@@ -104,6 +104,8 @@ class Jev:
         raise JevError("本机用例默认测试素材判断离线时的规划")
 
     def noul(self, state, questions, **options):
+        if "本段引用的依据和反例" in state.get("依据", {}):
+            return [0.01] * len(questions)
         if "当前群的别称" in state:
             raise JevError("本机用例默认测试语义服务离线时的选材")
         if "新的发言" in state and len(questions) == 1:

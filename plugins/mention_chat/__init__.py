@@ -18,6 +18,7 @@ from .portraits import MAX_REFERENCES, SELF_AVATAR_HINT, asks_portrait_list
 from wxbot_framework.conversation.slow_replies import SlowReplies
 from wxbot_framework.conversation.person_context import person_context
 from wxbot_framework.conversation.evidence_tools import ConversationEvidence
+from wxbot_framework.conversation.evidence_answer import CITATION_PROMPT, extract_references, source_view
 from wxbot_framework.conversation.person_search import requested_history, resolve_request, search_reply
 from wxbot_framework.conversation.reply_wait import ReplyWait
 from wxbot_framework.conversation.status_replies import StatusReplies
@@ -35,7 +36,8 @@ from wxbot_framework.conversation.mention_tools import (ALL_IMAGES, IMAGE_WINDOW
                                                         SEARCH_RETRY_SECONDS, MentionTools, ToolOutcome, ToolResult,
                                                         previous_question, public_search_topic, read_tool_options,
                                                         strip_links)
-from wxbot_framework.conversation.reply_review import VOICE_CAPABILITY, correction_evidence, reply_evidence, review_reply
+from wxbot_framework.conversation.reply_review import (VOICE_CAPABILITY, correction_evidence, reply_evidence,
+                                                       review_cited_reply, review_reply)
 from wxbot_framework.conversation.turns import (COLLECT_SECONDS, TurnFocus, exchange_intent, judge_turn,
                                                 likely_incomplete, recent_exchange, turn_intents, turn_key)
 from wxbot_framework.conversation.tool_router import ACCEPTED, REJECTED, JevToolRouter
@@ -1085,7 +1087,7 @@ class Plugin:
                     if active_budget is not None:
                         with active_budget.lock:
                             if gather_local and not fresh:
-                                active_budget.llm_limit = max(7, active_budget.llm_limit)
+                                prepare_until = active_budget.local_research()
                             else:
                                 active_budget.llm_limit = max(5, active_budget.llm_limit)
                     lookup = self._tools(ctx).search if fresh and self.tools is not None else None
@@ -1129,6 +1131,8 @@ class Plugin:
                 yield from respond(matches.clarification(), QA)
                 return
             answer_question = clean_query
+            cited_local = bool(investigation and investigation.coverage and investigation.local and not fresh)
+            incomplete = "这次查到了群内资料，但没能核实出可以回答这个问题的结论。"
             if investigation and investigation.coverage:
                 quote = None
                 facts, matches = (), CorrectionMatches()
@@ -1143,7 +1147,16 @@ class Plugin:
                     return
                 if not investigation.local and not personal:
                     note = investigation.coverage.get("判断")
-                    yield from respond(note or "这次在允许的范围内没有找到能回答这个问题的资料。", QA)
+                    if note in ("取材预算用尽", "取材提前结束"):
+                        text = "这次没能在可用的时间内核实出答案。"
+                    elif investigation.coverage.get("来源"):
+                        labels = {"read_profile": "档案", "search_messages": "原话", "summarize_person": "总结", "read_corrections": "更正"}
+                        sources = "、".join(labels[name] for name in investigation.coverage["来源"])
+                        people = "、".join(investigation.coverage.get("人物", ()))
+                        text = f"从{people or '本群'}允许查的{sources}里，没有找到能回答这个问题的资料。"
+                    else:
+                        text = "这次还没确认可以查哪些资料、查哪个时段。能再说具体一点吗？"
+                    yield from respond(text, QA)
                     return
             if personal:
                 person_fallback = search_reply(personal)
@@ -1160,11 +1173,12 @@ class Plugin:
                                 [[row["消息编号"] for row in item["消息"]] for item in personal])
                 snapshot = replace(snapshot, messages=(), group_messages=(), history=(), participants=())
                 quote = None
+                if cited_local:
+                    person_fallback = incomplete
                 remember_draft(person_fallback)
             if catch_up and not missing_quote and not self_facts and investigation is None and not matches.facts:
                 rows = snapshot.group_messages
-                with work("写回复", active_budget.answer_until if active_budget and investigation and investigation.coverage
-                          else active_budget.deadline if active_budget else None):
+                with work("写回复", active_budget.deadline if active_budget else None):
                     reply = Dialogue(ctx.llm_for(message, personality=personality, for_reply=True),
                                      display_timezone=ctx.display_timezone).catch_up(rows, clean_query, quote=quote)
                 self._ensure_running()
@@ -1211,7 +1225,7 @@ class Plugin:
             material = [{"id": row["消息编号"], "name": item["对象"], "time": row["时间"], "text": row["内容"]}
                         for item in personal or () for row in item["消息"]]
             if investigation and investigation.coverage:
-                material = [{"id": r["消息编号"], "name": r["发言人"], "time": r["时间"], "text": r["内容"],
+                material = [{"来源编号":r["来源编号"], "id": r["消息编号"], "name": r["发言人"], "time": r["时间"], "text": r["内容"],
                              "类别": r["类别"], "起点": r.get("起点", 0)} for r in investigation.local if "消息编号" in r]
             if can_prepare():
                 with work("查群聊资料", prepare_until):
@@ -1233,7 +1247,7 @@ class Plugin:
                 options["turn_context"] = "\n".join(filter(None, (options.get("turn_context"), outcome.context, outcome.ask)))
             local = tuple(row for row in investigation.local if not (personal or investigation.coverage) or "消息编号" not in row) if investigation else ()
             if local and (personal or investigation.coverage):
-                options["person_sources"] = local
+                options["person_sources"] = [source_view(row) for row in local] if cited_local else local
             elif local:
                 options["turn_context"] = "\n".join(filter(None, (options.get("turn_context"),
                     "本轮已找到的群聊资料（档案保留类别；聊天总结是归纳，直接引语须采用本人原话）：" +
@@ -1268,19 +1282,27 @@ class Plugin:
                     "\n可调用本群的资料工具。若这次交付需要核对原话、统计、档案、总结或历史更正，"
                     "而手头资料还支撑不了结论，此刻只输出 <查本群资料>。已给材料足以完成的任务直接作答。")
 
+            claims = None
+            if cited_local:
+                options["system"] = options.get("system", SYSTEM) + CITATION_PROMPT
+
             def generate(*, guidance="", revision=None):
+                nonlocal claims
                 self._ensure_running()
                 prompt_options = options if not guidance else {
                     **options, "system": options.get("system", SYSTEM) + "\n" + guidance,
                 }
-                with work("写回复", active_budget.deadline if active_budget else None):
-                    text = personality_text(Dialogue(ctx.llm_for(message, personality=personality, for_reply=True)).reply(
+                write_until = (active_budget.answer_until if cited_local else active_budget.deadline) if active_budget else None
+                with work("写回复", write_until):
+                    text = Dialogue(ctx.llm_for(message, personality=personality, for_reply=True)).reply(
                         snapshot, knowledge=context.knowledge, style=context.style,
                         speaker_profile=context.speaker_profile, people=context.people, person_messages=context.person_messages,
                         room_game=self.game_context(game) if game else None, quote=quote,
                         question=answer_question, revision=revision, self_facts=self_facts,
-                        corrections=correction_material, **prompt_options),
-                        personality.name)
+                        corrections=correction_material, **prompt_options)
+                    if cited_local:
+                        text, claims = extract_references(text)
+                    text = personality_text(text, personality.name)
                 text, preference = voice_reply_format(text) if can_voice else (text, None)
                 if not text:
                     raise LLMFormatError("大模型对话结果格式不正确")
@@ -1291,8 +1313,8 @@ class Plugin:
             except LLMContentBlocked:
                 raise
             except LLMConnectionError:
-                if personal:
-                    yield from respond(person_fallback, QA)
+                if personal or cited_local:
+                    yield from respond(incomplete if cited_local else person_fallback, QA)
                     return
                 if active_budget is None:
                     raise
@@ -1300,9 +1322,9 @@ class Plugin:
                     before_send()
                 reply, voice_preference = generate()
             except (LLMError, ReplyExpired):
-                if not personal:
+                if not (personal or cited_local):
                     raise
-                yield from respond(person_fallback, QA)
+                yield from respond(incomplete if cited_local else person_fallback, QA)
                 return
             self._ensure_running()
             if reply.strip() == "<查本群资料>":
@@ -1331,13 +1353,23 @@ class Plugin:
                                 verified.setdefault(fact.id, fact.material())
                 if not (fresh or review_facts or checked_search or group_attribution or verified):
                     break
-                with work("核对回复", min(active_budget.answer_until, active_budget.deadline-ctx.reply_send_seconds(reply, display))
-                          if active_budget and investigation and investigation.coverage else active_budget.deadline if active_budget else None):
+                review_until = active_budget.deadline if active_budget else None
+                if active_budget and cited_local:
+                    review_until -= ctx.reply_send_seconds(reply, display)
+                with work("核对回复", review_until):
                     if fresh:
                         public_review = review_current_answer(judge, clean_query, reply, investigation.public_text,
                                                               now=self.members.now())
                         accepted = public_review == ACCEPTED
                         contradicts = False
+                    elif cited_local:
+                        decision, checked_text, batches, checked, cited = review_cited_reply(judge, answer_question, reply, claims, investigation)
+                        accepted = decision.status == ACCEPTED
+                        if accepted:
+                            reply = checked_text
+                        contradicts = False
+                        ctx.logger.info("取材答复核对：锚点=%s 状态=%s 复核批次=%d 送核来源=%d 定稿引用=%d 原因=%s",
+                                        snapshot.anchor_id, decision.status, batches, checked, cited, decision.error)
                     else:
                         evidence = reply_evidence(snapshot, context, quote=quote, quote_is_bot=quote_is_bot,
                             tools=outcome.payload(), room_game=self.game_context(game) if game else None,
@@ -1357,11 +1389,12 @@ class Plugin:
                                         decision.correction, list(verified), decision.error)
                 if accepted:
                     break
-                can_revise = not personal or fresh or decision.status == REJECTED
+                can_revise = fresh or decision.status == REJECTED or not (personal or cited_local)
                 if attempt == 0 and can_revise and (active_budget is None or active_budget.clock() + 8 < active_budget.answer_until):
                     try:
                         reply, voice_preference = generate(revision=reply, guidance=(
-                            "按已有资料答当前问题，删掉没有依据的细节。纠错时区分群友和机器人各自说过的话，"
+                            "按已有资料答当前问题，删掉没有依据的细节。每个独立判断分别给出实际所需的依据编号和相关反例。"
+                            if cited_local else "按已有资料答当前问题，删掉没有依据的细节。纠错时区分群友和机器人各自说过的话，"
                             "公开资料只支持其中一部分时，只写那部分的出处和时间，并具体指出余下哪个说法缺依据。"
                             + ("用已核实纠错对齐同一对象、关系和时间，删改明确冲突的断言。" if verified else "")))
                         continue
@@ -1372,7 +1405,9 @@ class Plugin:
                             raise
                 if inventory:
                     return
-                if personal:
+                if cited_local:
+                    reply = incomplete
+                elif personal:
                     reply = person_fallback
                 elif contradicts and matches.answers:
                     reply = "；".join(row.statement.rstrip("。") for row in matches.answers) + "。"

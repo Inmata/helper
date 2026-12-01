@@ -64,7 +64,11 @@ class StrategyTests(unittest.TestCase):
         ev.targets = (key,)
         page = ev.search_messages(person=key, order="spread", limit=3)
         self.assertEqual(len({r["时间"][:10] for r in page["消息"]}), 3)
-        following = ev.search_messages(cursor=page["下一页"])
+        following = ev.search_messages(cursor=page["下一页"], limit=1)
+        second_part = ev.search_messages(cursor=following["下一页"], limit=2)
+        full_page = ev.search_messages(cursor=page["下一页"])
+        self.assertEqual([r["消息编号"] for r in following["消息"] + second_part["消息"]],
+                         [r["消息编号"] for r in full_page["消息"]])
         self.assertFalse({r["消息编号"] for r in page["消息"]} & {r["消息编号"] for r in following["消息"]})
         hit = ev.search_messages(person=key, keywords=["定案"])["消息"][0]
         self.assertIn("南门", hit["内容"])
@@ -72,6 +76,9 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(tail["焦点"]["内容"], "最后定案为南门")
         self.assertIsNone(tail["下个原文位置"])
         self.assertTrue(all(r["发言人"] == "测试成员" for r in tail["前后文"]))
+        focus_only = ev.read_context(hit["来源编号"], offset=1100, neighbors=0)
+        self.assertEqual(focus_only["前后文"], [])
+        self.assertNotIn("实际回复对象", focus_only)
         with self.assertRaises(ContextToolError):
             ev.search_messages(person="别人", cursor=page["下一页"])
 
@@ -93,7 +100,7 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(material.person_queries[0]["状态"],"未找到人物")
         self.assertFalse(material.local)
 
-    def test_profile_only_counts_every_item_pages_to_the_end_and_protects_manual_revision(self):
+    def test_profile_only_counts_every_item_and_reads_within_the_turn_limit(self):
         from test_image_generation import LOCAL_EDITOR
         self.say("之前定北门")
         entity = self.knowledge.member_entity(daily.ROOM, daily.CAT)
@@ -121,13 +128,16 @@ class StrategyTests(unittest.TestCase):
                 last = state["取材记录"][-1][0]["结果"]
                 if last["还有更多"]:
                     return {"工具调用": [{"名称": "read_profile", "参数": {"cursor": last["下一页"]}}]}
-                owner.assertEqual(last["返回条数"], 4)
+                owner.assertEqual(last["返回条数"], 100)
+                owner.assertEqual(last["本轮还可新增条数"], 0)
+                owner.assertNotIn("下一页", last)
                 return {"完成": True}
         with patch.object(ev, "_query", side_effect=AssertionError("仅档案不得读取原话概况")):
             material = gather_local_material(Planner(), ev, ev.message.text, None, resolve_request(ev, ev.message.text),
                                            guard=nullcontext, logger=logging.getLogger())
-        self.assertEqual(len(material.local), 204)
-        manual = next(r for r in material.local if r["条目编号"] == first)
+        self.assertEqual(len(material.local), 100)
+        another = self.question("只查档案中的地点")
+        manual = another.read_profile("测试成员", topic="地点")["资料"][0]
         self.assertEqual((manual["内容"], manual["当前依据"], manual["原始消息"]), ("南门", "人工修订", []))
         self.assertTrue(any(r["原始消息"] == [original["id"]] for r in material.local))
         ev.bounds = {"recent": 2}
@@ -149,6 +159,106 @@ class StrategyTests(unittest.TestCase):
         people, sources, bounds, _ = interpret_scope(Plan(), ev.message.text, ev, previous=previous)
         self.assertEqual((people, sources), (["测试成员"], ("read_profile",)))
         self.assertEqual(bounds, {"recent": 2, "date_from": "2026-09-01", "date_to": "2026-09-30"})
+
+    def test_mixed_tools_share_one_allowance_including_future_pages_and_summary(self):
+        from wxbot_framework.integrations.reply_budget import CURRENT, ReplyBudget
+        for day in range(30):
+            self.now += timedelta(days=1)
+            for n in range(5):
+                self.say(f"第{day}天的第{n}条记录" + "话"*120)
+        entity = self.knowledge.member_entity(daily.ROOM, daily.CAT)
+        with self.store.transaction():
+            for n in range(130):
+                self.knowledge.put(daily.ROOM, entity["id"], f"档案{n}", "本人陈述", f"档案记录{n}" + "档"*120)
+        class Planner:
+            def complete_json(self, system, user, **kwargs):
+                payload = json.loads(user)
+                if "当前日期" in payload:
+                    return {"需要群内资料":True, "来源":["原话","档案","总结"], "人物":["测试成员"]}
+                if not payload["取材记录"]:
+                    return {"工具调用":[{"名称":"read_profile", "参数":{"limit":100}},
+                                       {"名称":"search_messages", "参数":{"order":"spread","limit":100}}],
+                            "取完直接作答":True}
+                raise AssertionError("一批取完即可作答，不应再调用规划模型")
+        budget = ReplyBudget(time.monotonic())
+        token = CURRENT.set(budget)
+        try:
+            ev = self.question("给新同事介绍一下测试成员")
+            material = gather_local_material(Planner(),ev,ev.message.text,None,resolve_request(ev,ev.message.text),
+                                             guard=nullcontext,logger=logging.getLogger())
+            self.assertEqual(len(material.local),100)
+            raw = [r for r in material.local if "消息编号" in r]
+            self.assertEqual(len(raw),50)
+            self.assertEqual(len({r["时间"][:10] for r in raw}),30)
+            self.assertEqual(budget.reading.left,0)
+            second = self.question("查一下此前的材料")
+            second.bounds = {"message_kind":"chat"}
+            second.summarize_in_reply = True
+            summary = second.summarize_person("测试成员",all_history=True)
+            self.assertEqual(summary["候选条数"],150)
+            self.assertTrue({r["消息编号"] for r in summary["消息"]} <= {r["消息编号"] for r in raw})
+            self.assertEqual(second.history_stats(person="测试成员")["总条数"],150)
+            self.assertEqual(len(budget.reading.sources),100)
+        finally:
+            CURRENT.reset(token)
+
+    def test_long_cross_date_sample_shares_byte_budget_over_all_days(self):
+        for n in range(35):
+            self.now += timedelta(days=1)
+            self.say(f"第{n}天" + "长记录"*350)
+        ev = self.question()
+        ev.bounds = {"message_kind":"chat"}
+        records = ev.search_messages(person="测试成员",order="spread",limit=100)["消息"]
+        self.assertEqual(len(records),35)
+        self.assertTrue(all(0 < len(r["内容"]) < r["全文字数"] for r in records))
+        self.assertLessEqual(sum(len(r["内容"].encode("utf-8")) for r in records),ev.reading.text_bytes)
+        self.assertEqual(len(ev.reading.sources),35)
+
+    def test_one_row_per_day_rotates_between_different_parts_of_the_day(self):
+        for day in range(15):
+            self.now += timedelta(days=1)
+            for slot in range(5):
+                self.say(f"当天第{slot}段")
+        ev = self.question()
+        data = ev.search_messages(person="测试成员", order="spread", limit=15)["消息"]
+        self.assertEqual(len({row["时间"][:10] for row in data}), 15)
+        self.assertEqual({row["内容"] for row in data}, {f"当天第{n}段" for n in range(5)})
+
+    def test_activity_and_date_samples_answer_different_questions_about_the_same_history(self):
+        for day in range(9):
+            self.now += timedelta(days=1)
+            self.say(f"安静日第{day}天有一次讨论")
+        self.now += timedelta(days=1)
+        for position in range(91):
+            self.say("临时改过一次集合地点" if position == 77 else f"活跃日发言{position}")
+        ev = self.question()
+        volume = ev.search_messages(person="测试成员", order="volume", limit=10)
+        dates = ev.search_messages(person="测试成员", order="spread", limit=10)
+        self.assertEqual(len({row["时间"][:10] for row in dates["消息"]}), 10)
+        self.assertEqual(sum(row["内容"].startswith("活跃日") for row in volume["消息"]), 9)
+        first_ids = {r["消息编号"] for r in volume["消息"]}
+        following = ev.search_messages(cursor=volume["下一页"], limit=4)
+        self.assertFalse(first_ids.intersection(r["消息编号"] for r in following["消息"]))
+        self.assertFalse(any("改过" in r["内容"] for r in volume["消息"] + dates["消息"]))
+        hits = ev.search_messages(person="测试成员", keywords=["改过"], limit=2)
+        self.assertEqual([row["内容"] for row in hits["消息"]], ["临时改过一次集合地点"])
+
+    def test_named_counts_and_group_comparison_have_different_denominators(self):
+        self.say("我的发言")
+        for n in range(4):
+            self.say(str(n), daily.OTHER)
+        ev = self.question()
+        target = ev.find_people("测试成员")["候选"][0]["人物编号"]
+        ev.targets = (target,)
+        ev.bounds = {"speaker":"member","message_kind":"chat"}
+        single = ev.history_stats(person=target,group_by="speaker")
+        self.assertEqual(single["总条数"],1)
+        self.assertNotIn("排名",single)
+        ev.bounds["compare_room"] = True
+        compared = ev.history_stats(person=target,group_by="speaker")
+        self.assertEqual(compared["比较人数"],2)
+        self.assertEqual([(r["名次"],r["条数"]) for r in compared["排名"]],[(2,1)])
+        self.assertEqual(len(ev.reading.sources),0)
 
     def test_send_reserve_uses_the_mention_and_each_actual_part(self):
         self.service.text_delay = TextSendDelay(min_seconds=0.2, max_seconds=0.2)

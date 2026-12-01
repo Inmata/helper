@@ -4,14 +4,16 @@ import unicodedata
 from dataclasses import dataclass
 
 from .context_tools import ContextToolError, ContextTools
+from .evidence_answer import tool_view
 from .evidence_tools import ConversationEvidence, tool
 from .history_query import calendar_bound, number
 from .person_search import PersonRequest, history_options, person_tools, resolve_request, source_limit, summary_limit
 from .tool_loop import run_tools
 from .tool_router import ACCEPTED, REJECTED, UNAVAILABLE
 from ..integrations.jev import JevError
+from ..integrations.reply_budget import allocate_limits
 from ..integrations.llm import LLMContentBlocked, LLMError, LLMFormatError
-from ..timeutil import BEIJING, format_local
+from ..timeutil import BEIJING, format_local, parse_utc
 
 
 ROUTING = (
@@ -74,11 +76,20 @@ class AnswerMaterial:
         return "\n\n".join(row["内容"] for row in self.public)
 
 
-PERSON_SYSTEM = """你负责判断当前答复需要什么证据。先看允许范围和资料概况，再选择工具、参数、样本范围和停止条件。
-精确数量、并列和分母查 history_stats。要找谁说过一件事可先从事件搜起。日期分散时可跨日取样，再查相关话题、相反例子及上下文。
+PERSON_SYSTEM = """你负责判断当前答复需要什么证据。先看允许范围和资料概况，再选择工具、参数和停止条件。
+在“计划”里说明要核实什么、各来源和各对象各读多少条及理由。总额度是上限，取到足够证据就停；并非每题都用满。
+总数和日期分布由数据库统计，不占阅读条数。找具体事实只取命中和必要上下文；比较时兼顾各方、时期和反例。
+先判断要代表什么。按消息量看平常表现可用 order=volume，活跃日占更多份额；看跨时段变化用 order=spread，安静的日期也有席位。
+综合问题可以组合两种取法、定向搜索或档案。不确定哪件事会改变结论时，留出一部分额度验证它；数量、比例和是否补查由你按这次概况决定。
+要核实少见的例外、后续更正或一句原话，应在整个允许范围内定向找、核对语境。样本没出现只能说这批没看到，无法从样本断言从不、全部或精确频率。
+原话、档案、总结底稿、翻页、上下文共用任务中列出的剩余额度；在各调用的参数里分配数量。每次结果会带回还可读多少。
+独立查询放一批，需要先看结果才能决定下一步就继续查。若这批资料取到就足以写正文，同时返回“取完直接作答”:true。
+精确数量、并列和分母查 history_stats。单人的计数只说明此人的情况，全群比较必须有相同范围下全群的统计。
+要找谁说过一件事可先从事件搜起。日期分散时可跨日取样，再查相关话题、相反例子及上下文。
 长期观察要看不同场合。只有一件事就只评价这件事。档案、总结和原话要按原始消息去重；人工修订按当前修订归因。
-用户要求的原句要回到原文；片段之外的内容可按词或字符位置回读。具体问题答案已找到就停。词没命中时考虑换词或放宽本次查询，
-用户的硬限制始终生效。第一批调用可附上“计划”，一句话写准备取哪些资料。资料仍有缺口时说明已查范围、缺什么。
+用户要求的原句要回到原文；片段之外的内容可按词或字符位置回读。具体问题答案已找到就停。
+关键词是字面匹配。若某个对象的命中很少或都重复，先用简短词、不同表达或跨日抽样核对，再决定能概括到什么程度。
+用户的硬限制始终生效。首批和调整策略时，在“计划”中简短列出要查的对象、选法、数量和停查条件。资料仍有缺口时说明已查范围、缺什么。
 结束返回 {"完成":true,"依据":["实际引用的来源编号"],"判断":"实际覆盖、结论适用范围或尚缺什么","需要确认":"仅有必要时填给群友的具体追问"}。
 不会代替用户授权发图、修改资料或跨群查询。"""
 
@@ -91,7 +102,8 @@ SCOPE_PROMPT = """只解释这次请求交付什么及取证的硬限制。此�
 先锁最近N条再查和在匹配中只返回N条是两种约束，分别填写。独立文字任务资料已在引用中或闲聊时设为false。
 人物是要查明的答案（如某件事谁最先说、先排名再总结）时留空。特定个人但没有可靠名字时用请求人、本次艾特、引用作者或原称呼，不猜别名。
 续问返回“承接上轮”:true，以及“改动”数组，按用户明确替换的条件填写：人物、来源、时段、候选数量、输出数量、发言类型。
-新任务独立。不要补入用户没有要求的筛选。"""
+新任务独立。不要补入用户没有要求的筛选。只有回答确实需要将指定的人与整个群比较，而且用户允许此总体，
+才额外返回 "与全群比较":true；它只允许计算同口径名次，普通人物分析无需扩大比较范围。"""
 
 
 def interpret_scope(model, question, evidence, quote=None, previous=None):
@@ -129,6 +141,8 @@ def interpret_scope(model, question, evidence, quote=None, previous=None):
     kind = {"仅命令": "commands", "含命令": "all", "普通聊天": "chat"}.get(raw.get("消息类型"))
     if kind:
         bounds["message_kind"] = kind
+    if raw.get("与全群比较") is True:
+        bounds["compare_room"] = True
     if prior and raw.get("承接上轮") is True:
         changes = raw.get("改动", [])
         if not isinstance(changes, list):
@@ -146,6 +160,33 @@ def interpret_scope(model, question, evidence, quote=None, previous=None):
     return people, sources, bounds, str(raw.get("目标") or question)[:800]
 
 
+def reading_windows(reading, calls, available):
+    """独立查询的合计超支时先满足小额查询，再把余量分给同批其余查询。统计不占条数。"""
+    requested = {}
+    defaults = {"search_messages": 12, "read_profile": 16, "read_memory": 16, "summarize_person": 100,
+                "read_context": 11, "read_corrections": 100}
+    for i, call in enumerate(calls):
+        name, args = call["名称"], call["参数"]
+        if name in defaults:
+            field = "sample_size" if name == "summarize_person" else "limit"
+            default = 100 if name == "read_profile" and args.get("full") else defaults[name]
+            value = args.get(field, default)
+            if name == "read_context" and type(args.get("neighbors")) is int:
+                value = 2 * args["neighbors"] + 1
+            requested[i] = min(value, reading.items) if type(value) is int and value > 0 else defaults[name]
+    amounts = [available] * len(calls)
+    for i, count in zip(requested, allocate_limits(list(requested.values()), available)):
+        amounts[i] = count
+    windows = []
+    remaining_weight = sum(requested.values())
+    for index, amount in enumerate(amounts):
+        weight = requested.get(index, 0)
+        share = (weight, remaining_weight) if weight else None
+        windows.append(reading.allot(amount, byte_share=share))
+        remaining_weight -= weight
+    return windows
+
+
 def gather_person_material(model, evidence, request, names, *, guard, logger, bounds=None, objective=None):
     """受限目录、概况、查询和正文使用同一个快照。未限定查询对象时允许从群内事件查找作者。"""
     options = history_options(request.question)
@@ -155,11 +196,16 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
         if quantity and quantity <= 5000:
             bounds["recent"] = quantity
     evidence.bounds = {"范围": "提问前本群保留记录", **bounds}
+    opening = len(evidence.reading.sources)
+    def available():
+        used = len(evidence.reading.sources) - opening
+        return min(evidence.reading.left, max(0, bounds.get("output_limit", evidence.reading.items)-used))
     evidence.targets = request.targets
     evidence.bounds.setdefault("speaker", "member")
-    if not request.targets:
+    if not request.targets or objective is not None:
         evidence.bounds.setdefault("message_kind", "chat")
     targets = {key: evidence.people[key]["name"] for key in request.targets}
+    evidence.summarize_in_reply = "search_messages" in names
     allowed = set(names)
     if "search_messages" in allowed:
         allowed.update(("history_stats", "read_context"))
@@ -191,11 +237,32 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
             args["person"] = key
         if name in ("search_messages", "read_profile") and evidence.bounds.get("output_limit"):
             args["limit"] = min(number(args.get("limit", 100), 100), evidence.bounds["output_limit"])
+        before = len(evidence.reading.sources)
         if name == "search_messages":
-            args.setdefault("order", "latest")
-        value = evidence.tools.call(name, **args)
-        outputs.append({"工具": name, **value})
-        return value
+            if args.get("cursor"):
+                args["order"] = evidence._resume(args["cursor"], name, args.get("person"))["order"]
+            else:
+                args.setdefault("order", "latest")
+                if evidence.reading.available and type(args.get("limit", 12)) is int:
+                    args["limit"] = min(args.get("limit", 12), evidence.reading.available)
+        with evidence.reading.allot(available()):
+            value = evidence.tools.call(name, **args)
+        if not available() and "下一页" in value:
+            value.pop("下一页")
+            value["还有更多"] = False
+        measure = {"新增阅读条数": len(evidence.reading.sources)-before}
+        if name == "search_messages":
+            rows = value.get("消息", ())
+            measure.update(排序=args.get("order"), 不同摘录数=len({r["内容"].strip() for r in rows}),
+                           覆盖发言日数=len({parse_utc(r["时间"]).astimezone(BEIJING).date() for r in rows}))
+        outputs.append({"工具": name, **value, **measure})
+        parameters = {key: args[key] for key in ("person", "group_by", "order", "limit", "sample_size", "neighbors", "ranks")
+                      if key in args}
+        logger.info("本群取材分配：锚点=%s 工具=%s 参数=%s 新增=%d 覆盖发言日数=%s 不同摘录数=%s 剩余=%d",
+                    evidence.snapshot.anchor_id, name, parameters, measure["新增阅读条数"],
+                    measure.get("覆盖发言日数"), measure.get("不同摘录数"), available())
+        return {**tool_view(value), **measure, "本轮还可新增条数": available(),
+                "本轮还可读正文字节": evidence.reading.text_bytes - evidence.reading.used_bytes}
     for name in evidence.tools.names():
         if name not in allowed:
             continue
@@ -211,9 +278,11 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
     single_command = len(names) == 1 and names[0] in ("read_profile", "summarize_person") and targets and objective is None
     if not single_command and callable(getattr(model, "complete_json", None)):
         try:
-            decision = run_tools(model, PERSON_SYSTEM, {"当前问题": request.question, "交付目标": objective or request.question,
-                "已确认的人物": targets, "范围": evidence.bounds, "可用资料概况": overview}, catalog, guard=guard,
-                logger=logger, rounds=4, max_tokens=None, repair=False, allow_plan=True)
+            decision = run_tools(model, PERSON_SYSTEM, {"消息编号": evidence.snapshot.anchor_id, "当前问题": request.question, "交付目标": objective or request.question,
+                "已确认的人物": targets, "范围": evidence.bounds, "可用资料概况": overview,
+                "可再阅读条数": available()}, catalog, guard=guard,
+                logger=logger, rounds=4, max_tokens=None, repair=False, allow_plan=True,
+                allocate=lambda calls: reading_windows(evidence.reading, calls, available()))
         except LLMContentBlocked:
             raise
         except (LLMError, TimeoutError) as exc:
@@ -253,14 +322,16 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
         ids = {r["来源编号"] for r in chosen}
         queries = tuple({**q, "消息": [r for r in q["消息"] if r["来源编号"] in ids],
                          "资料": [r for r in q.get("资料", ()) if r["来源编号"] in ids]} for q in queries)
-    coverage = [{k: r[k] for k in ("工具", "对象", "范围", "关键词", "状态", "匹配总数", "返回条数", "还有更多", "覆盖条数", "总条数")
+    coverage = [{k: r[k] for k in ("工具", "对象", "范围", "关键词", "状态", "匹配总数", "返回条数", "还有更多", "候选条数", "覆盖条数", "总条数", "新增阅读条数", "排序", "覆盖发言日数", "不同摘录数", "比较范围")
                  if k in r} for r in outputs]
     metadata = {"范围": evidence.bounds, "人物": list(targets.values()), "来源": list(names), "概况": overview, "查询结果": coverage, "判断": str(decision.get("判断") or "")[:600],
                 "需要确认": str(decision.get("需要确认") or "")[:240]}
     roots = {mid for row in chosen for mid in row.get("原始消息", ())}
     metadata["可追溯的不同原始消息数"] = len(roots)
-    logger.info("本群取材结束：锚点=%s 工具=%s 入选来源=%d 不同原始消息=%d 需确认=%s",
-                evidence.snapshot.anchor_id, [r["工具"] for r in outputs], len(chosen), len(roots), bool(metadata["需要确认"]))
+    metadata["本轮已读条数"] = len(evidence.reading.sources)
+    logger.info("本群取材结束：锚点=%s 工具=%s 入选来源=%d 已读条数=%d 正文字节=%d 需确认=%s",
+                evidence.snapshot.anchor_id, [r["工具"] for r in outputs], len(chosen), len(evidence.reading.sources),
+                evidence.reading.used_bytes, bool(metadata["需要确认"]))
     return AnswerMaterial(chosen, (), chosen, queries, metadata)
 
 

@@ -394,7 +394,26 @@ class ChatEvidenceTests(unittest.TestCase):
         public.assert_not_called()
         self.assertIn("带伞", self.fixture.backend.texts[-1][1])
 
-    def test_preparation_timeout_leaves_firsthand_material_and_sixty_seconds_for_text(self):
+    def test_unavailable_evidence_review_does_not_send_the_draft_or_a_raw_search_template(self):
+        from wxbot_framework.integrations.jev import JevError
+        self.fixture.members.register("阿青", ROOM, "wxid_qing")
+        self.fixture.message("早上摔碎了一个杯子。", sender="wxid_qing")
+        message = self.fixture.message("结合群聊分析一下阿青")
+        self.ctx._llm = Mock()
+        self.ctx._llm.complete_json.side_effect = [
+            {"需要群内资料":True,"来源":["原话"],"人物":["阿青"]}, images_test.lookup("search_messages"), {"完成":True}]
+        self.ctx._llm.complete_text.return_value = "阿青做事总是很马虎。<依据>E1</依据>"
+        self.ctx._jev = Mock()
+        self.ctx._jev.noul.side_effect = JevError("复核连接中断")
+        self._reply(message,message.text)
+        texts = [v for _,v in self.fixture.backend.texts]
+        self.assertEqual(len(texts),1)
+        self.assertIn("没能核实",texts[0])
+        self.assertNotIn("杯子",texts[0])
+        self.assertNotIn("马虎",texts[0])
+        self.assertNotIn("<依据>",texts[0])
+
+    def test_room_research_can_use_fifty_five_seconds_and_still_deliver_earlier_evidence(self):
         self.fixture.message("路线定了，走北门。", sender="wxid_other")
         for number in range(13):
             self.fixture.message(f"闲聊 {number}", sender="wxid_other")
@@ -404,16 +423,16 @@ class ChatEvidenceTests(unittest.TestCase):
         model = self.ctx._llm = Mock()
 
         def plan(system, user, **options):
-            self.assertEqual(remaining(45, kind="llm"), 20)
+            self.assertEqual(remaining(60, kind="llm"), 55)
             if "当前日期" in json.loads(user):
                 return {"需要群内资料": True, "来源": ["原话"], "人物": []}
             if not json.loads(user)["取材记录"]:
                 return images_test.lookup("search_messages", keywords=["路线"])
-            now[0] = 20
+            now[0] = 55
             raise TimeoutError()
 
         def answer(system, user, **options):
-            self.assertEqual(remaining(60, kind="llm"), 60)
+            self.assertEqual(remaining(60, kind="llm"), 25)
             self.assertIn("走北门", user)
             return "走北门。"
 

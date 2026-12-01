@@ -88,29 +88,47 @@ class HistoryQuery:
         return {r["day"]: r["n"] for r in self.rows("""SELECT date(received_at,'+8 hours') day,
             count(*) n FROM matched GROUP BY day ORDER BY day""")}
 
-    def ranking(self, ranks):
-        return self.rows("""SELECT * FROM (SELECT sender_id,count(*) n,
+    def ranking(self, ranks, *, sender=None):
+        number(ranks, 100)
+        condition, value = ("sender_id=?", sender) if sender else ("place<=?", ranks)
+        return self.rows("""SELECT * FROM (SELECT sender_id,count(*) n,count(*) OVER () population,
             dense_rank() OVER (ORDER BY count(*) DESC) place FROM matched GROUP BY sender_id)
-            WHERE place<=? ORDER BY place,sender_id""", number(ranks, 100))
+            WHERE """ + condition + " ORDER BY place,sender_id", value)
 
-    def page(self, order, limit, offset):
+    def page(self, order, limit, offset, *, latest=None, take=None):
         number(limit, 100)
         number(offset, 2**31-1, minimum=0)
+        count = min(limit, number(take, 100)) if take is not None else limit
+        if order == "volume":
+            # 每段含近似等量的发言，活跃日期自然占更多份额。轮换段内位置，分页顺序不变。
+            return self.rows(""", blocks AS (SELECT *,ntile(?) OVER (ORDER BY id) block FROM matched),
+                numbered AS (SELECT *,row_number() OVER (PARTITION BY block ORDER BY id)-1 pos,
+                    count(*) OVER (PARTITION BY block) width FROM blocks)
+                SELECT * FROM numbered ORDER BY (pos+width-(width/2+block-1)%width)%width,block
+                LIMIT ? OFFSET ?""", limit, count, offset)
         if order == "spread":
-            # 各日期先各取一句；再从各日期取第二句。日期多于页面容量时均匀覆盖两端。
-            query = """, day_slots AS (SELECT *,date(received_at,'+8 hours') day,ntile(?) OVER (
-                PARTITION BY date(received_at,'+8 hours') ORDER BY id) section FROM matched),
-                positions AS (SELECT *,row_number() OVER (PARTITION BY day,section ORDER BY id) pos FROM day_slots),
-                ordered AS (SELECT *,row_number() OVER (PARTITION BY day ORDER BY pos,section) within_day FROM positions),
+            # 先覆盖日期，再从每天轮流取下一句。不同日期轮换日内时段。
+            candidates = "matched"
+            prefix, bounds = "", ()
+            if latest is not None:
+                candidates = "recent_candidates"
+                prefix = ", recent_candidates AS (SELECT * FROM matched ORDER BY id DESC LIMIT ?)"
+                bounds = (number(latest, 5000),)
+            query = prefix + f""", day_slots AS (SELECT *,date(received_at,'+8 hours') day,ntile(?) OVER (
+                PARTITION BY date(received_at,'+8 hours') ORDER BY id) section FROM {candidates}),
+                positions AS (SELECT *,row_number() OVER (PARTITION BY day,section ORDER BY id) pos,
+                    max(section) OVER (PARTITION BY day) sections FROM day_slots),
+                ordered AS (SELECT *,row_number() OVER (PARTITION BY day ORDER BY pos,
+                    (section-1+sections-cast(julianday(day) AS integer)%sections)%sections) within_day FROM positions),
                 slots AS (SELECT *,ntile(?) OVER (PARTITION BY within_day ORDER BY day,id) bucket FROM ordered),
                 ranked AS (SELECT *,row_number() OVER (PARTITION BY within_day,bucket
                     ORDER BY CASE WHEN bucket=? THEN -id ELSE id END) depth FROM slots)
                 SELECT * FROM ranked ORDER BY within_day,depth,bucket,id LIMIT ? OFFSET ?"""
-            return self.rows(query, limit, limit, limit, limit, offset)
+            return self.rows(query, *bounds, limit, limit, limit, count, offset)
         if order not in ("latest", "earliest"):
             raise ContextToolError("排序无效")
         return self.rows("SELECT * FROM matched ORDER BY id " + ("DESC" if order == "latest" else "ASC") +
-                         " LIMIT ? OFFSET ?", limit, offset)
+                         " LIMIT ? OFFSET ?", count, offset)
 
 
 def _effective(text):

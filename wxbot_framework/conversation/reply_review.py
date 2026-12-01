@@ -5,6 +5,7 @@ import re
 
 from ..integrations.jev import JevError
 from ..messaging.mentions import strip_at_labels
+from .evidence_answer import review_packets
 from .tool_router import ACCEPTED, REJECTED, UNAVAILABLE
 
 
@@ -193,3 +194,50 @@ def review_reply(jev, question, answer, evidence):
         return ReplyReview(UNAVAILABLE, error=type(error).__name__)
     return ReplyReview(REJECTED if max(local, public, correction or 0, *own) >= 0.7 else ACCEPTED,
                        local, public, search, own=max(own) if own else None, correction=correction)
+
+
+def review_cited_reply(jev, question, reply, claims, material):
+    packets = review_packets(material.local, reply, claims)
+    if not packets:
+        return ReplyReview(REJECTED, error="引用需拆分或补全"), "", 0, 0, 0
+    coverage = material.coverage
+    scope = {k: coverage[k] for k in ("人物", "范围", "本轮已读条数", "查询结果") if k in coverage}
+    accepted, removed = [], []
+    checked_sources, accepted_sources = set(), set()
+    calls = 0
+    try:
+        for segments, sources in packets:
+            checked_sources.update(row["来源编号"] for row in sources)
+            evidence = {"本轮阅读范围": scope, "本段引用的依据和反例": sources,
+                        "逐项陈述": [{"序号": i, "陈述": s, "所用编号": ids} for i, (s, ids) in enumerate(segments, 1)]}
+            checks = [{"instructions": (f"只评第{i}项陈述。它是否与这次提问无关，或关键事实、归因、适用范围和比较缺少所引资料支持？核对本项实际依据和相关反例。"
+                                        if ids else f"只评第{i}项，这项没有引用。若超出本轮阅读范围能直接核实的局限说明或追问，"
+                                        "含有关于人物或事件的判断，请判 true。单纯说明抽样的局限可判 false。"),
+                       "true": "张冠李戴、混淆转述和本人观点、从片段断定内心或群体名次、使用未核实的最高级等。只罗列与问题无关的摘抄也不合格。",
+                       "false": "准确引用、在适用范围内的观察、按条件正确的统计，或说明证据中的例外及局限。无需逐字复述原话。"}
+                      for i, (_, ids) in enumerate(segments, 1)]
+            calls += 1
+            state = {"提问": question, "拟发送的回答": "\n".join(s for s, _ in segments), "依据": evidence}
+            scores = jev.noul(state, checks, timeout=4)
+            if len(scores) != len(segments):
+                raise ValueError("复核未逐项返回")
+            for (statement, references), score in zip(segments, scores):
+                if score >= 0.7:
+                    removed.append(statement)
+                else:
+                    accepted.append(statement)
+                    accepted_sources.update(references)
+        if not removed:
+            return ReplyReview(ACCEPTED), reply, calls, len(checked_sources), len(accepted_sources)
+        if accepted:
+            partial = "\n".join(accepted)
+            calls += 1
+            incomplete, = jev.noul({"提问": question, "拟发送的回答": partial, "已剔除的待证说法": removed},
+                [{"instructions":"已剔除的说法不可作为依据。剩下的回答能否独立回答当前问题？判断是否仍有实质缺口。",
+                  "true":"剩下的只有铺垫、指代已断、丢失必要的比较对象或重要反例、未满足明确要求，或做出了已剔除说法才能支撑的结论。",
+                  "false":"剩下的文字独立可读，已经实质回答；可只在证据支持的范围内给出观察。"}], timeout=4)
+            if incomplete < 0.7:
+                return ReplyReview(ACCEPTED), partial, calls, len(checked_sources), len(accepted_sources)
+        return ReplyReview(REJECTED), "", calls, len(checked_sources), 0
+    except (JevError, OSError, TimeoutError, TypeError, ValueError, AttributeError) as error:
+        return ReplyReview(UNAVAILABLE, error=type(error).__name__), "", calls, len(checked_sources), 0

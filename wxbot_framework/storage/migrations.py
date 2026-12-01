@@ -157,6 +157,13 @@ CREATE INDEX IF NOT EXISTS proactive_candidates_by_status
 def initialize_base_schema(db):
     """成员目录、聊天原文与群状态的公共表；可重复执行。"""
     db.executescript(BASE_SCHEMA)
+    if "seen_after_id" not in {row["name"] for row in db.execute("PRAGMA table_info(room_wechat_names)")}:
+        db.execute("ALTER TABLE room_wechat_names ADD COLUMN seen_after_id INTEGER NOT NULL DEFAULT 0")
+    if "seen_after_id" not in {row["name"] for row in db.execute("PRAGMA table_info(room_members)")}:
+        db.execute("ALTER TABLE room_members ADD COLUMN seen_after_id INTEGER NOT NULL DEFAULT 0")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS room_member_first_observation AFTER INSERT ON room_members BEGIN
+        UPDATE room_members SET seen_after_id=(SELECT coalesce(max(id),0) FROM messages)
+        WHERE account=NEW.account AND room=NEW.room AND wxid=NEW.wxid; END""")
     if "self_named" not in {row["name"] for row in db.execute("PRAGMA table_info(people)")}:
         db.execute("ALTER TABLE people ADD COLUMN self_named INTEGER NOT NULL DEFAULT 0")
     columns = {row["name"] for row in db.execute("PRAGMA table_info(messages)")}

@@ -295,19 +295,21 @@ class KnowledgeStore(KnowledgeAdminMixin):
                                    "is_bot": entity["wxid"] == self.account})
             return candidates
 
-    def conversation_people(self, room, *, for_search=False):
+    def conversation_people(self, room, *, for_search=False, anchor=None):
         """按本群留存的发送账号整理称呼；微信名只用作查找线索。"""
         with self.lock:
             self._room(room)
             entities = {e["wxid"]: e for e in self._entities(room) if e["status"] == "active" and e["wxid"]}
             seen_sql = "SELECT wxid FROM room_members WHERE account=:account AND room=:room"
+            if anchor is not None:
+                seen_sql += " AND seen_after_id<:anchor"
             if for_search:
                 seen_sql += " UNION SELECT wxid FROM people WHERE account=:account AND room=:room AND wxid IS NOT NULL AND wxid<>''"
-            seen = self.connection().execute(seen_sql + " ORDER BY wxid", {"account": self.account, "room": room}).fetchall()
+            seen = self.connection().execute(seen_sql + " ORDER BY wxid", {"account": self.account, "room": room, "anchor": anchor}).fetchall()
             observed = {}
             if for_search:
-                for row in self.connection().execute("SELECT wxid,name FROM room_wechat_names WHERE account=? AND room=?",
-                                                     (self.account, room)):
+                for row in self.connection().execute("""SELECT wxid,name FROM room_wechat_names WHERE account=? AND room=?
+                        AND (? IS NULL OR seen_after_id<?) ORDER BY seen_after_id,rowid""", (self.account, room, anchor, anchor)):
                     observed.setdefault(row["wxid"], []).append(row["name"])
             result = []
             for row in seen:
@@ -329,12 +331,14 @@ class KnowledgeStore(KnowledgeAdminMixin):
                                  not self.members.nickname_blocked(room, name_key(a), wxid=wxid))
                 nicknames, collisions = [], []
                 if for_search:
-                    for nickname in observed.get(wxid) or [self.members.wechat_name(wxid)]:
+                    for nickname in observed.get(wxid) or ([self.members.wechat_name(wxid)] if anchor is None else []):
                         if nickname and not self.members.nickname_blocked(room, name_key(nickname), wxid=wxid):
                             # 已隔离的同名旧档案没有可检索的身份，不能据此否定微信记录中的唯一发言账号。
                             clash = self.members.is_impersonating_name(wxid, room, nickname, active_profiles_only=True)
                             labels = collisions if clash else nicknames
                             labels.append(nickname)
+                    if anchor is not None and not member and not entity and name not in nicknames:
+                        name = ""
                     if not name and nicknames:
                         name = nicknames[-1]
                 result.append({"id": entity["id"] if entity else "member:" + wxid,
@@ -366,6 +370,58 @@ class KnowledgeStore(KnowledgeAdminMixin):
                     break
                 material["memories"].append(dict(row))
             return material
+
+    def conversation_profile(self, room, entity_id, snapshot, *, counts=False, since=None, until=None,
+                             topic="", limit=16, offset=0, recent=None, output_limit=None):
+        """按同一范围统计档案类别或读取一页当前修订。人工改订另有出处。"""
+        with self.lock:
+            db = self.connection()
+            if entity_id is None:
+                row = db.execute("SELECT id FROM knowledge_entities WHERE account=? AND room=? AND entity_key=?",
+                                 (self.account, room, GROUP_KEY)).fetchone()
+                if not row:
+                    return {} if counts else []
+                entity_id = row["id"]
+            entity = self.admin_entity(room, entity_id)
+            if entity["status"] != "active" or not self.visible(entity):
+                return {} if counts else []
+            where = " FROM knowledge_items WHERE account=? AND room=? AND entity_id=? AND epoch=? AND status='active'"
+            args = [self.account, room, entity_id, entity["epoch"]]
+            for stamp, op in ((snapshot.anchor_time, "<="), (since, ">="), (until, "<")):
+                if stamp:
+                    where += " AND julianday(updated_at)" + op + "julianday(?)"
+                    args.append(stamp)
+            eligible = "SELECT *" + where
+            if recent is not None:
+                eligible += " ORDER BY updated_at DESC,id DESC LIMIT ?"
+                args.append(recent)
+            scope = "WITH eligible AS (" + eligible + "), matched AS (SELECT * FROM eligible"
+            if topic:
+                scope += " WHERE instr(lower(slot || content),lower(?))>0"
+                args.append(topic)
+            if output_limit is not None:
+                scope += " ORDER BY updated_at DESC,id DESC LIMIT ?"
+                args.append(output_limit)
+            scope += ")"
+            if counts:
+                return {row["kind"]: row["n"] for row in db.execute(
+                    scope + " SELECT kind,count(*) n FROM matched GROUP BY kind", args)}
+            page = "SELECT * FROM matched ORDER BY manual DESC,updated_at DESC,id DESC LIMIT ? OFFSET ?"
+            rows = db.execute(scope + ", page AS (" + page + """) SELECT i.id,i.slot,i.kind,i.content,i.updated_at,i.revision,i.manual,
+                    group_concat(DISTINCT m.id) roots,max(s.source_time) last_source_at
+                FROM page i LEFT JOIN knowledge_sources s ON s.item_id=i.id
+                LEFT JOIN messages m ON m.id=s.message_id AND m.account=i.account AND m.room=i.room AND m.id<?
+                    AND m.id>(SELECT context_floor FROM chat_buffers WHERE account=i.account AND room=i.room)
+                GROUP BY i.id ORDER BY i.manual DESC,i.updated_at DESC,i.id DESC""", (*args, limit, offset, snapshot.anchor_id))
+            result = []
+            for row in rows:
+                entry = dict(row)
+                roots = entry.pop("roots")
+                entry["root_ids"] = sorted(int(mid) for mid in roots.split(",")) if roots and not entry["manual"] else []
+                if entry["manual"]:
+                    entry["last_source_at"] = entry["updated_at"]
+                result.append(entry)
+            return result
 
     def link(self, room, wxid, name, editor, *, create_if_missing=False, replace=False):
         if not self.members.is_admin(editor):

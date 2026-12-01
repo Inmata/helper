@@ -148,6 +148,12 @@ class PluginContext:
                                           display_names=[display_name] if display_name is not None else None,
                                           delivery_guard=delivery_guard, receipt=self._receipt(message, "text", text=text))
 
+    def reply_send_seconds(self, text, display):
+        from ..conversation.utterance import QA, plan_utterance
+        prefix = "@" + display + "\u2005\n"
+        plan = plan_utterance(text, QA, byte_budget=1023-len(prefix.encode("utf-8")))
+        return sum(self._service.text_delay.maximum_for(prefix + part) + 0.3 for part in plan.parts)
+
     def _receipt(self, message, kind, *, text="", path=None, source_id=0, revision=0):
         def record(result):
             budget = CURRENT.get()

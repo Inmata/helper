@@ -561,7 +561,8 @@ class MemberStore:
                 DO UPDATE SET name=excluded.name,name_key=excluded.name_key""",
                 (self.account, wxid, cleaned, normalized))
             if room is not None:
-                db.execute("INSERT OR IGNORE INTO room_wechat_names VALUES(?,?,?,?,?)",
+                db.execute("""INSERT OR IGNORE INTO room_wechat_names(account,room,wxid,name_key,name,seen_after_id)
+                    VALUES(?,?,?,?,?,(SELECT coalesce(max(id),0) FROM messages))""",
                            (self.account, room, wxid, normalized, cleaned))
 
     def wechat_name(self, wxid):
@@ -618,8 +619,11 @@ class MemberStore:
         return member.display_name if member else self.safe_wechat_name(wxid, room)
 
     def at_display_name(self, wxid, room):
-        """群内 @ 气泡前缀优先使用真实微信昵称，无缓存时回退到群内绑定名。"""
-        return self.wechat_name(wxid) or self.display_name(wxid, room)
+        """与实际发送的艾特前缀一致，成员亲自设定的显示名优先。"""
+        member = self.find_by_wxid(wxid, room)
+        if member and member.self_named:
+            return member.display_name
+        return self.wechat_name(wxid) or (member.display_name if member else None)
 
     def sync_room_directory(self, room, member_wxids=(), wechat_names=None):
         if room not in self.groups:

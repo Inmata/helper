@@ -85,6 +85,7 @@ class ActionDecision:
     title: str = ""
     artist: str = ""
     version: str = ""
+    steps: tuple = ()
 
 
 def _threshold(value, name):
@@ -142,7 +143,7 @@ class JevToolRouter:
             state["补充语境"] = _summary(context)
         return self._decide(VISION, state, VISION_QUESTION, self.vision_threshold, timeout)
 
-    def reply_action(self, question, *, context=None, previous_prompt="", timeout=2):
+    def reply_action(self, question, *, context=None, previous_prompt="", timeout=2, discover_steps=False):
         """同一批次判断本轮交付动作、是否指定歌曲及图片参考关系。"""
         if self.jev is None:
             return ActionDecision("undecided", error="not-configured")
@@ -174,13 +175,26 @@ class JevToolRouter:
                  "true": "问曲库里有哪些歌、能点哪些、想看看歌单。",
                  "false": "要求现在唱歌、问某首是谁唱的，或谈别人的歌单。"},
             ))
+            if discover_steps:
+                questions.append({"instructions": "这次是否同时委托多个交付，或有一个执行动作必须先向群内查明事实？",
+                    "true": "要求交付文字及图片/歌曲，或成品所需事实须先查群聊、档案或总结。即使最后只交一张图也算。",
+                    "false": "普通文字问答（含统计后总结）、单独点歌、修改图片或用户已经直接提供全部制作要求。"})
             values = self.jev.noul(state, questions, timeout=timeout)
         except Exception as error:
             return ActionDecision("undecided", error=type(error).__name__)
-        if (not isinstance(values, (list, tuple)) or len(values) != len(questions)
+        has_step_score = discover_steps and isinstance(values, (list, tuple)) and len(values) == len(questions)
+        if (not isinstance(values, (list, tuple)) or len(values) not in
+                ({len(questions), len(questions)-1} if discover_steps else {len(questions)})
                 or any(type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1
                        for value in values)):
             return ActionDecision("undecided", error="invalid-probability")
+        if has_step_score:
+            has_action = max(values[0], values[-4], values[-2])
+            if values[-1] >= 0.7 and has_action >= 0.45:
+                return ActionDecision("compound", probability=has_action)
+            if has_action <= 0.18:
+                return ActionDecision("text", probability=values[0])
+            values = values[:-1]
         sing, any_song, list_songs = values[-3:]
         if max(sing, list_songs) >= 0.8 and values[0] < 0.5:
             if list_songs > sing:

@@ -13,7 +13,7 @@ PROTOCOL = """
 """
 
 
-def run_tools(model, system, task, tools, *, guard, logger, rounds=2, max_tokens=1800, repair=True):
+def run_tools(model, system, task, tools, *, guard, logger, rounds=2, max_tokens=1800, repair=True, allow_plan=False):
     results, cache = [], {}
     schemas = tools.schemas()
     options = {} if max_tokens is None else {"max_tokens": max_tokens}
@@ -27,7 +27,8 @@ def run_tools(model, system, task, tools, *, guard, logger, rounds=2, max_tokens
         if "工具调用" not in result:
             return result
         calls = result["工具调用"]
-        if set(result) != {"工具调用"} or index == rounds or not isinstance(calls, list) or not 1 <= len(calls) <= 5:
+        if (set(result) - ({"工具调用", "计划"} if allow_plan else {"工具调用"}) or index == rounds or
+                not isinstance(calls, list) or not 1 <= len(calls) <= 5):
             raise LLMFormatError("上下文工具调用格式不正确或已用完取材次数")
         batch = []
         for call in calls:

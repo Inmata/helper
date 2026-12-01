@@ -247,11 +247,12 @@ class ReplyWait:
             def send_at(part):
                 token = CURRENT.set(budget)
                 try:
-                    submitted = ctx.reply_at(message, part, delivery_guard=guard)
+                    submitted = ctx.reply_at(message, part, display_name=display, delivery_guard=guard)
                 finally:
                     CURRENT.reset(token)
                 if submitted:
                     budget.submitted()
+                    ctx.logger.info("到期草稿已提交：锚点=%s 是否逾期=%s", budget.source_id, budget.clock() > budget.deadline)
                     if draft.on_sent is not None:
                         with self._guard(job)():
                             draft.on_sent(part)
@@ -274,7 +275,10 @@ class ReplyWait:
                     now = budget.clock()
                     expired = now >= budget.deadline
                     stage = budget.stage
-                if expired:
+                    draft = budget.ready
+                    due = (draft is not None and draft.send_seconds > 0 and not budget.attempted and
+                           now + draft.send_seconds + 0.5 >= budget.deadline)
+                if expired or due:
                     self.finish(budget, timeout_reason(stage), quiet=True)
 
     def close(self):

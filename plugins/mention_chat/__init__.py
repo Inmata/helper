@@ -18,7 +18,7 @@ from .portraits import MAX_REFERENCES, SELF_AVATAR_HINT, asks_portrait_list
 from wxbot_framework.conversation.slow_replies import SlowReplies
 from wxbot_framework.conversation.person_context import person_context
 from wxbot_framework.conversation.evidence_tools import ConversationEvidence
-from wxbot_framework.conversation.person_search import person_tools, requested_history, resolve_request, search_reply
+from wxbot_framework.conversation.person_search import requested_history, resolve_request, search_reply
 from wxbot_framework.conversation.reply_wait import ReplyWait
 from wxbot_framework.conversation.status_replies import StatusReplies
 from wxbot_framework.integrations.reply_budget import CURRENT, ReplyDraft, ReplyExpired
@@ -28,7 +28,7 @@ from .voice_reply import (COMMAND as VOICE_COMMAND, READ_COMMAND as VOICE_READ_C
 
 from wxbot_framework.conversation.dialogue import SYSTEM, Dialogue, resolve_reply_quote
 from wxbot_framework.conversation.context_tools import MentionContext, SELF_QUERY_HINTS, build_default_tools, prefetch_mention_context
-from wxbot_framework.conversation.answer_material import gather_answer_material, gather_person_material, material_needs, review_current_answer
+from wxbot_framework.conversation.answer_material import AnswerMaterial, gather_answer_material, gather_local_material, material_needs, review_current_answer
 from wxbot_framework.conversation.correction_capture import capture_corrections
 from wxbot_framework.conversation.correction_lookup import CorrectionMatches, candidates as correction_candidates, route as route_corrections
 from wxbot_framework.conversation.mention_tools import (ALL_IMAGES, IMAGE_WINDOW_SECONDS,
@@ -72,6 +72,13 @@ class TurnChanged(Exception):
 
 class TurnNeedsReview(Exception):
     """打字节奏等待期间收到补充，退出发送锁后再判断。"""
+
+
+class ReplyNeedsMaterial(Exception):
+    """写正文时发现缺少群内依据，带着本轮获准的结果重新走同一个正文和复核入口。"""
+
+    def __init__(self, material):
+        self.material = material
 
 
 def read_aliases(config):
@@ -476,6 +483,8 @@ class Plugin:
     def _process_message(self, message, ctx, turns):
         # 判断、模型生成和工具等待都在成员队列内，不占插件收消息的线程。
         self._ensure_running()
+        if self.actions and self.actions.started_steps(message):
+            return
         active_budget = CURRENT.get()
         if active_budget is not None:
             with active_budget.lock:
@@ -553,6 +562,9 @@ class Plugin:
             personality = ctx.personality(message) if snapshot else None
             action = (self.actions.intent(message, ctx, clean_query, self.image_reply, snapshot=snapshot)
                       if self.actions is not None else None)
+            if action and action.steps:
+                yield from self._deliver_steps(message, ctx, clean_query, action, snapshot, personality, turns, source, depth, game)
+                return
             if action and action.mode in ("song", "song_any", "song_list"):
                 def guard():
                     return self._delivery_guard(message, ctx.response_guard, snapshot, personality)
@@ -618,7 +630,58 @@ class Plugin:
             return
         yield from self._reply_turn(message, ctx, clean_query, game, turns=turns, source=source, depth=depth)
 
-    def _reply_turn(self, message, ctx, clean_query, game, *, turns=None, source=None, depth=0):
+    def _deliver_steps(self, message, ctx, question, action, snapshot, personality, turns, source, depth, game):
+        from .song_request import resolve_song_request
+        from wxbot_framework.conversation.tool_router import ActionDecision
+        if not self.actions.claim_step(message, -1):
+            return
+        budget = CURRENT.get()
+        until = budget.local_research() if budget else None
+        previous = turns.continuation(message) if turns else None
+        def guard():
+            return self._delivery_guard(message, ctx.response_guard, snapshot, personality)
+        @contextmanager
+        def send_guard():
+            with guard(), budget.delivery() if budget else nullcontext():
+                yield
+        inputs, missing = {}, {}
+        for index, (kind, requirement, deps) in enumerate(action.steps, 1):
+            with guard():
+                pass
+            if kind == "lookup":
+                yield
+                try:
+                    with budget.work("核实制作所需资料", until, reserve_llm=1) if budget else nullcontext():
+                        value, ask, material = self.actions.lookup(ctx, message, snapshot, question, requirement, guard, previous)
+                except (LLMError, ReplyExpired):
+                    value, ask = "", "这次没能核实制作所需的资料。能引用一下最后确定的那条消息吗？"
+                if value:
+                    inputs[index] = value, material
+                else:
+                    missing[index] = ask
+                continue
+            if any(dep in missing for dep in deps):
+                continue
+            if not self.actions.claim_step(message, index):
+                continue
+            verified = "\n".join(inputs[d][0] for d in deps)
+            prompt = requirement if not verified else f"{requirement}\n本轮已核实的资料：{verified}"
+            if kind == "text":
+                rows = tuple(r for d in deps for r in inputs[d][1].local)
+                prepared = AnswerMaterial(rows, (), rows, (), {"已核实的资料": verified}) if verified else None
+                yield from self._reply_turn(message, ctx, requirement, game, turns=turns, source=source, depth=depth, prepared=prepared)
+            elif kind in ("create", "edit"):
+                self.image_reply.request(message, ctx, prompt, mode=kind, cold=self.cold, previous_prompt=action.previous_prompt)
+            else:
+                song = ActionDecision(kind)
+                if kind == "song":
+                    title, artist, version = resolve_song_request(ctx, [prompt], self.image_reply.stopped)
+                    song = replace(song, title=title, artist=artist, version=version)
+                self.songs.respond(message, ctx, song, guard, send_guard)
+        if missing and self.actions.claim_step(message, 0):
+            ctx.reply_at(message, next(iter(missing.values())), delivery_guard=send_guard)
+
+    def _reply_turn(self, message, ctx, clean_query, game, *, turns=None, source=None, depth=0, prepared=None):
         if self._wait is not None:
             self._wait.new_question(message)
         if self.cold is not None and self.cold.active(message):
@@ -645,7 +708,7 @@ class Plugin:
                     ctx.reply_at(message, reply)
             return
         if turns is None:
-            yield from self._reply_once(message, ctx, clean_query, game)
+            yield from self._reply_once(message, ctx, clean_query, game, prepared=prepared)
             return
         if turns.merged(message):
             return
@@ -686,7 +749,8 @@ class Plugin:
                                                 needs_review=lambda: turns.has_addition(turn),
                                                 sent=lambda text, **facts: turns.sent(turn, text, **facts),
                                                 fallback_sent=lambda text: turns.sent(turn, text, allow_closed=True),
-                                                previous=previous, plain=source == "follow")
+                                                previous=previous, plain=source == "follow",
+                                                save_scope=lambda scope: setattr(turn, "research_scope", scope), prepared=prepared)
                 except TurnChanged:
                     if turn.replanned:
                         ctx.logger.info("群聊接话：按最新补充另起一轮 目标=%s", turn.message.dispatch_sequence)
@@ -696,8 +760,14 @@ class Plugin:
         finally:
             turns.close(turn)
 
-    def _reply_once(self, message, ctx, clean_query, game, *, before_send=None, needs_review=None, sent=None, fallback_sent=None,
-                    previous=None, plain=False):
+    def _reply_once(self, message, ctx, clean_query, game, **options):
+        try:
+            yield from self._write_reply(message, ctx, clean_query, game, **options)
+        except ReplyNeedsMaterial as request:
+            yield from self._write_reply(message, ctx, clean_query, game, **{**options, "prepared": request.material})
+
+    def _write_reply(self, message, ctx, clean_query, game, *, before_send=None, needs_review=None, sent=None, fallback_sent=None,
+                    previous=None, plain=False, save_scope=None, prepared=None):
         if self._slow is not None and self._slow.stopped.is_set():
             return
         if self.cold is not None and self.cold.active(message):
@@ -748,10 +818,11 @@ class Plugin:
             routing_snapshot = snapshot
             quote_is_bot = self.members.account in (raw_quote.get("fromusr"), raw_quote.get("chatusr"))
             quote_hint = {"text": raw_quote.get("text") or "", "作者": "机器人" if quote_is_bot else "群友"} if raw_quote else None
-            personal = None
-            investigation = None
+            personal = prepared.person_queries if prepared else None
+            investigation = prepared
+            evidence = None
             inventory = asks_portrait_list(clean_query)
-            if not inventory and raw_quote.get("ref_type") not in ("3", "47"):
+            if prepared is None and not inventory and raw_quote.get("ref_type") not in ("3", "47"):
                 @contextmanager
                 def research_guard():
                     self._ensure_running()
@@ -761,7 +832,7 @@ class Plugin:
                 evidence = ConversationEvidence(self.members, ctx.knowledge, snapshot, message, profiles=True,
                                                guard=research_guard, display_timezone=getattr(ctx, "display_timezone", None))
                 request = resolve_request(evidence, clean_query, previous)
-                if request and not request.issue and (names := person_tools(request.question)):
+                if request and (not request.issue or not request.issue.get("对象")):
                     if active_budget is not None:
                         prepare_until = active_budget.local_research()
                     try:
@@ -771,8 +842,9 @@ class Plugin:
                     evidence.summary_model = model
                     yield
                     with work("查人物资料", prepare_until, reserve_llm=2):
-                        investigation = gather_person_material(model, evidence, request, names, guard=research_guard, logger=ctx.logger)
-                    personal = investigation.person_queries
+                        investigation = gather_local_material(model, evidence, clean_query, quote_hint, request if not request.issue else None, previous=previous,
+                                                               guard=research_guard, logger=ctx.logger)
+                    personal = investigation.person_queries if investigation else ()
                     if request.question != clean_query:
                         for item in personal:
                             item["承接的问题"] = request.question
@@ -872,7 +944,8 @@ class Plugin:
                 if active_budget is not None:
                     with active_budget.lock:
                         if not active_budget.closed and active_budget.revision == revision:
-                            active_budget.ready = ReplyDraft(revision, reply, needs_review, draft_sent)
+                            seconds = ctx.reply_send_seconds(reply, display)
+                            active_budget.ready = ReplyDraft(revision, reply, needs_review, draft_sent, seconds)
 
             fixed_voice = voice_supported and self.voice_reply.fixed(message, self.room_state)
             turn_voice = False
@@ -975,7 +1048,7 @@ class Plugin:
                 planning_model = getattr(ctx, "llm", None)
             except ValueError:
                 planning_model = None
-            if (not personal and callable(getattr(planning_model, "complete_json", None))
+            if (investigation is None and not personal and callable(getattr(planning_model, "complete_json", None))
                     and not (missing_quote or quoted_image or inventory) and can_prepare()):
                 target_quote = quote or quote_hint
                 if "correction" in intents and (quote_is_bot or (not target_quote and originals)):
@@ -1007,11 +1080,14 @@ class Plugin:
                     learned = verify_correction(())
                     if learned:
                         fresh = False
-                gather_local = needs_local and not intents.intersection({"correction", "photo_inventory"})
+                gather_local = needs_local is not False and not intents.intersection({"correction", "photo_inventory"})
                 if not learned and can_prepare() and (fresh or (gather_local and not matches.answers)):
                     if active_budget is not None:
                         with active_budget.lock:
-                            active_budget.llm_limit = max(5, active_budget.llm_limit)
+                            if gather_local and not fresh:
+                                active_budget.llm_limit = max(7, active_budget.llm_limit)
+                            else:
+                                active_budget.llm_limit = max(5, active_budget.llm_limit)
                     lookup = self._tools(ctx).search if fresh and self.tools is not None else None
                     try:
                         yield  # 与原有联网流程一样，让同群其他人的任务先运行。
@@ -1019,7 +1095,7 @@ class Plugin:
                             investigation = gather_answer_material(
                                 planning_model, self.members, ctx.knowledge, message, snapshot, clean_query, target_quote,
                                 current=fresh, search=lookup, guard=lambda: ctx.response_guard(snapshot, personality),
-                                logger=ctx.logger)
+                                logger=ctx.logger, evidence=evidence if not fresh else None, previous=previous, optional=needs_local is None)
                             if investigation and investigation.person_queries:
                                 personal = investigation.person_queries
                     except LLMContentBlocked:
@@ -1053,6 +1129,22 @@ class Plugin:
                 yield from respond(matches.clarification(), QA)
                 return
             answer_question = clean_query
+            if investigation and investigation.coverage:
+                quote = None
+                facts, matches = (), CorrectionMatches()
+                for field in ("原话核对", "机器人原话", "群友原话"):
+                    self_facts.pop(field, None)
+                self_facts["本轮取材范围和判断"] = investigation.coverage
+                if save_scope and "来源" in investigation.coverage:
+                    save_scope({**{k: investigation.coverage[k] for k in ("人物", "来源", "范围")}, "版本": snapshot.generation})
+                snapshot = replace(snapshot, messages=(), group_messages=(), history=(), participants=())
+                if not investigation.local and investigation.coverage.get("需要确认"):
+                    yield from respond(investigation.coverage["需要确认"], QA)
+                    return
+                if not investigation.local and not personal:
+                    note = investigation.coverage.get("判断")
+                    yield from respond(note or "这次在允许的范围内没有找到能回答这个问题的资料。", QA)
+                    return
             if personal:
                 person_fallback = search_reply(personal)
                 if not any(item["消息"] or item.get("资料") for item in personal) and not (investigation and investigation.local):
@@ -1071,7 +1163,8 @@ class Plugin:
                 remember_draft(person_fallback)
             if catch_up and not missing_quote and not self_facts and investigation is None and not matches.facts:
                 rows = snapshot.group_messages
-                with work("写回复", active_budget.deadline if active_budget else None):
+                with work("写回复", active_budget.answer_until if active_budget and investigation and investigation.coverage
+                          else active_budget.deadline if active_budget else None):
                     reply = Dialogue(ctx.llm_for(message, personality=personality, for_reply=True),
                                      display_timezone=ctx.display_timezone).catch_up(rows, clean_query, quote=quote)
                 self._ensure_running()
@@ -1082,7 +1175,7 @@ class Plugin:
 
             detail = wants_detail(clean_query)
             tools = build_default_tools(ctx.knowledge, self.members)
-            if personal:
+            if personal or investigation and investigation.coverage:
                 context = MentionContext([], None, None, [], [])
             elif investigation is not None:
                 context = MentionContext([], tools.call("speaker_style", room=message.chat_id, wxid=message.sender_id),
@@ -1099,7 +1192,7 @@ class Plugin:
             if self.voice_reply.text_only(message, self.room_state):
                 options["turn_context"] = ("本人持续文字偏好已保存。" +
                     ("管理员固定语音仍生效，须说明该冲突，不能承诺本轮只发文字。" if fixed_voice else "后续默认文字回复。"))
-            if inventory or personal:
+            if inventory or personal or investigation and investigation.coverage:
                 outcome = ToolOutcome()
             elif fresh and investigation is not None:
                 outcome = ToolOutcome(results=[ToolResult("search", True, text=item["内容"])
@@ -1117,6 +1210,9 @@ class Plugin:
             pending_choices = outcome.image_choices
             material = [{"id": row["消息编号"], "name": item["对象"], "time": row["时间"], "text": row["内容"]}
                         for item in personal or () for row in item["消息"]]
+            if investigation and investigation.coverage:
+                material = [{"id": r["消息编号"], "name": r["发言人"], "time": r["时间"], "text": r["内容"],
+                             "类别": r["类别"], "起点": r.get("起点", 0)} for r in investigation.local if "消息编号" in r]
             if can_prepare():
                 with work("查群聊资料", prepare_until):
                     if not personal and investigation is None and not (quoted_image or inventory) and "correction" not in intents and not matches.answers:
@@ -1135,8 +1231,8 @@ class Plugin:
                     "本轮已核实纠正。适用时简洁交代更正和出处，不清楚的动机或后续省略。")))
             if outcome.context or outcome.ask:
                 options["turn_context"] = "\n".join(filter(None, (options.get("turn_context"), outcome.context, outcome.ask)))
-            local = tuple(row for row in investigation.local if not personal or "消息编号" not in row) if investigation else ()
-            if local and personal:
+            local = tuple(row for row in investigation.local if not (personal or investigation.coverage) or "消息编号" not in row) if investigation else ()
+            if local and (personal or investigation.coverage):
                 options["person_sources"] = local
             elif local:
                 options["turn_context"] = "\n".join(filter(None, (options.get("turn_context"),
@@ -1165,6 +1261,12 @@ class Plugin:
             correction_material = [{**fact.material(), "用途": use}
                                    for use, rows in (("直接答案", matches.answers), ("承接前提", matches.premises))
                                    for fact in rows]
+            discover = (investigation is None and not (personal or inventory or fresh or missing_quote or quoted_image
+                        or correction_material or outcome.used or outcome.ask) and planning_model is not None)
+            if discover:
+                options["system"] = options.get("system", SYSTEM) + (
+                    "\n可调用本群的资料工具。若这次交付需要核对原话、统计、档案、总结或历史更正，"
+                    "而手头资料还支撑不了结论，此刻只输出 <查本群资料>。已给材料足以完成的任务直接作答。")
 
             def generate(*, guidance="", revision=None):
                 self._ensure_running()
@@ -1203,6 +1305,17 @@ class Plugin:
                 yield from respond(person_fallback, QA)
                 return
             self._ensure_running()
+            if reply.strip() == "<查本群资料>":
+                if discover:
+                    yield
+                    until = active_budget.local_research() if active_budget else None
+                    with work("按正文需要查资料", until, reserve_llm=2):
+                        checked = gather_local_material(planning_model, evidence, clean_query, quote, None, previous=previous,
+                            guard=lambda:ctx.response_guard(routing_snapshot, personality), logger=ctx.logger)
+                    if checked and (checked.local or checked.person_queries or checked.coverage):
+                        raise ReplyNeedsMaterial(checked)
+                yield from respond("现有群聊资料还没能核实这件事。可以引用一下你指的那条消息吗？", QA)
+                return
             review_facts = self_facts
             if not review_facts and VOICE_ACTION_WORDS.search(reply):
                 review_facts = {"语音能力": VOICE_CAPABILITY}
@@ -1218,7 +1331,8 @@ class Plugin:
                                 verified.setdefault(fact.id, fact.material())
                 if not (fresh or review_facts or checked_search or group_attribution or verified):
                     break
-                with work("核对回复", active_budget.deadline if active_budget else None):
+                with work("核对回复", min(active_budget.answer_until, active_budget.deadline-ctx.reply_send_seconds(reply, display))
+                          if active_budget and investigation and investigation.coverage else active_budget.deadline if active_budget else None):
                     if fresh:
                         public_review = review_current_answer(judge, clean_query, reply, investigation.public_text,
                                                               now=self.members.now())

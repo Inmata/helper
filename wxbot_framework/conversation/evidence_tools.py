@@ -1,14 +1,16 @@
 """把本群的原话和记忆封装为当前请求可以使用的只读资料。"""
+import json
 from contextlib import nullcontext
 from datetime import timedelta
 from difflib import SequenceMatcher
 
 from .context_tools import ContextTool, ContextToolError, ContextTools
+from .history_query import HistoryQuery, calendar_bound, number
 from .members import ChatSnapshot, Member, MemberError, name_key
 from .person_search import requested_history
 from .summary import ChatSummarizer, summary_attribution
 from ..integrations.llm import LLMContentBlocked, LLMError
-from ..timeutil import BEIJING, parse_utc
+from ..timeutil import BEIJING, iso_utc, parse_utc
 
 
 def tool(name, description, properties, action, *, required=()):
@@ -28,6 +30,10 @@ class ConversationEvidence:
         self._message_ids = {}
         self._people = None
         self._identified = set()
+        self._message_scopes = {}
+        self._pages = {}
+        self.bounds = {}
+        self.targets = ()
         self.person_queries = []
         self.include_profiles = profiles
         self.summary_model = model
@@ -39,7 +45,7 @@ class ConversationEvidence:
                  {"keywords": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
                   "person": {"type": "string", "description": "原问题中的名字、微信昵称、请求人、本次艾特、引用作者或已确认的人物编号"},
                   "speaker": {"type": "string", "description": "any、member（所有群友）、bot 或本轮已唯一确认的人物编号"},
-                  "days": {"type": "integer", "minimum": 1, "description": "明确的最近天数；全群最多14天"},
+                  "days": {"type": "integer", "minimum": 1, "description": "在本轮允许范围内再筛选的最近天数"},
                   "period": {"type": "string", "enum": ["今天", "昨天", "上周", "上个月"], "description": "按人查询的自然日、周或月"},
                   "all_history": {"type": "boolean", "description": "按人检索本群清空后全部保留时段，返回节选"}}, self.search_messages),
             tool("read_context", "读某个已找到的消息和它在本群的邻近消息，用于辨别指代、话题和后来更正。",
@@ -61,6 +67,27 @@ class ConversationEvidence:
                  "days": {"type": "integer", "minimum": 1}, "limit": {"type": "integer", "minimum": 1, "maximum": 5000},
                  "all_history": {"type": "boolean", "description": "总结本群清空后保留的全部时段"}},
                 self.summarize_person, required=("person",)))
+        dates = {k: {"type": "string", "description": "北京时间 YYYY-MM-DD，包含当天"} for k in ("date_from", "date_to")}
+        self.tools.get("search_messages").parameters["properties"].update(dates,
+            order={"enum": ["latest", "earliest", "spread"], "description": "按时间倒序、正序、跨发言日均匀取样"},
+            limit={"type": "integer", "minimum": 1, "maximum": 100},
+            cursor={"type": "string", "description": "上一页返回的下一页编号，单独传或保留原条件"})
+        self.tools.get("read_context").parameters["properties"].update(
+            offset={"type": "integer", "description": "原文字符位置，从0开始"}, length={"type": "integer", "maximum": 2000},
+            match={"type": "string", "description": "直接跳到命中文字附近"})
+        if profiles:
+            self.tools.get("read_profile").parameters["properties"].update(
+                limit={"type": "integer", "maximum": 100}, cursor={"type": "string"}, topic={"type": "string"})
+            self.tools.get("read_memory").parameters["properties"].update(
+                limit={"type":"integer","maximum":100},cursor={"type":"string"})
+            self.tools.get("summarize_person").parameters["properties"].update(dates)
+            self.tools.register(tool("read_corrections", "读群内已核实的有效更正，保留适用范围、生效日期和出处。",
+                {"person": person, "topic": {"type": "string"}}, self.read_corrections))
+        fields = self.tools.get("search_messages").parameters["properties"]
+        self.tools.register(tool("history_stats", "在允许的全部原话上精确计数、按发言日统计或按人排名。排名保留并列，可继续查排名中的人。",
+            {**{k: fields[k] for k in ("person", "keywords", "period", "days", "date_from", "date_to", "speaker")},
+             "group_by": {"enum": ["total", "day", "speaker"]}, "ranks": {"type": "integer", "maximum": 100}},
+            self.history_stats))
 
     @property
     def now(self):
@@ -73,29 +100,37 @@ class ConversationEvidence:
         self.records[key] = entry
         return entry
 
-    def messages(self, rows):
+    def messages(self, rows, *, words=(), scope=None):
         result = []
         for row in rows:
             mid = row["id"]
-            if mid not in self._message_ids:
+            body = row["text"]
+            hit = next((body.casefold().find(w.casefold()) for w in words if w.casefold() in body.casefold()), 0)
+            start = max(0, hit - 160) if hit >= 800 else 0
+            key = (mid, start)
+            if key not in self._message_ids:
                 kind = "机器人已发原话" if row.get("bot_generated") else "机器人账号发言" if row.get("is_self") else "群友原话"
                 if row.get("context_kind") == "forwarded" or row["text"].startswith("[合并转发]"):
                     kind = "转发材料"
                 entry = self.record(kind,
-                                    row["text"][:800], 发言人=row.get("speaker_name", "群友"),
-                                    时间=row["received_at"], 消息编号=mid)
+                                    body[start:start+800], 发言人=row.get("speaker_name", "群友"),
+                                    时间=row["received_at"], 消息编号=mid, 原始消息=[mid], 起点=start, 全文字数=len(body))
                 if row.get("context_kind") == "voice":
                     entry["形式"] = "语音转写"
                 if row.get("reply_to"):
                     entry["回复目标消息编号"] = row["reply_to"]
-                self._message_ids[mid] = entry
-            result.append(self._message_ids[mid])
+                self._message_ids[key] = entry
+            entry = self._message_ids[key]
+            if scope is not None:
+                self._message_scopes[entry["来源编号"]] = scope
+            result.append(entry)
         return result
 
     @property
     def people(self):
         if self._people is None:
-            self._people = {f"P{n}": p for n, p in enumerate(self.knowledge.conversation_people(self.room, for_search=True), 1)}
+            self._people = {f"P{n}": p for n, p in enumerate(self.knowledge.conversation_people(
+                self.room, for_search=True, anchor=self.snapshot.anchor_id), 1)}
             if self.include_profiles:
                 known = {p["id"] for p in self._people.values()}
                 for profile in self.knowledge.profile_candidates(self.room):
@@ -156,7 +191,140 @@ class ConversationEvidence:
     def requested_history(self, question, previous=None):
         return requested_history(self, question, previous)
 
-    def search_messages(self, keywords=None, speaker="any", days=None, person=None, all_history=False, period=None):
+    def _query(self, person=None, speaker=None, keywords=None, days=None, period=None, date_from=None, date_to=None,
+               *, firsthand=True, limit_matches=False):
+        if days is not None:
+            number(days, 36500)
+        if period not in (None, "今天", "昨天", "上周", "上个月") or days and period:
+            raise ContextToolError("时间范围无效")
+        sender = None
+        if person is not None:
+            person, issue = self._target(person)
+            if issue:
+                return None, issue
+            sender = self.people[person]["wxid"]
+            if not sender:
+                return None, self._person_result(person, "search_messages", "没有已确认的发言账号")
+            speaker = "member"
+        elif self.targets:
+            raise ContextToolError("请选择已确认的本轮人物")
+        base = self.bounds
+        fixed_speaker = base.get("speaker")
+        speaker = speaker or fixed_speaker or "member"
+        if fixed_speaker in ("bot", "member"):
+            if speaker not in ("any", fixed_speaker) or person and fixed_speaker == "bot":
+                raise ContextToolError("发言范围不符")
+            speaker = fixed_speaker
+        after, before = self._window(base.get("days"), base.get("period"))
+        since, until = self._window(days, period)
+        def bound(a, b, choose):
+            return choose(a, b) if a and b else a or b
+        group_window = not self.targets and base.get("recent") and sender is not None
+        return HistoryQuery(self.members, self.snapshot, sender=None if group_window else sender, speaker=speaker,
+            within_sender=sender if group_window else None, match_limit=base.get("output_limit") if limit_matches else None,
+            message_kind=base.get("message_kind", "all" if person and firsthand else "chat"),
+            since=bound(after, calendar_bound(base.get("date_from")), max),
+            until=bound(before, calendar_bound(base.get("date_to"), end=True), min),
+            narrow_since=bound(since, calendar_bound(date_from), max),
+            narrow_until=bound(until, calendar_bound(date_to, end=True), min), recent=base.get("recent"),
+            keywords=keywords or (), firsthand=firsthand and (person is not None or speaker == "member")), None
+
+    def _page_token(self, tool_name, arguments):
+        token = f"页{len(self._pages)+1}"
+        self._pages[token] = tool_name, arguments
+        return token
+
+    def _resume(self, cursor, tool_name, person):
+        if not isinstance(cursor, str) or cursor not in self._pages:
+            raise ContextToolError("无效的页码")
+        name, args = self._pages[cursor]
+        if name != tool_name or person and person != args.get("person"):
+            raise ContextToolError("页码属于另一项查询")
+        return args
+
+    def overview(self, sources, person=None):
+        info = {}
+        if "search_messages" in sources:
+            q, issue = self._query(person, speaker=self.bounds.get("speaker", "member"))
+            days = q.distribution() if q else {}
+            label = "本人原话" if person else "本群成员原话" if self.bounds.get("speaker","member")=="member" else "本群收发记录"
+            info[label] = {"总数": sum(days.values()), "发言日分布": days,
+                "口径": {"chat":"普通聊天","commands":"仅命令","all":"含命令"}.get(q.message_kind) if q else None,
+                "状态": issue["状态"] if issue else "有记录" if days else "无记录"}
+        if "summarize_person" in sources:
+            q, issue = self._query(person, speaker=self.bounds.get("speaker", "member"), firsthand=False)
+            days = q.distribution() if q else {}
+            info["可供归纳的聊天（含转发）"] = {"总数": sum(days.values()), "发言日分布": days}
+        if "read_profile" in sources:
+            counts = self._profile(person, counts=True)
+            info["档案"] = {"有效条目": sum(counts.values()), "类别": counts}
+        if "read_corrections" in sources:
+            info["已核实更正"] = len(self._corrections(person))
+        return info
+
+    def _corrections(self, person):
+        store = self.knowledge.corrections
+        facts = [f for f in store.list(self.room, before_id=self.snapshot.anchor_id) if f.status == "active"]
+        if person:
+            p = self.people[person]
+            labels = {s.casefold() for s in (p["name"], *p["aliases"], *p["nicknames"]) if s}
+            facts = [f for f in facts if (f.subject_key == p["wxid"] or f.subject.casefold() in labels)]
+        else:
+            facts = [f for f in facts if f.scope == "本群"]
+        since, until = self._window(self.bounds.get("days"), self.bounds.get("period"))
+        starts = [v for v in (since,calendar_bound(self.bounds.get("date_from"))) if v]
+        ends = [v for v in (until,calendar_bound(self.bounds.get("date_to"),end=True)) if v]
+        if starts:
+            facts = [f for f in facts if f.observed_on >= max(starts).astimezone(BEIJING).date().isoformat()]
+        if ends:
+            facts = [f for f in facts if f.observed_on and f.observed_on < min(ends).astimezone(BEIJING).date().isoformat()]
+        return facts[:self.bounds.get("recent")]
+
+    def read_corrections(self, person=None, topic=""):
+        if not isinstance(topic, str) or len(topic) > 180:
+            raise ContextToolError("更正主题无效")
+        if person:
+            person, issue = self._target(person)
+            if issue:
+                return issue
+        facts = [f for f in self._corrections(person) if topic.casefold() in (f.subject+f.statement+f.relation).casefold()]
+        records = [self.record("已核实更正", f.statement, 详情=f.material()) for f in facts[:self.bounds.get("output_limit")]]
+        if person:
+            return self._person_result(person, "read_corrections", "已查全", records)
+        return {"状态": "已查全", "资料": records, "消息": []}
+
+    def history_stats(self, group_by="total", ranks=1, **filters):
+        if group_by not in ("total", "day", "speaker"):
+            raise ContextToolError("分组方式无效")
+        q, issue = self._query(**filters)
+        if issue:
+            return issue
+        days = q.distribution()
+        data = {"总条数": sum(days.values()), "发言日数": len(days), "范围": {**self.bounds, **filters}}
+        if group_by == "day":
+            data["日期分布"] = days
+        if group_by == "speaker":
+            accounts = {p["wxid"]: (k, p["name"]) for k, p in self.people.items() if p["wxid"]}
+            ranking = []
+            for row in q.ranking(ranks):
+                who = accounts.get(row["sender_id"])
+                if who:
+                    self._identified.add(who[0])
+                ranking.append({"名次": row["place"], "人物编号": who[0] if who else None,
+                                "名字": who[1] if who else "未知群友", "条数": row["n"]})
+            data["排名"] = ranking
+        entry = self.record("群聊统计", json.dumps(data, ensure_ascii=False), **data)
+        return {"状态": "已查全", "消息": [], "资料": [entry], **data}
+
+    def search_messages(self, keywords=None, speaker="any", days=None, person=None, all_history=False, period=None,
+                        order=None, limit=None, cursor=None, date_from=None, date_to=None):
+        if cursor is not None:
+            return self._history_page(**self._resume(cursor, "search_messages", person))
+        if order or limit is not None or date_from or date_to or self.bounds:
+            if speaker in self._identified:
+                person, speaker = speaker, "member"
+            return self._history_page(person=person, keywords=keywords, speaker=speaker, days=days, period=period,
+                order=order or "latest", limit=12 if limit is None else limit, offset=0, date_from=date_from, date_to=date_to)
         if keywords is None:
             keywords = []
         if (not isinstance(speaker, str) or not isinstance(keywords, list) or len(keywords) > 8
@@ -193,16 +361,48 @@ class ConversationEvidence:
         found = self.messages(rows if speaker == "bot" else self.members.label_speakers(rows, self.room))
         return {"状态": "找到" if found else "未找到", "消息": found}
 
+    def _history_page(self, *, person, keywords, speaker, days, period, order, limit, offset, date_from, date_to):
+        if person is not None:
+            person, issue = self._target(person)
+            if issue:
+                return issue
+        filters = dict(person=person, speaker=speaker, days=days, period=period, date_from=date_from, date_to=date_to)
+        q, issue = self._query(keywords=keywords, limit_matches=True, **filters)
+        if issue:
+            return issue
+        total = q.rows("SELECT count(*) n FROM matched")[0]["n"]
+        rows = q.page(order, limit, offset)
+        scope, _ = self._query(**filters)
+        if person:
+            rows = [{**r, "speaker_name": self.people[person]["name"]} for r in rows]
+        else:
+            rows = self.members.label_speakers(rows, self.room)
+        found = self.messages(rows, words=keywords or (), scope=scope)
+        more = total > offset + len(found)
+        result = {"状态": "找到" if found else "关键词未命中" if keywords else "没有本人原话" if person else "未找到",
+                  "范围": self.bounds.get("period") or period or "本轮允许范围", "关键词": keywords or [],
+                  "匹配总数": total, "返回条数": len(found), "还有更多": more, "消息": found}
+        if more:
+            result["下一页"] = self._page_token("search_messages", dict(**filters, keywords=keywords,
+                order=order, limit=limit, offset=offset+len(found)))
+        if person:
+            result.update(对象=self.people[person]["name"], 人物编号=person, 工具="search_messages")
+            self.person_queries.append(result)
+        return result
+
     def _target(self, target):
         if not isinstance(target, str) or not target.strip():
             raise ContextToolError()
         if target in self.people:
-            if target not in self._identified:
+            if target not in self._identified or self.targets and target not in self.targets:
                 raise ContextToolError()
             return target, None
         match = self.find_people(target)
         if match["状态"] == "唯一":
-            return match["候选"][0]["人物编号"], None
+            key = match["候选"][0]["人物编号"]
+            if self.targets and key not in self.targets:
+                raise ContextToolError("不在本轮人物范围")
+            return key, None
         result = {"状态": "需要消歧" if match["候选"] else "未找到人物", "对象": target, "候选": match["候选"], "消息": []}
         self.person_queries.append(result)
         return None, result
@@ -261,23 +461,37 @@ class ConversationEvidence:
         self.person_queries.append(result)
         return result
 
-    def read_profile(self, person, *, full=False):
+    def _profile(self, person, *, counts=False, **options):
+        eid = self.people[person]["id"] if person else None
+        if person and type(eid) is not int:
+            return {} if counts else []
+        since, until = self._window(self.bounds.get("days"), self.bounds.get("period"))
+        starts = [v for v in (since, calendar_bound(self.bounds.get("date_from"))) if v]
+        ends = [v for v in (until, calendar_bound(self.bounds.get("date_to"), end=True)) if v]
+        return self.knowledge.conversation_profile(self.room, eid, self.snapshot, counts=counts,
+            since=iso_utc(max(starts)) if starts else None, until=iso_utc(min(ends)) if ends else None,
+            recent=self.bounds.get("recent"),output_limit=self.bounds.get("output_limit"),**options)
+
+    def read_profile(self, person, *, full=False, limit=None, cursor=None, topic=""):
         key, issue = self._target(person)
         if issue:
             return issue
-        target = self.people[key]
-        entries = self.knowledge.profile_material(self.room, target["id"])["memories"] if type(target["id"]) is int else []
-        count = len(entries)
-        if not full:
-            by_topic = {}
-            for row in entries:
-                by_topic.setdefault(row["slot"].split("#", 1)[0], row)
-            entries = list(by_topic.values())[:16]
+        if not isinstance(topic, str) or len(topic) > 180:
+            raise ContextToolError("档案主题无效")
+        offset = 0
+        if cursor is not None:
+            args = self._resume(cursor, "read_profile", key)
+            offset, topic, limit = args["offset"], args["topic"], args["limit"]
+        limit = number(limit if limit is not None else 100 if full else 16, 100)
+        count = sum(self._profile(key, counts=True, topic=topic).values())
+        entries = self._profile(key, topic=topic, offset=offset, limit=limit)
         records = self._memory_records(entries, key)
+        more = count > offset+len(records)
+        details = {"下一页": self._page_token("read_profile", dict(person=key, offset=offset+limit, topic=topic, limit=limit))} if more else {}
         return self._person_result(key, "read_profile", "找到" if records else "没有可用档案资料", records,
-                                   有效条目=count, 返回条数=len(records), 还有更多=count > len(records))
+                                   有效条目=count, 返回条数=len(records), 还有更多=more, **details)
 
-    def summarize_person(self, person, period=None, days=None, limit=None, all_history=False):
+    def summarize_person(self, person, period=None, days=None, limit=None, all_history=False, date_from=None, date_to=None):
         if (period not in (None, "今天", "昨天", "上周", "上个月") or days is not None and
                 (type(days) is not int or not 1 <= days <= 36500 or period) or
                 limit is not None and (type(limit) is not int or not 1 <= limit <= 5000) or
@@ -289,21 +503,12 @@ class ConversationEvidence:
         target = self.people[key]
         if not target["wxid"]:
             return self._person_result(key, "summarize_person", "没有已确认的发言账号")
-        since, until = self._window(days, period)
-        whole_window = limit is None and (since is not None or all_history)
-        page_size = limit or (5000 if whole_window else 200)
-        pages, before = [], self.snapshot.anchor_id
-        while True:
-            with self.guard():
-                pass
-            page = self.members.recent_rows(self.room, sender_id=target["wxid"], before_id=before, context=True,
-                                            members_only=True, since=since, until=until, limit=page_size)
-            pages.append(page)
-            if not whole_window or len(page) < page_size:
-                break
-            before = page[0]["id"]
-        rows = [row for page in reversed(pages) for row in page]
-        scope = period or (f"提问前{days}天" if days else "全部保留发言" if all_history else f"提问前最近{page_size}条")
+        q, _ = self._query(key, days=days, period=period, date_from=date_from, date_to=date_to, firsthand=False)
+        limited = limit or (None if period or days or all_history or date_from or date_to or self.bounds.get("period")
+                            or self.bounds.get("days") or self.bounds.get("date_from") or self.bounds.get("date_to") else 200)
+        rows = (list(reversed(q.rows("SELECT * FROM matched ORDER BY id DESC LIMIT ?", limited))) if limited else
+                q.rows("SELECT * FROM matched ORDER BY id"))
+        scope = period or self.bounds.get("period") or (f"提问前{days}天" if days else f"允许范围内最近{limited}条" if limited else "允许范围全部发言")
         details = {"范围": scope, "覆盖条数": len(rows)}
         if not rows:
             return self._person_result(key, "summarize_person", "该范围没有可总结的聊天", **details)
@@ -325,13 +530,45 @@ class ConversationEvidence:
             samples = self.messages([{**row, "speaker_name": target["name"]} for _, row in ordinary[-2:]])
             return self._person_result(key, "summarize_person", "总结暂不可用", 消息=samples, **details)
         record = self.record("聊天总结", summary, 人物=target["name"], 人物编号=key, 首条消息=rows[0]["id"],
-                             末条消息=rows[-1]["id"], **details)
+                             末条消息=rows[-1]["id"], 原始消息=[r["id"] for r in rows], **details)
         return self._person_result(key, "summarize_person", "找到", [record], **details)
 
-    def read_context(self, source):
+    def read_context(self, source, offset=None, length=800, match=None):
         if not isinstance(source, str) or "消息编号" not in self.records.get(source, {}):
             raise ContextToolError()
         mid = self.records[source]["消息编号"]
+        if source in self._message_scopes or offset is not None or match is not None or self.bounds:
+            q = self._message_scopes.get(source)
+            if q is None:
+                if self.targets:
+                    raise ContextToolError("消息不在已确认范围")
+                q, _ = self._query(speaker="any", firsthand=False)
+            rows = q.rows("SELECT * FROM matched WHERE id=?", mid)
+            if not rows:
+                raise ContextToolError("消息不在本轮范围")
+            row, entry = rows[0], self.records[source]
+            text = row["text"]
+            start = number(offset or 0, len(text), minimum=0)
+            if match is not None:
+                if not isinstance(match, str) or not 1 <= len(match) <= 80:
+                    raise ContextToolError("定位词无效")
+                pos = text.casefold().find(match.casefold(), start)
+                if pos < 0:
+                    return {"状态": "原文无此词"}
+                start = max(start, pos-120)
+            end = min(len(text), start+number(length, 2000))
+            focus = self.record(entry["类别"], text[start:end], 消息编号=mid, 发言人=entry["发言人"], 时间=entry["时间"],
+                                原始消息=[mid], 起点=start, 全文字数=len(text))
+            self._message_scopes[focus["来源编号"]] = q
+            before = q.rows("SELECT * FROM matched WHERE id<? ORDER BY id DESC LIMIT 5", mid)
+            after = q.rows("SELECT * FROM matched WHERE id>? ORDER BY id LIMIT 5", mid)
+            adjacent = self.messages(self.members.label_speakers([*reversed(before), *after], self.room), scope=q)
+            result = {"状态": "找到", "焦点": focus, "前后文": adjacent, "下个原文位置": end if end < len(text) else None}
+            if row["reply_to"]:
+                linked = q.rows("SELECT * FROM matched WHERE id=?", row["reply_to"])
+                if linked:
+                    result["实际回复对象"] = self.messages(self.members.label_speakers(linked, self.room), scope=q)[0]
+            return result
         since = self.now - timedelta(days=14)
         if parse_utc(self.records[source]["时间"]) < since:
             since = None
@@ -349,22 +586,26 @@ class ConversationEvidence:
                 result["实际回复对象"] = self.messages(self.members.label_speakers(target, self.room))[0]
         return result
 
-    def read_memory(self, person="", topic=""):
+    def read_memory(self, person="", topic="", limit=16, cursor=None):
         if (not isinstance(person, str) or not isinstance(topic, str) or len(topic) > 180
-                or person and person not in self._identified or not (person or topic.strip())):
+                or person and person not in self._identified or not (person or topic.strip() or self.bounds)):
             raise ContextToolError()
         if person:
-            target = self.people[person]
-            if type(target["id"]) is not int:
-                return self._person_result(person, "read_memory", "未找到档案")
-            try:
-                entries = self.knowledge.profile_material(self.room, target["id"])["memories"]
-            except MemberError:
-                entries = []
-            if topic.strip():
-                words = topic.casefold().split()
-                entries.sort(key=lambda row: sum(word in (row["slot"] + row["content"]).casefold() for word in words),
-                             reverse=True)
+            return self.read_profile(person, topic=topic.strip(),limit=limit,cursor=cursor)
+        elif self.bounds:
+            offset=0
+            if cursor is not None:
+                args=self._resume(cursor,"read_memory",None)
+                topic,limit,offset=args["topic"],args["limit"],args["offset"]
+            limit=number(limit,100)
+            count=sum(self._profile(None,counts=True,topic=topic).values())
+            entries = self._profile(None,topic=topic,limit=limit,offset=offset)
+            more=offset+len(entries)<count
+            result={"状态":"找到" if entries else "未找到","有效条目":count,"返回条数":len(entries),
+                    "还有更多":more,"资料":self._memory_records(entries,person),"消息":[]}
+            if more:
+                result["下一页"]=self._page_token("read_memory",dict(topic=topic,limit=limit,offset=offset+limit))
+            return result
         else:
             entries = [row for row in self.knowledge.search(self.room, topic, limit=16) if row["scope"] == "group"]
         records = self._memory_records(entries[:16], person)
@@ -376,5 +617,6 @@ class ConversationEvidence:
         return [self.record(row["kind"], row["content"], 条目=row["slot"], 更新时间=row["updated_at"],
                                人物=self.people[person]["name"] if person else "本群", 人物编号=person,
                                条目编号=row["id"], 修订=row["revision"],
-                               原始出处=row.get("sources") or row.get("last_source_at"))
+                               原始出处=row.get("sources") or row.get("last_source_at"),
+                               当前依据="人工修订" if row.get("manual") else row["kind"], 原始消息=row.get("root_ids", []))
                 for row in entries]

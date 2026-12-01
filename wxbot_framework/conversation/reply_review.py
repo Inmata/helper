@@ -167,6 +167,8 @@ def reply_evidence(snapshot, context, *, quote=None, quote_is_bot=False, tools=(
     if person_sources:
         evidence["历史记忆"].extend(row for row in person_sources if "条目编号" in row)
         evidence["聊天总结"] = [row for row in person_sources if row["类别"] == "聊天总结"]
+        evidence["群聊统计"] = [row for row in person_sources if row["类别"] == "群聊统计"]
+        evidence["本轮查到的更正"] = [row for row in person_sources if row["类别"] == "已核实更正"]
     if self_facts:
         evidence["本轮确认事实"] = self_facts
     return evidence

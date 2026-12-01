@@ -50,13 +50,14 @@ class VerifiedCorrections:
     def _scope(self, room):
         return self.members.account, room
 
-    def list(self, room, *, include_revoked=False):
+    def list(self, room, *, include_revoked=False, before_id=None):
         with self.members.database.lock:
             rows = self.members.connection().execute("""
                 SELECT id,scope,subject_key,subject,relation,kind,statement,names,phrases,
                     effective_on,observed_on,source,status,object_key
                 FROM verified_corrections WHERE account=? AND room=? AND (status<>'revoked' OR ?)
-                ORDER BY observed_on DESC,id DESC""", (*self._scope(room), include_revoked)).fetchall()
+                    AND (? IS NULL OR correction_id<?)
+                ORDER BY observed_on DESC,id DESC""", (*self._scope(room), include_revoked, before_id, before_id)).fetchall()
         return [VerifiedFact(**{**dict(row), "names": tuple(json.loads(row["names"])),
                                 "phrases": tuple(json.loads(row["phrases"])), "source": json.loads(row["source"])})
                 for row in rows]

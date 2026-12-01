@@ -299,6 +299,8 @@ class ChatEvidenceTests(unittest.TestCase):
         class Model:
             def complete_json(self, system, user, **options):
                 payload = json.loads(user)
+                if "当前日期" in payload:
+                    return {"需要群内资料": True, "来源": ["原话"], "人物": []}
                 if not payload["取材记录"]:
                     return images_test.lookup("search_messages", keywords=["路线", "西门"], speaker="member")
                 found = payload["取材记录"][0][0]["结果"]["消息"][0]
@@ -322,7 +324,12 @@ class ChatEvidenceTests(unittest.TestCase):
 
         class Model:
             def complete_json(self, system, user, **options):
-                raise AssertionError("指定对象的原话可在本地直接取得")
+                payload = json.loads(user)
+                if "当前日期" in payload:
+                    return {"需要群内资料": True, "来源": ["原话"], "人物": ["确实"]}
+                assert "read_profile" not in {t["name"] for t in payload["可用工具"]}
+                assert "打猎" not in user
+                return {"完成": True} if payload["取材记录"] else images_test.lookup("search_messages")
 
             def complete_text(self, system, user, **options):
                 prompts.append(user)
@@ -336,6 +343,31 @@ class ChatEvidenceTests(unittest.TestCase):
         self.assertIn("阿青提过周末常去看展", self.fixture.backend.texts[-1][1])
         self.assertTrue(prompts)
         self.assertTrue(all("我周末常去看展" in p and "打猎" not in p and "没找到阿青" not in p for p in prompts))
+
+    def test_writer_can_request_evidence_after_a_negative_first_judgment(self):
+        self.fixture.message("后来确认改用紫色门票。")
+        message = self.fixture.message("给明天值班的人留一句入场提醒")
+        written = []
+        class Model:
+            def complete_text(self, system, user, **options):
+                written.append(user)
+                return "<查本群资料>" if len(written) == 1 else "明天记得带紫色门票。"
+            def complete_json(self, system, user, **options):
+                task = json.loads(user)
+                if "当前日期" in task:
+                    return {"需要群内资料": True, "来源": ["原话"], "人物": []}
+                if not task["取材记录"]:
+                    return images_test.lookup("search_messages", keywords=["门票"])
+                return {"完成": True, "依据": [task["取材记录"][0][0]["结果"]["消息"][0]["来源编号"]]}
+        self.ctx._llm = Model()
+        self.ctx._jev = Mock()
+        self.ctx._jev.noul.side_effect = lambda state, questions, **kw: [0.01]*len(questions)
+        with patch("plugins.mention_chat.material_needs", return_value=(False, False, False)):
+            self._reply(message, message.text)
+        self.assertEqual(len(written), 2)
+        self.assertIn("后来确认改用紫色门票", written[1])
+        self.assertEqual(len(self.fixture.backend.texts), 1)
+        self.assertIn("带紫色门票", self.fixture.backend.texts[0][1])
 
     def test_duplicate_nickname_asks_for_an_original_instead_of_writing_an_analysis(self):
         for sender in ("wxid_one", "wxid_two"):
@@ -355,6 +387,8 @@ class ChatEvidenceTests(unittest.TestCase):
         message = self.fixture.message("帮我搜一下阿青之前在群里说过的话")
         self.ctx._llm = Mock()
         self.ctx._llm.complete_text.return_value = "阿青说今天出门要带伞。"
+        self.ctx._llm.complete_json.side_effect = [
+            {"需要群内资料": True, "来源": ["原话"], "人物": ["阿青"]}, images_test.lookup("search_messages"), {"完成": True}]
         with patch.object(MentionTools, "search") as public:
             self._reply(message, message.text)
         public.assert_not_called()
@@ -371,6 +405,8 @@ class ChatEvidenceTests(unittest.TestCase):
 
         def plan(system, user, **options):
             self.assertEqual(remaining(45, kind="llm"), 20)
+            if "当前日期" in json.loads(user):
+                return {"需要群内资料": True, "来源": ["原话"], "人物": []}
             if not json.loads(user)["取材记录"]:
                 return images_test.lookup("search_messages", keywords=["路线"])
             now[0] = 20

@@ -429,6 +429,9 @@ class FakeMembers:
 
 
 class FakeCtx:
+    def reply_send_seconds(self, text, display):
+        return 0.0
+
     """记录每次发送走的是 reply_at 还是 reply；发送函数像真实发送层一样在 delivery_guard 里完成。"""
 
     def __init__(self, members, reply):

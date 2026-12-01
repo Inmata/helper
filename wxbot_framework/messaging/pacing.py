@@ -40,3 +40,7 @@ class TextSendDelay:
         # 按 Unicode 字符计数；不足一组向上取整，每组独立抽取等待时间。
         groups = (len(text) + self.characters_per_group - 1) // self.characters_per_group
         return sum(random.uniform(self.min_seconds, self.max_seconds) for _ in range(groups))
+
+    def maximum_for(self, text):
+        groups = (len(text) + self.characters_per_group - 1) // self.characters_per_group
+        return groups*self.max_seconds if self.enabled else 0.0

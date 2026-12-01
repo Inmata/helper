@@ -146,6 +146,7 @@ class Turn:
     replanned: bool = False
     other_recipient: str = ""
     anchor_native_id: str = ""
+    research_scope: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -157,6 +158,8 @@ class LastReply:
     voice_action: str = ""
     request_at: float = 0
     other_recipient: str = ""
+
+    research_scope: dict | None = None
 
 
 class ConversationTurns:
@@ -242,7 +245,7 @@ class ConversationTurns:
             self._replied = {k: value for k, value in self._replied.items()
                              if now - value.sent_at <= FOLLOW_SECONDS}
             self._replied[key] = LastReply(turn.question, "\n".join(turn.sent), now, turn.depth, voice_action,
-                                           turn.message.received_at, turn.other_recipient)
+                                           turn.message.received_at, turn.other_recipient, turn.research_scope)
 
     def continuation(self, message):
         with self._condition:

@@ -171,7 +171,9 @@ class PersonSearchTests(unittest.TestCase):
         self.say('我来负责对接', 'wxid_old', sender_wechat_name='确实')
         evidence = self.evidence('确实之前说过什么？')
         planner = Mock()
+        planner.complete_json.side_effect = [{"需要群内资料": True, "来源": ["原话"], "人物": ["确实"]},
+            {"工具调用": [{"名称": "search_messages", "参数": {}}]}, {"完成": True}]
         material = gather_answer_material(planner, self.store, self.knowledge, evidence.message, evidence.snapshot,
             evidence.message.text, None, current=False, search=None, guard=nullcontext, logger=Mock())
         self.assertEqual([r['内容'] for r in material.local], ['我来负责对接'])
-        planner.complete_json.assert_not_called()
+        self.assertEqual(planner.complete_json.call_count, 3)

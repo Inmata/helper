@@ -67,6 +67,24 @@ def person_tools(question):
     return ()
 
 
+def source_limit(question):
+    """只把用户明说的来源限制变成上限；一般描述里的资料名称不限制工具选择。"""
+    sources = {"search_messages": re.compile(r"原话|原文|聊天记录|发言|自己说"),
+               "read_profile": PROFILE, "summarize_person": SUMMARY,
+               "read_corrections": re.compile(r"已核实的?更正|纠错记录")}
+    allowed = set(sources)
+    for clause in re.split(r"[，。；！？,;!?\n]", question):
+        for restriction in re.finditer(r"(只(?:根据|按|看|用|查)|仅(?:根据|按|看|用|查)|不要(?:看|查|用)|别(?:看|查|用))"
+                                      r"(.+?)(?=不要|别看|别查|别用|$)", clause):
+            matches = {name for name, pattern in sources.items() if pattern.search(restriction[2])}
+            if matches:
+                if restriction[1].startswith(("只", "仅")):
+                    allowed.intersection_update(matches)
+                else:
+                    allowed.difference_update(matches)
+    return allowed
+
+
 @dataclass(frozen=True)
 class PersonRequest:
     targets: tuple = ()
@@ -182,8 +200,11 @@ def _earlier_question(evidence, previous):
             return strip_at_labels(row["text"])
         if age <= 90 and row.get("bot_generated") and row.get("reply_to") and any(
                 clue in row["text"] for clue in ("能补一下微信昵称", "对应不同的身份线索")):
-            return next((strip_at_labels(r["text"]) for r in history if r["id"] == row["reply_to"]
-                         and r.get("session_id") == evidence.message.session_id), "")
+            source = next((r for r in history if r["id"] == row["reply_to"] and
+                           r.get("sender_id") == evidence.message.sender_id and
+                           r.get("session_id") == evidence.message.session_id), None)
+            if source:
+                return strip_at_labels(source["text"])
     return previous.question if previous and not history else ""
 
 

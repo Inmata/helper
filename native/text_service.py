@@ -5,7 +5,6 @@ import logging
 import threading
 import time
 import ctypes as c
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -19,6 +18,7 @@ from wxbot_framework.messaging.mentions import parse_at_members, parse_quote
 from run_selftest import (TEXT_DLL, K, check, compatible_core_version, download_aeskey_supported,
                           modules, wechat_candidates, run)
 from wxbot_framework.messaging.message import VoiceSubmission
+from wxbot_framework.messaging.text_receipts import RecentTextSubmissions, TextNotSubmitted
 from wxbot_framework.messaging.text import TextRouter, validate_target, validate_mentions
 from wxbot_framework.account import read_current_account, read_current_profile, select_account_process, validate_account
 from wxbot_framework.contacts import read_chatroom_members, read_contact_name
@@ -112,7 +112,7 @@ class NativeTextService(NativeFileHelperService):
         self.router = TextRouter(include_self_groups=True)
         self.chats = {}
         self._next_account_check = 0
-        self._sent_texts = deque(maxlen=64)
+        self._sent_texts = RecentTextSubmissions()
         self.mention_messages = 0
         self.image_messages = 0
         self.media_directory = Path(media_directory or Path(__file__).resolve().parent.parent / ".runtime/images")
@@ -195,7 +195,7 @@ class NativeTextService(NativeFileHelperService):
     def start(self):
         self.router = TextRouter(include_self_groups=True)
         self.chats = {}
-        self._sent_texts.clear()
+        self._sent_texts = RecentTextSubmissions()
         self.image_messages = 0
         # 重连后消息序号重新计数，旧索引里的序号键可能撞上新消息。
         RECENT_IMAGES.clear()
@@ -250,6 +250,9 @@ class NativeTextService(NativeFileHelperService):
 
     def _before_poll(self):
         self._check_account()
+
+    def _after_poll(self):
+        self._sent_texts.check_reports()
 
     def _sender_wechat_name(self, wxid):
         if self._channel is None:
@@ -339,9 +342,7 @@ class NativeTextService(NativeFileHelperService):
                 logger.info("引用消息：room=%s sender=%s ref_type=%s ref_app_type=%s name=%s svrid=%s is_at_self=%s at=%s image_md5=%s",
                             data["chat_id"], data["sender_id"], quote["ref_type"], quote["ref_app_type"], quote["name"],
                             quote["svrid"], data["is_at_self"], data["at_members"], quote["image_md5"])
-            if data["is_self"] and any(chat == data["chat_id"] and text == data["msg"] and
-                                       time.monotonic() - sent_at < 120
-                                       for chat, text, sent_at in tuple(self._sent_texts)):
+            if data["is_self"] and self._sent_texts.echo(data["chat_id"], data["msg"], data["at_members"]):
                 self.router.ignored_self += 1
                 data["bot_generated"] = True
                 data["dispatch_to_plugins"] = False
@@ -477,11 +478,19 @@ class NativeTextService(NativeFileHelperService):
             if not self._owns_bridge or self._stop.is_set():
                 raise RuntimeError("原生文本服务没有运行")
             self._check_account(force=True)
-            self._sent_texts.append((to_wxid, content, time.monotonic()))
-            self.last_result = self._run("--dispatch", pid=self.pid, text=content, target=to_wxid,
-                                        keep_loaded=True, preserve_report=self.preserve_reports, mentions=mentions)
+            started = time.monotonic()
+            try:
+                self.last_result = self._run("--dispatch", pid=self.pid, text=content, target=to_wxid,
+                                            keep_loaded=True, preserve_report=self.preserve_reports, mentions=mentions)
+            except (OSError, RuntimeError) as error:
+                logger.warning("微信文字提交未确认：%s", type(error).__name__)
+                self.last_result = {"success": False}
+            # 两个文本入口均在接单前返回 ERROR_BUSY (170)。
+            if self.last_result.get("code") == 170:
+                raise TextNotSubmitted("微信文字入口正忙")
+            item = self._sent_texts.add(to_wxid, content, mentions, started, self.last_result)
             if content.startswith("WXBOT_"):
                 logger.info("测试文本发送完成：chat_id=%s marker=%s success=%s native_thread=%s",
                             to_wxid, content, self.last_result["success"],
                             self.last_result.get("report", {}).get("thread_id"))
-            return self.last_result["success"]
+            return True if self.last_result["success"] else item

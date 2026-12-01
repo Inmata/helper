@@ -228,7 +228,7 @@ def interjection_probe(members, room, *, baseline=None):
     return probe
 
 
-def speak(text, *, tier, byte_budget, send_at, send_plain=None, interjected=None, result=None):
+def speak(text, *, tier, byte_budget, send_at, send_plain=None, interjected=None, result=None, on_unconfirmed=None):
     """按档位发出一条回复，返回 ``SpeakResult``。
 
     * ``send_at(part)`` / ``send_plain(part)``：发送一条并返回真值表示已发出；``send_plain`` 缺省时都用 ``send_at``。
@@ -255,6 +255,10 @@ def speak(text, *, tier, byte_budget, send_at, send_plain=None, interjected=None
             break
         if not sent:
             result.failed = True
+            if on_unconfirmed is not None:
+                remaining = tuple((body, plan.at_all or offset == 0)
+                                  for offset, body in enumerate(plan.parts[index:], start=index))
+                on_unconfirmed(sent, remaining)
             break
         result.sent.append(part)
         if index == 0 and plan.gated and arm is not None:

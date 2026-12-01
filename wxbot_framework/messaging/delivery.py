@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from .message import CapabilityError
 from .pacing import TextSendDelay
 from .text import validate_mentions, validate_target
+from .text_receipts import TextNotSubmitted
 
 logger = logging.getLogger("TextSend")
 
@@ -75,15 +76,26 @@ class ServiceFacade:
                 self._check_pending(backend, cancel)
             seconds = self.text_delay.seconds_for(content)
             logger.debug("文本发送等待 %.3f 秒（%d 个字符）", seconds, len(content))
-            if cancel.wait(seconds):
-                raise RuntimeError("微信连接已结束，取消待发送文本")
-            with self._lock:
-                self._check_pending(backend, cancel)
-                # 在文本节奏等待之后检查记录版本，清空后不发送旧总结。
-                with delivery_guard() if delivery_guard is not None else nullcontext():
-                    if _mentions:
-                        return _complete(lambda: backend.send_at_text(to_wxid, content, _mentions), receipt)
-                    return _complete(lambda: backend.send_text(to_wxid, content), receipt)
+            for attempt in range(2):
+                if cancel.wait(seconds if attempt == 0 else 0.3):
+                    raise RuntimeError("微信连接已结束，取消待发送文本")
+                with self._lock:
+                    self._check_pending(backend, cancel)
+                    with delivery_guard() if delivery_guard is not None else nullcontext():
+                        try:
+                            result = (backend.send_at_text(to_wxid, content, _mentions) if _mentions
+                                      else backend.send_text(to_wxid, content))
+                        except TextNotSubmitted as error:
+                            if attempt == 0:
+                                continue
+                            result = error
+                        except (OSError, RuntimeError):
+                            if receipt is not None:
+                                receipt(False)
+                            raise
+                        if receipt is not None:
+                            receipt(result)
+                        return result
 
     def send_at_text(self, room_wxid, content, at_list, *, expected_session=None, display_names=None, delivery_guard=None,
                      receipt=None):

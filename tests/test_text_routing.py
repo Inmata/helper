@@ -74,7 +74,7 @@ class TextRoutingTests(unittest.TestCase):
         from filehelper_service import ReceivedMessage, ReceivedTextMessage
         service = NativeTextService(pid=123)
         service.router.set_account(SELF)
-        service._sent_texts.append((GROUP, "意气风发", time.monotonic()))
+        service._sent_texts.add(GROUP, "意气风发", (), time.monotonic(), {"success": True})
         own = ReceivedMessage(type=1, sender=GROUP.encode(), receiver=SELF.encode(),
                               text=(SELF + ":\n意气风发").encode("utf-8"))
         mapped = service._map_message(own)

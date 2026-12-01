@@ -21,6 +21,12 @@ QUESTION_CHECK = {
     "true": "询问同一个缺项，允许用群友间自然的说法重述。",
     "false": "换了素材来源、遗漏要选的对象、另提问题，或给出没有依据的进度。",
 }
+PUBLIC_LIMIT = "按当前人格用一句话点明这次的公开资料还无法核实哪个具体说法。只谈原问题里的疑点，省去泛泛表态、劝告和对消息来源的猜测。不复述传言为事实，不承诺继续查。"
+PUBLIC_LIMIT_CHECK = {
+    "instructions": "回复是否点明原问题中哪个具体事实缺少依据，并把它保留为疑问？",
+    "true": "能看出本次问的具体对象和待核实的价格、时间、状态或其他细节，没有擅自下结论。",
+    "false": "套在任何问题上都成立、把猜测当结论、凭空补充细节或承诺下一步行动。",
+}
 RECEIPT_SYSTEM = ("按当前人格，用一句简短中文接下群友的画图请求。只说实际状态里已确认的事。"
                   "刚收到时只回应收到，正在排队或已开始生成时可以提一句。省去画面描述、提问和时间承诺。")
 SYSTEM = """用一句简短中文接群友眼前这句话，像群聊里随口接话。先答对方在意的点。
@@ -69,7 +75,9 @@ class StatusReplies:
                 token = CURRENT.set(budget)
                 try:
                     clarification = "待确认" in state and not choices
-                    if clarification:
+                    if "公开资料核对" in state:
+                        prompt = PUBLIC_LIMIT
+                    elif clarification:
                         prompt = "用当前人格问一句，把实际状态中需要对方确认的素材问清。保留对象和来源。"
                     options = {"brief_persona": True} if receipt_deadline is not None or clarification else {}
                     text = " ".join(strip_links(model.complete_text(prompt, json.dumps(payload, ensure_ascii=False),
@@ -83,6 +91,9 @@ class StatusReplies:
                         if receipt_deadline is not None:
                             accepted = ctx.jev.noul({"实际状态": state, "拟发送回复": text},
                                                    [RECEIPT_CHECK], timeout=2)[0] >= 0.7
+                        elif "公开资料核对" in state:
+                            accepted = ctx.jev.noul({**payload, "拟发送回复": text},
+                                                    [PUBLIC_LIMIT_CHECK], timeout=2)[0] >= 0.75
                         elif clarification:
                             accepted = ctx.jev.noul({"待确认的事实": state["待确认"], "拟发送的问句": text},
                                                    [QUESTION_CHECK], timeout=2)[0] >= 0.7
@@ -101,7 +112,8 @@ class StatusReplies:
             ctx.logger.info("状态回复未提交：%s", type(error).__name__)
         return ""
 
-    def submit(self, message, ctx, facts, *, personality, guard, question=None, at=True, receipt_deadline=None):
+    def submit(self, message, ctx, facts, *, personality, guard, question=None, at=True, receipt_deadline=None,
+               send_status=None):
         deadline = time.monotonic() + STATUS_SECONDS if receipt_deadline is None else receipt_deadline
         @contextmanager
         def delivery_guard():
@@ -115,7 +127,7 @@ class StatusReplies:
             text = self.compose(message, ctx, facts, personality=personality, guard=delivery_guard,
                                 question=question, receipt_deadline=receipt_deadline)
             if text:
-                send = ctx.reply_at if at else ctx.reply
+                send = send_status or (ctx.reply_at if at else ctx.reply)
                 try:
                     sent = send(message, text, delivery_guard=delivery_guard)
                     if receipt_deadline is not None and sent:

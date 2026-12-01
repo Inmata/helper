@@ -386,6 +386,27 @@ class ImageGenerationTests(unittest.TestCase):
         self.assertEqual(self.server.calls[0]["arguments"]["prompt"], "水彩绘制一只橘猫，浅色背景")
         self.assertFalse(any("图片已发出" in text for _, text in self.backend.texts))
 
+    def test_distinct_repeat_gets_real_status_once_when_initial_receipt_was_missed(self):
+        self.server.release.clear()
+        original = self.message(data={"native_message_id": "42224"})
+        repeat = self.message(data={"native_message_id": "42226"})
+        self.ctx._jev.noul = lambda state, checks, **opts: [0.01] if len(checks) == 1 else [0.99, 0.01]
+        self.plugin.on_message(original, self.ctx)
+        self.assertTrue(self.server.waiting.wait(2))
+        self.wait_for(lambda: not self.plugin._status.busy())
+        self.plugin.on_message(replace(original, received_at=time.monotonic()), self.ctx)
+        self.assertEqual(self.backend.texts, [])
+        self.plugin.on_message(repeat, self.ctx)
+        self.wait_for(lambda: bool(self.backend.texts))
+        self.assertIn("正在等生成服务返回图片", self.backend.texts[0][1])
+        self.plugin.on_message(self.message(), self.ctx)
+        self.server.release.set()
+        self.wait_done()
+        self.plugin.on_message(replace(repeat, received_at=time.monotonic()), self.ctx)
+        self.assertEqual(len(self.backend.texts), 1)
+        self.assertEqual(len(self.backend.images), 1)
+        self.assertEqual(sum(c["name"] == "generate_image" for c in self.server.calls), 1)
+
     def test_followup_uses_original_question_and_real_stage_when_intent_check_fails(self):
         self.server.release.clear()
         self.plugin.on_message(self.message(), self.ctx)

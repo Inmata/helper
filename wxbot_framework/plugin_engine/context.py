@@ -7,6 +7,7 @@ from contextlib import contextmanager, nullcontext
 from types import MappingProxyType
 
 from ..messaging.message import CapabilityError
+from ..messaging.text_receipts import PendingText, TextNotSubmitted
 from ..integrations.reply_budget import CURRENT
 
 
@@ -174,10 +175,25 @@ class PluginContext:
                         elif text:
                             members.record_bot_reply(room, text, voice_id=result.client_message_id if kind == "voice" else "",
                                                      source_id=target)
-                    db.execute("""INSERT INTO reply_receipts(account,room,source_id,generation,revision,kind,status,output,created_at)
+                    status = "submitted" if result else ("not_submitted" if isinstance(result, TextNotSubmitted) else "unconfirmed")
+                    row = db.execute("""INSERT INTO reply_receipts(account,room,source_id,generation,revision,kind,status,output,created_at)
                         VALUES(?,?,?,?,?,?,?,?,?)""", (members.account, room, source, generation,
-                        budget.revision if budget is not None else revision, kind, "submitted" if result else "unconfirmed",
-                        output, members.now().isoformat()))
+                        budget.revision if budget is not None else revision, kind, status,
+                        output, members.now().isoformat())).lastrowid
+                if isinstance(result, PendingText):
+                    def confirmed():
+                        try:
+                            with members.transaction() as db:
+                                updated = db.execute("""UPDATE reply_receipts SET status='submitted',output=?
+                                    WHERE id=? AND status='unconfirmed' AND NOT EXISTS
+                                    (SELECT 1 FROM chat_buffers WHERE account=? AND room=? AND
+                                    (generation<>? OR (?<>0 AND context_floor>=?)))""",
+                                    (text, row, members.account, room, generation, source, source))
+                                if updated.rowcount:
+                                    members.record_bot_reply(room, text, source_id=target)
+                        except Exception:
+                            self.logger.exception("迟到的微信文字回执未能登记")
+                    result.on_confirmation(confirmed)
             except Exception:
                 self.logger.exception("发送结果未能登记：会话=%s 类型=%s 接口确认=%s", room, kind, bool(result))
         return record

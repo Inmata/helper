@@ -611,6 +611,70 @@ class MentionDeliveryTests(unittest.TestCase):
         plugin.on_message(follow, ctx)
         self.assertEqual(ctx.sent, [("reply_at", "改到北门集合"), ("reply", "晚上八点")])
 
+    def test_changing_recipient_keeps_original_draft_and_allows_a_clear_return(self):
+        turns = self.members.turns = ConversationTurns()
+        plugin, ctx = self.build("我说的是他在群里讲的那句话。")
+        ctx.jev = Mock()
+        def judge(state, questions, **options):
+            if "同一人刚对其他群友说" in state:
+                self.assertIn("泡泡糖", state["同一人刚对其他群友说"])
+                return [float("我刚才问你" in state["新的发言"])]
+            return [0.9 if "新的发言" in state else 0.01] * len(questions)
+        ctx.jev.noul.side_effect = judge
+        first = replace(mention("为什么说朱红旭？"), dispatch_sequence=1)
+        turn = turns.open(first, "为什么说朱红旭？", 0)
+        aside = replace(first, text="@泡泡糖 嵇康", data={"at_members": ["wxid_other"]}, dispatch_sequence=2)
+        turns.observe(aside)
+        self.assertFalse(plugin._advance_turn(turns, turn, ctx))
+        for sequence, name in enumerate(("王阳明", "曾国藩"), 3):
+            turns.observe(replace(first, text=name, data={}, dispatch_sequence=sequence))
+            self.assertFalse(plugin._advance_turn(turns, turn, ctx))
+        self.assertEqual(turn.question, "为什么说朱红旭？")
+        turns.observe(replace(first, text="我刚才问你的是群里那次", data={}, dispatch_sequence=5))
+        self.assertTrue(plugin._advance_turn(turns, turn, ctx))
+        self.assertEqual(turn.question, "为什么说朱红旭？\n我刚才问你的是群里那次")
+        for anchor, addition in [("我不难过 只是为什么", "眼泪会流下来"), ("有这种可能性吗", "纯理性讨论")]:
+            turns = ConversationTurns()
+            turn = turns.open(replace(first, dispatch_sequence=10), anchor, 0)
+            turns.observe(replace(first, sender_id="wxid_someone_else", text="@泡泡糖 嵇康",
+                                  dispatch_sequence=11, data=aside.data))
+            turns.observe(replace(first, dispatch_sequence=12, text=addition, data={}))
+            self.assertTrue(plugin._advance_turn(turns, turn, ctx))
+            self.assertEqual(turn.question, anchor + "\n" + addition)
+            turns.close(turn)
+
+    def test_only_original_sender_can_request_the_unconfirmed_remainder_once(self):
+        plugin, ctx = self.build("行吧。那我先睡了。")
+        plugin._wait = ReplyWait(Mock())
+        self.addCleanup(plugin._wait.close)
+        first = mention("晚安啦")
+        ctx.fail_at_send = 2
+        with self.assertRaisesRegex(RuntimeError, "发送未成功"):
+            plugin.on_message(first, ctx)
+        self.assertEqual(ctx.sent, [("reply_at", "行吧")])
+        ctx.fail_at_send = None
+        request = replace(first, text="没收到，再发一次", data={}, received_at=time.monotonic())
+        plugin.on_message(replace(request, sender_id="wxid_other"), ctx)
+        self.assertEqual(ctx.sent, [("reply_at", "行吧")])
+        plugin.on_message(request, ctx)
+        plugin.on_message(replace(request, received_at=time.monotonic()), ctx)
+        self.assertEqual(ctx.sent, [("reply_at", "行吧"), ("reply", "那我先睡了")])
+        self.assertEqual(ctx.completions, 1)
+
+    def test_new_question_after_missing_receipt_gets_its_own_answer(self):
+        plugin, ctx = self.build(["两组浪向相交的地方有交叉浪。", "对，你说的叫交叉海。"])
+        ctx.jev = Mock()
+        ctx.jev.noul.side_effect = lambda state, checks, **options: [0.01] * len(checks)
+        plugin._wait = ReplyWait(Mock())
+        self.addCleanup(plugin._wait.close)
+        ctx.fail_at_send = 1
+        with self.assertRaisesRegex(RuntimeError, "发送未成功"):
+            plugin.on_message(mention("这是什么浪？"), ctx)
+        ctx.fail_at_send = None
+        plugin.on_message(mention("人呢a姐，就是叫交叉海是吧？"), ctx)
+        self.assertEqual(ctx.sent, [("reply_at", "对，你说的叫交叉海。")])
+        self.assertEqual(len(plugin._wait.saved_texts), 0)
+
     def test_replan_never_sends_old_draft_when_new_answer_fails(self):
         old_reply = "火系自己放火招有本系加成，一共三倍。"
         new_reply = "水系使用火系招式没有本系加成。"

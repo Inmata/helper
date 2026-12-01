@@ -68,11 +68,14 @@ def judge_turn(jev, intent, question, *, previous="", new=""):
                     "这已经是可直接回应的问句、请求或自然闲聊，包括能直接接的一句观点。"),
         "merge": ("新消息在补完刚刚的请求、添加或改正会影响答复的条件；应把两条合成一次答复。",
                   "只是感叹、催促、重复同一句、在和其他人说话，或提出独立的新问题。"),
+        "resume": ("发言者在对其他群友说话后，明确回到给机器人的原问题，并在补充或纠正它。",
+                   "仍在接对另一位群友说的话、列同类名字、另起话题，或看不出在回到原问题。"),
         "follow": ("同一人明确在对机器人追问上一轮，指向机器人的答复或同一件事里的未解问题。",
                    "纯感叹或评价、和其他人说话、另起话题，或不清楚是不是在问机器人。"),
         "status": ("发言正在询问机器人上一轮为什么没有正常回答、是否被拦截或处理结果如何。"
                    "紧接着问‘为什么会这样’也算。",
-                   "纠正或质疑机器人已经发出的某句话、另起话题、询问原问题的具体做法、询问生图任务、要求重试、调侃或与别人说话。"),
+                   "纠正或质疑机器人已经发出的某句话、另起话题、询问原问题的具体内容、询问生图任务、要求重试、调侃或与别人说话。"
+                   "催一句又接着问名称、事实或做法时，回答新的具体问题。"),
         "clarify": ("新话正好补齐机器人刚问的条件，例如地区、年份、型号、哪场比赛。允许另一位群友补充。",
                     "是道谢、单独的新问题、在和别人说话，或没有补充这轮缺的条件。"),
         "refer": ("新话确实在追问或纠正机器人刚才对原问题的答复。",
@@ -82,7 +85,7 @@ def judge_turn(jev, intent, question, *, previous="", new=""):
     }
     yes, no = criteria[intent]
     try:
-        context_key = "最近群聊" if intent == "hook" else "机器人刚才的答复"
+        context_key = {"hook": "最近群聊", "resume": "同一人刚对其他群友说"}.get(intent, "机器人刚才的答复")
         p, = jev.noul({"前一句或锚点": question, context_key: previous, "新的发言": new},
                       [{"instructions": "依据消息含义和说话对象判断，拿不准判否。", "true": yes, "false": no}],
                       timeout=2)
@@ -141,6 +144,8 @@ class Turn:
     cursor: int
     sent: list = field(default_factory=list)
     replanned: bool = False
+    other_recipient: str = ""
+    anchor_native_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -151,6 +156,7 @@ class LastReply:
     depth: int
     voice_action: str = ""
     request_at: float = 0
+    other_recipient: str = ""
 
 
 class ConversationTurns:
@@ -189,7 +195,8 @@ class ConversationTurns:
             return (message.dispatch_epoch, message.dispatch_sequence) in self._merged
 
     def open(self, message, question, depth):
-        turn = Turn(message, question, depth, message.dispatch_sequence)
+        turn = Turn(message, question, depth, message.dispatch_sequence,
+                    anchor_native_id=message.data.get("native_message_id", ""))
         with self._condition:
             self._active[turn_key(message)] = turn
         return turn
@@ -235,7 +242,7 @@ class ConversationTurns:
             self._replied = {k: value for k, value in self._replied.items()
                              if now - value.sent_at <= FOLLOW_SECONDS}
             self._replied[key] = LastReply(turn.question, "\n".join(turn.sent), now, turn.depth, voice_action,
-                                           turn.message.received_at)
+                                           turn.message.received_at, turn.other_recipient)
 
     def continuation(self, message):
         with self._condition:

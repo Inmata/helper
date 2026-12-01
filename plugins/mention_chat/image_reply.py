@@ -18,6 +18,7 @@ from wxbot_framework.integrations.magpie_images import MagpieImageRejectedError,
 from wxbot_framework.integrations.magpie_tools import MagpieToolsError, MagpieToolsUnavailableError
 from wxbot_framework.integrations.reply_budget import CURRENT, ReplyBudget
 from wxbot_framework.messaging.mentions import addressed_elsewhere, strip_at_labels
+from wxbot_framework.messaging.text_receipts import PendingText
 from wxbot_framework.recent_images import ImageRecord, RECENT_IMAGES, READY
 from .portraits import MAX_REFERENCES, MissingPortrait
 from .image_plan import (CHAT_PHOTO_SOURCE, ImageProfiles, fallback_image, image_sources, prepare_image,
@@ -84,6 +85,10 @@ class ImageJob:
     bind_delivered: bool = False
     plan: object = None
     cancelled: object = field(default_factory=threading.Event)
+    feedback_sent: bool = False
+    feedback_sending: bool = False
+    feedback_receipt: PendingText | None = None
+    repeat_notice_requested: bool = False
 
 
 class ImageReply:
@@ -92,6 +97,7 @@ class ImageReply:
         self._lock = threading.RLock()
         self._format_questions = OrderedDict()
         self._pending = OrderedDict()
+        self._seen_requests = OrderedDict()
         self._members = set()
         self._queue = queue.Queue()
         self._thread = None
@@ -99,7 +105,7 @@ class ImageReply:
         self._jobs = OrderedDict()
         self._status = None
 
-    def _notify(self, job, message, ctx, facts, *, stages, question=None, receipt_deadline=None):
+    def _notify(self, job, message, ctx, facts, *, stages, question=None, receipt_deadline=None, once=False):
         @contextmanager
         def guard():
             with job.guard():
@@ -108,8 +114,35 @@ class ImageReply:
                         raise SnapshotExpired("生图状态已变化")
                 yield
 
+        def send_status(message, text, *, delivery_guard):
+            reserved = False
+            @contextmanager
+            def reserve():
+                nonlocal reserved
+                with delivery_guard():
+                    if once and job.feedback_receipt is not None:
+                        job.feedback_receipt.check_report()
+                        job.feedback_sent |= job.feedback_receipt.confirmed
+                    if once and (job.feedback_sent or (job.feedback_sending and not reserved)):
+                        raise SnapshotExpired("生图任务已向群友应声")
+                    job.feedback_sending = reserved = True
+                    yield
+
+            result = False
+            try:
+                result = ctx.reply_at(message, text, delivery_guard=reserve)
+                return result
+            finally:
+                with self._lock:
+                    if reserved:
+                        job.feedback_sending = False
+                    if result:
+                        job.feedback_sent = True
+                    elif isinstance(result, PendingText):
+                        job.feedback_receipt = result
+
         self._status.submit(message, ctx, facts, personality=job.personality, guard=guard,
-                            question=question, receipt_deadline=receipt_deadline)
+                            question=question, receipt_deadline=receipt_deadline, send_status=send_status)
 
     def recent_task(self, message):
         with self._lock:
@@ -476,8 +509,26 @@ class ImageReply:
         key = (*member, prompt.strip(), quoted, tuple(record.key for record in references), revisions)
 
         with self._lock:
+            # 同一微信事件可能再次派发。成员自己再发一遍会有新的消息编号。
+            event = (*member, message.data.get("native_message_id") or message.sequence
+                     or message.dispatch_sequence or message.received_at)
+            if prior is None:
+                if event in self._seen_requests:
+                    return
+                self._seen_requests[event] = None
+                if len(self._seen_requests) > 128:
+                    self._seen_requests.popitem(last=False)
             previous = self._pending.get(key)
             if key in self._pending and (previous is None or message.received_at <= previous):
+                active = self._jobs.get(member)
+                if (previous is None and active and active.key == key and not active.feedback_sent
+                        and not active.repeat_notice_requested and prior is None):
+                    active.repeat_notice_requested = True
+                    stages = {"queued": "正在排队", "reference": "正在取参考图", "planning": "正在整理绘图要求",
+                              "submitting": "正在提交绘图请求", "waiting": "正在等生成服务返回图片",
+                              "sending": "正在向群里发图"}
+                    self._notify(active, message, ctx, lambda: {"原图任务": stages[active.stage]},
+                                 stages=tuple(stages), question=prompt, once=True)
                 return
             if prior is not None and self._jobs.get(member) is not prior:
                 return
@@ -531,13 +582,13 @@ class ImageReply:
             receipt_deadline = message.received_at + RECEIPT_SECONDS
             if queued:
                 self._notify(job, message, ctx, {"生图受理": "已接单，前面还有生图任务"}, stages=("queued",),
-                             receipt_deadline=receipt_deadline)
+                             receipt_deadline=receipt_deadline, once=True)
             else:
                 def receipt():
                     return {"生图受理": "生图服务已接单，正在生成" if job.stage == "waiting" else "已收到本次绘图要求"}
 
                 self._notify(job, message, ctx, receipt, stages=("queued", "reference", "planning", "submitting", "waiting"),
-                             receipt_deadline=receipt_deadline)
+                             receipt_deadline=receipt_deadline, once=True)
 
     def _finish(self, job):
         with self._lock:

@@ -188,6 +188,7 @@ class NativeFileHelperService:
                 with self._calls:
                     self._before_poll()
                     message = self._channel.poll()
+                self._after_poll()
                 if message is None:
                     self._stop.wait(0.3)
                     continue
@@ -212,6 +213,9 @@ class NativeFileHelperService:
 
     def _before_poll(self):
         """子类检查当前登录状态；旧文件传输助手后端保持原行为。"""
+
+    def _after_poll(self):
+        """在发送锁外登记完成结果。"""
 
     def _map_message(self, message):
         sender = message.sender.decode("utf-8")

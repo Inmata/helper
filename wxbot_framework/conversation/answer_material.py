@@ -5,6 +5,7 @@ from .context_tools import ContextToolError, ContextTools
 from .evidence_tools import ConversationEvidence, tool
 from .person_search import history_options, person_tools, PROFILE, SUMMARY, requested_history, resolve_request, summary_limit
 from .tool_loop import run_tools
+from .tool_router import ACCEPTED, REJECTED, UNAVAILABLE
 from ..integrations.jev import JevError
 from ..integrations.llm import LLMContentBlocked, LLMError, LLMFormatError
 from ..timeutil import format_local
@@ -36,7 +37,7 @@ SYSTEM = """为群聊回答按需找资料，结合当前问题、同一话题�
 整理完成只返回 {"依据":["实际来源编号"]}；选择足以回答本轮的问题的少量资料。没有可用依据时返回空数组。"""
 
 PUBLIC_SUPPORT = {"instructions": "本轮检索资料是否直接、及时、可靠地支持拟回答中的现状或变更事实？",
-                  "true": "有明确出处、时间和正文，能直接证实这一主体在本轮所问时间的状态或变化。答案忠于原意。",
+                  "true": "回答中的事实都有明确出处、适用的时间和正文支持。可以只答其中一部分，其他细节明确留作疑问。",
                   "false": "只有过期简介、标题猜测、另一主体、答非所问、群友原话、机器人旧回复、传言，或没有能支持断言的资料。"
                            "只有搜索成功的状态也算 false。"}
 
@@ -218,12 +219,14 @@ def gather_answer_material(model, members, knowledge, message, snapshot, questio
     return AnswerMaterial(local, public, tuple(evidence.records.values()), tuple(evidence.person_queries))
 
 
-def supports_current_answer(judge, question, reply, sources, *, now):
+def review_current_answer(judge, question, reply, sources, *, now):
     if judge is None or not sources:
-        return False
+        return UNAVAILABLE
     try:
         scores = judge.noul({"问题": question, "当前时间": format_local(now), "拟回答": reply,
                              "本轮公开资料": sources[:10500]}, [PUBLIC_SUPPORT], timeout=3)
     except (JevError, OSError, ValueError):
-        return False
-    return len(scores) == 1 and scores[0] >= 0.75
+        return UNAVAILABLE
+    if len(scores) != 1:
+        return UNAVAILABLE
+    return ACCEPTED if scores[0] >= 0.75 else REJECTED

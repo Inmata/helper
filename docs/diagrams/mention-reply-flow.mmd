@@ -18,8 +18,8 @@ flowchart TB
         direction TB
         turn_open["开始处理本条<br/>原生艾特优先，其次引用机器人，再识别手打艾特和当面喊昵称"]
         old_turn["交给已合并的前轮或接龙"]
-        pending_format{"是否匹配已有回复？<br/>图文选择、缺素材、聊天补条件或续看原图"}
-        pending_result["图片沿用原要求和引用 → 第 4 段<br/>文字沿用原问题 → 第 3 段<br/>补素材接回原任务；续看沿用同一组图"]
+        pending_format{"是否匹配已有回复？<br/>重发文字、图文选择、补素材或条件、续看原图"}
+        pending_result["本人明确要求重发，检查原回执和剩余原文<br/>图片沿用原要求和引用 → 第 4 段<br/>文字沿用原问题 → 第 3 段"]
         image_gate{"当面叫她、艾特、引用机器人或同人定向续问？<br/>档案照名单查询仍走普通回复"}
         image_intent["正文、引用和本人近期往来进入同次动作判断<br/>Jev 判断点唱、歌单与出图，未决由主模型补判<br/>整次分流最多 12 秒"]
         image_review["主模型补判为出图时由 Jev 复核本轮委托<br/>出图 ≥ 0.7 受理；形式不明 ≥ 0.8 追问；其余继续普通回复"]
@@ -46,15 +46,18 @@ flowchart TB
         text_status["回报运行状态<br/>原请求被拦截时说明结果"]
         text_gate["艾特或引用直接接话<br/>无定向限同人 30 秒内最多两次，且确实接上一轮"]
         text_skip["对别人说、换话题留给群聊<br/>冷处理按频率回话或跳过"]
-        text_context["同人补话可改写尚未发出的旧稿<br/>引用、独立点歌和生图请求保留独立<br/>近期短艾特补条件可由另一位群友补"]
+        text_context["同人补充可改稿，转向别人后须明确接回原问题<br/>引用、独立点歌和生图请求保留独立<br/>近期短艾特补条件可由另一位群友补"]
         text_mode["按需看图、查档案、联网或重试原操作<br/>按固定语音、本轮要求、自动语音条件选发送方式"]
-        output_text["提交文字<br/>收到确认才记录已发正文"]
+        public_answer["只答资料支持的部分<br/>缺依据时现写哪一点待核实"]
+        output_text["提交文字并记录回执<br/>送达不明时查原报告和回显<br/>本人两分钟内可要求重发"]
         output_voice["合成并提交语音<br/>合成失败的未发部分回退文字<br/>提交未确认时停止补发"]
         text_wait -->|匹配| text_status
         text_wait -->|继续接话| text_gate
         text_gate -->|无法接话或冷处理| text_skip
         text_gate -->|可回复| text_context --> text_mode
         text_mode -->|文字| output_text
+        text_mode -->|公开消息需核实| public_answer --> output_text
+        public_answer -->|固定语音| output_voice
         text_mode -->|语音| output_voice
         output_voice -.->|合成失败且能回退| output_text
     end
@@ -66,7 +69,7 @@ flowchart TB
         admission["按能力、请求长度、去重和容量受理<br/>同连接同群同人最多一项，总量三项"]
         not_accepted["守卫失效、重复或无法受理<br/>按实际情况退出或回话"]
         queued["受理入队，单 worker 按顺序处理"]
-        ack["接单回话和绘图并行<br/>超时或状态变更后跳过"]
+        ack["接单回话和绘图并行<br/>本人重复请求且还没收到反馈时说明进度一次"]
         acquire["引用图续画或改图先锁定原图，按正文整理并补指定素材<br/>无引用时按原有定位；修改在途任务先核对归属"]
         ask_assets["缺必要素材时问缺口；缺档案照可补照片或选自创长相<br/>追问发出后由原请求人补答，接回同一个任务 → 第 2 段"]
         ready["信息足够，或回退后仍可用 → 第 5 段"]

@@ -28,7 +28,7 @@ from .voice_reply import (COMMAND as VOICE_COMMAND, READ_COMMAND as VOICE_READ_C
 
 from wxbot_framework.conversation.dialogue import SYSTEM, Dialogue, resolve_reply_quote
 from wxbot_framework.conversation.context_tools import MentionContext, SELF_QUERY_HINTS, build_default_tools, prefetch_mention_context
-from wxbot_framework.conversation.answer_material import gather_answer_material, gather_person_material, material_needs, supports_current_answer
+from wxbot_framework.conversation.answer_material import gather_answer_material, gather_person_material, material_needs, review_current_answer
 from wxbot_framework.conversation.correction_capture import capture_corrections
 from wxbot_framework.conversation.correction_lookup import CorrectionMatches, candidates as correction_candidates, route as route_corrections
 from wxbot_framework.conversation.mention_tools import (ALL_IMAGES, IMAGE_WINDOW_SECONDS,
@@ -340,15 +340,28 @@ class Plugin:
         changed = False
         for incoming in turns.additions(turn, deadline=deadline):
             source = self._source(incoming)
-            quote = incoming.data.get("quote")
-            if quote or (source is None and (incoming.data.get("at_members") or incoming.text.startswith("@"))):
+            quote = incoming.data.get("quote") or {}
+            quotes_original = (turn.anchor_native_id and quote.get("svrid") == turn.anchor_native_id
+                               and not incoming.data.get("at_members"))
+            if not source and not quotes_original and addressed_elsewhere(incoming):
+                turn.other_recipient = incoming.text
+                continue
+            if source or quotes_original:
+                turn.other_recipient = ""
+            if quote and not quotes_original:
                 continue
             text = self._clean_query(incoming, source)
             if not text or text == turn.question:
                 if source:
                     turns.merge(incoming)
                 continue
-            merge = self._turn_judge(ctx, "merge", turn.question, new=text)
+            if turn.other_recipient:
+                merge = self._turn_judge(ctx, "resume", turn.question, previous=turn.other_recipient, new=text)
+                if not merge:
+                    continue
+                turn.other_recipient = ""
+            else:
+                merge = self._turn_judge(ctx, "merge", turn.question, new=text)
             if not source and not merge and not self._turn_judge(ctx, "follow", turn.question, new=text):
                 continue
             if not incoming.is_self and self.actions is not None:
@@ -486,6 +499,10 @@ class Plugin:
             source = "format"
         directed = source is not None
         eligible = not message.is_self and (directed or not addressed_elsewhere(message))
+        if eligible and self._wait is not None and self._wait.resend(message, ctx, clean_query):
+            if turns is not None:
+                turns.claim(message)
+            return
         inventory = asks_portrait_list(clean_query)
         chat_answer = bool(answer or inventory)
         depth = 0
@@ -512,8 +529,9 @@ class Plugin:
             previous = turns.continuation(message) if turns is not None and not turns.active(message) else None
             if turns is not None and turns.claimed(message):
                 source = "continuation"
-            elif previous and self._turn_judge(ctx, "follow", previous.question,
-                    previous="\n".join(filter(None, (previous.text, previous.voice_action))), new=clean_query):
+            elif previous and self._turn_judge(ctx, "resume" if previous.other_recipient else "follow", previous.question,
+                    previous=previous.other_recipient or "\n".join(filter(None, (previous.text, previous.voice_action))),
+                    new=clean_query):
                 source, depth = "follow", previous.depth + 1
                 if exchange_intent(clean_query, previous.text) == "clarify" and not EDIT_HINT.search(clean_query):
                     chat_answer = self._turn_judge(ctx, "clarify", previous.question, previous=previous.text,
@@ -601,6 +619,8 @@ class Plugin:
         yield from self._reply_turn(message, ctx, clean_query, game, turns=turns, source=source, depth=depth)
 
     def _reply_turn(self, message, ctx, clean_query, game, *, turns=None, source=None, depth=0):
+        if self._wait is not None:
+            self._wait.new_question(message)
         if self.cold is not None and self.cold.active(message):
             reply = self.cold.reply(message, ctx, clean_query)
             if reply:
@@ -896,13 +916,28 @@ class Plugin:
                         active_budget.stage = "准备发送文字"
                 gate = InterjectionGate(interjection_probe(self.members, message.chat_id)) if tier == CHAT else None
                 send_guard = gate.wrap(guard) if gate is not None else guard
+                def keep_text(submission, parts):
+                    if active_budget is not None and self._wait is not None:
+                        self._wait.keep_text(message, active_budget, revision,
+                            lambda: self._delivery_guard(message, ctx.response_guard, snapshot, personality),
+                            tuple((body, use_at and not plain) for body, use_at in parts), submission)
+
                 speak(reply, tier=tier, byte_budget=budget, result=result,
                       send_at=lambda part: send_at(part, send_guard),
-                      send_plain=lambda part: send_part(part, send_guard), interjected=gate)
+                      send_plain=lambda part: send_part(part, send_guard), interjected=gate, on_unconfirmed=keep_text)
                 if result.failed:
+                    if self._wait is not None and active_budget is not None:
+                        self._wait.finish(active_budget, "微信文字发送未确认", quiet=True)
                     raise RuntimeError("原生艾特发送未成功")
                 if result.interrupted:
                     ctx.logger.info("闲聊拆分发送中有人插话，丢弃剩余 %d 条：room=%s", result.dropped, message.chat_id)
+
+            def public_limit():
+                if self._status is None:
+                    return ""
+                return self._status.compose(message, ctx, {"公开资料核对": "已取得搜索资料，缺少支持本次结论的依据"},
+                    question=clean_query, personality=personality,
+                    guard=lambda: self._delivery_guard(message, ctx.response_guard, snapshot, personality))
 
             fresh = False
             quoted_image = raw_quote.get("ref_type") in ("3", "47")
@@ -1008,6 +1043,11 @@ class Plugin:
                 if fresh and not (investigation and investigation.public):
                     if matches.answers and not matches.refresh:
                         yield from respond("；".join(row.statement.rstrip("。") for row in matches.answers) + "。", QA)
+                    elif investigation and any(row.get("类别") == "公开搜索结果" for row in investigation.sources):
+                        reply = public_limit()
+                        if reply:
+                            remember_draft(reply)
+                            yield from respond(reply, QA)
                     return
             if matches.ambiguous:
                 yield from respond(matches.clarification(), QA)
@@ -1120,7 +1160,8 @@ class Plugin:
             if fresh:
                 options["system"] = options.get("system", SYSTEM) + (
                     "\n本轮核实的是近期可能变动的公开状态。以本轮可核对的公开资料为准，"
-                    "直说结果并写出处和事件时间。群友转述或自己之前的话不能用作公开事实的证据。")
+                    "只答有依据的部分，按这次的问题点明还缺哪一项证据。已核实的事写出处和事件时间。"
+                    "群友转述或自己之前的话不能用作公开事实的证据。")
             correction_material = [{**fact.material(), "用途": use}
                                    for use, rows in (("直接答案", matches.answers), ("承接前提", matches.premises))
                                    for fact in rows]
@@ -1179,8 +1220,9 @@ class Plugin:
                     break
                 with work("核对回复", active_budget.deadline if active_budget else None):
                     if fresh:
-                        accepted = supports_current_answer(judge, clean_query, reply, investigation.public_text,
-                                                           now=self.members.now())
+                        public_review = review_current_answer(judge, clean_query, reply, investigation.public_text,
+                                                              now=self.members.now())
+                        accepted = public_review == ACCEPTED
                         contradicts = False
                     else:
                         evidence = reply_evidence(snapshot, context, quote=quote, quote_is_bot=quote_is_bot,
@@ -1206,19 +1248,24 @@ class Plugin:
                     try:
                         reply, voice_preference = generate(revision=reply, guidance=(
                             "按已有资料答当前问题，删掉没有依据的细节。纠错时区分群友和机器人各自说过的话，"
-                            "公开近况注明出处和时间，没查到的部分直说。"
+                            "公开资料只支持其中一部分时，只写那部分的出处和时间，并具体指出余下哪个说法缺依据。"
                             + ("用已核实纠错对齐同一对象、关系和时间，删改明确冲突的断言。" if verified else "")))
                         continue
                     except LLMContentBlocked:
                         raise
                     except (LLMError, ReplyExpired):
-                        pass
+                        if fresh:
+                            raise
                 if inventory:
                     return
                 if personal:
                     reply = person_fallback
                 elif contradicts and matches.answers:
                     reply = "；".join(row.statement.rstrip("。") for row in matches.answers) + "。"
+                elif fresh and public_review == REJECTED:
+                    reply = public_limit()
+                    if not reply:
+                        return
                 else:
                     return
                 voice_preference = False

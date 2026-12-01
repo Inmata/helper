@@ -1,6 +1,7 @@
 """真实历史、工具选择、公开状态核对和发送登记的回归。"""
 import json
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -11,6 +12,7 @@ from wxbot_framework.conversation.members import SnapshotExpired
 from wxbot_framework.conversation.reply_wait import ReplyWait
 from wxbot_framework.integrations.magpie_tools import MagpieTools
 from wxbot_framework.integrations.reply_budget import CURRENT, ReplyBudget, ReplyDraft, remaining
+from wxbot_framework.messaging.text_receipts import RecentTextSubmissions, TextNotSubmitted
 
 
 ROOM = images_test.ROOM
@@ -164,6 +166,127 @@ class ChatEvidenceTests(unittest.TestCase):
         with (patch("plugins.mention_chat.material_needs", return_value=(True, False)),
               patch.object(MentionTools, "search", return_value=ToolResult("search", True, "2021 年的旧任职简介"))):
             self._reply(message, message.text)
+        self.assertEqual(self.fixture.backend.texts, [])
+
+    def test_public_gaps_are_written_for_each_question_and_generic_reply_is_rejected(self):
+        self.plugin.tools = read_tool_options({})
+        answers = {"5080整机2799美元？": "这台5080的2799美元整机价，我没找到对应商家的报价。",
+                   "展览本周五开门吗？": "这次展览周五开不开，现有公告没写。"}
+        model = self.ctx._llm = Mock()
+        def plan(system, user, **options):
+            trace = json.loads(user)["取材记录"]
+            if not trace:
+                return images_test.lookup("search_public", query="公开公告")
+            return {"依据": [trace[0][0]["结果"]["资料"]["来源编号"]]}
+        model.complete_json.side_effect = plan
+        seen = []
+        def write(system, user, **options):
+            if not user.startswith('{"群友原话"'):
+                return "都已经确认了。"
+            payload, _ = json.JSONDecoder().raw_decode(user)
+            question = payload["群友原话"]
+            seen.append(question)
+            return "这个我还没查清。" if seen.count(question) == 1 else answers[question]
+        model.complete_text.side_effect = write
+        def judge(state, checks, **options):
+            if "拟发送回复" in state:
+                return [0.96 if state["拟发送回复"] in answers.values() else 0.02]
+            return [0.02] * len(checks)
+        self.ctx._jev.noul = judge
+        with (patch("plugins.mention_chat.material_needs", return_value=(True, False)),
+              patch.object(MentionTools, "search", return_value=ToolResult("search", True, "只找到去年的公告。"))):
+            for question, expected in answers.items():
+                self._reply(self.fixture.message(question), question)
+                self.assertEqual(self.fixture.backend.texts[-1][1].split("\n")[-1], expected)
+        self.assertEqual(len(self.fixture.backend.texts), 2)
+        self.assertEqual(len(seen), 4)
+
+    def test_pre_submission_busy_rechecks_guard_and_records_one_receipt(self):
+        request = self.fixture.message("试试")
+        guard = Mock(wraps=lambda: self.ctx.personality_guard(self.ctx.personality(request)))
+        with patch.object(self.fixture.backend, "send_text", side_effect=[TextNotSubmitted(), True]) as send:
+            self.assertTrue(self.ctx.reply(request, "答复", delivery_guard=guard))
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(guard.call_count, 2)
+        rows = self.fixture.members.connection().execute("SELECT status,output FROM reply_receipts").fetchall()
+        self.assertEqual([tuple(row) for row in rows], [("submitted", "答复")])
+
+    def test_late_echo_or_report_updates_the_original_receipt_only_once(self):
+        reports = RecentTextSubmissions()
+        request = self.fixture.message("这是什么浪？")
+        def pending(room, text, members):
+            return reports.add(room, text, members, time.monotonic(), {})
+        with patch.object(self.fixture.backend, "send_at_text", side_effect=pending):
+            result = self.ctx.reply_at(request, "两组浪向相交。")
+        db = self.fixture.members.connection()
+        def receipts():
+            return [tuple(row) for row in db.execute("SELECT source_id,status,output FROM reply_receipts")]
+        source = self.fixture.members.message_id(request)
+        self.assertEqual(receipts(), [(source, "unconfirmed", "")])
+        reports.echo(ROOM, result.content, ["wxid_other"])
+        self.assertFalse(result.confirmed)
+        reports.echo(ROOM, result.content, [request.sender_id])
+        reports.echo(ROOM, result.content, [request.sender_id])
+        self.assertEqual(receipts(), [(source, "submitted", "两组浪向相交。")])
+        self.assertEqual(db.execute("SELECT count(*) FROM messages WHERE bot_generated=1").fetchone()[0], 1)
+        path = self.fixture.root / "late.json"
+        item = reports.add(ROOM, result.content, [request.sender_id], time.monotonic(), {"report_path": str(path)})
+        reports.echo(ROOM, result.content, [request.sender_id])
+        self.assertFalse(item.confirmed, "完全相同的两次提交不能靠回显分辨")
+        report = {"completion_success": True, "target": ROOM, "text": result.content, "at_members": "wxid_other"}
+        path.write_text(json.dumps(report), encoding="utf-8")
+        item.check_report()
+        self.assertFalse(item.confirmed)
+        path.write_text(json.dumps({**report, "at_members": request.sender_id}), encoding="utf-8")
+        item.check_report()
+        self.assertTrue(item.confirmed)
+
+    def test_manual_resend_skips_a_late_confirmed_part_and_respects_clear(self):
+        waiter = ReplyWait(self.plugin._status)
+        self.addCleanup(waiter.close)
+        for clear in (False, True):
+            request = self.fixture.message("讲一下交叉海")
+            budget = waiter.accept(request, self.ctx, 90)
+            original = waiter.jobs[id(budget)]
+            reports = RecentTextSubmissions()
+            with patch.object(self.fixture.backend, "send_at_text", side_effect=lambda room, text, members:
+                              reports.add(room, text, members, time.monotonic(), {})):
+                proof = self.ctx.reply_at(request, "第一段", delivery_guard=waiter._guard(original))
+            waiter.keep_text(request, budget, 0, waiter._guard(original),
+                             (("第一段", True), ("第二段", False)), proof)
+            if clear:
+                self.fixture.members.clear(ROOM)
+            reports.echo(ROOM, proof.content, [request.sender_id])
+            resend = self.fixture.message("没收到，再发一次")
+            before = list(self.fixture.backend.texts)
+            self.assertTrue(waiter.resend(resend, self.ctx, resend.text))
+            self.assertTrue(waiter.resend(resend, self.ctx, resend.text))
+            self.assertEqual(self.fixture.backend.texts, before if clear else before + [(ROOM, "第二段")])
+            if clear:
+                row = self.fixture.members.connection().execute(
+                    "SELECT status,output FROM reply_receipts ORDER BY id DESC LIMIT 1").fetchone()
+                self.assertEqual(tuple(row), ("unconfirmed", ""))
+
+    def test_public_reviewer_outage_does_not_create_a_claim_about_missing_sources(self):
+        self.plugin.tools = read_tool_options({})
+        model = self.ctx._llm = Mock()
+        model.complete_text.return_value = "公告确认周五开门。"
+        def plan(system, user, **options):
+            trace = json.loads(user)["取材记录"]
+            return ({"依据": [trace[0][0]["结果"]["资料"]["来源编号"]]} if trace
+                    else images_test.lookup("search_public", query="开门公告"))
+        model.complete_json.side_effect = plan
+        def offline(state, checks, **options):
+            if "本轮公开资料" in state:
+                raise TimeoutError()
+            return [0.01] * len(checks)
+        self.ctx._jev.noul = offline
+        with (patch("plugins.mention_chat.material_needs", return_value=(True, False)),
+              patch.object(MentionTools, "search", return_value=ToolResult("search", True, "本周五开放")),
+              patch.object(self.plugin._status, "compose", wraps=self.plugin._status.compose) as limit):
+            request = self.fixture.message("本周五开吗？")
+            self._reply(request, request.text)
+            limit.assert_not_called()
         self.assertEqual(self.fixture.backend.texts, [])
 
     def test_chat_answer_can_search_older_firsthand_dialogue(self):

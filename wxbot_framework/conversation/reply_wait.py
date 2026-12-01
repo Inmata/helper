@@ -1,16 +1,41 @@
 """已受理回复的进度和一次收口；资源归艾特插件。"""
 from collections import OrderedDict
 from contextlib import contextmanager
+from dataclasses import dataclass
+import re
 import threading
 import time
 
 from ..integrations.reply_budget import CURRENT, ReplyBudget, ReplyExpired
+from ..messaging.text_receipts import PendingText, TEXT_RECEIPT_SECONDS, TextNotSubmitted
 from .members import SnapshotExpired
 from .turns import CLARIFICATION_SECONDS, FOLLOW_SECONDS, judge_turn, turn_key
 
 
 def timeout_reason(stage):
     return f"本轮等待时间或调用额度用完；最后阶段为{stage}"
+
+
+_RESEND = re.compile(r"(?:我?(?:刚才|刚刚)?(?:那条|上一条|你的回复)?(?:没收到|没看到|没看见))?"
+                     r"(?:麻烦你?|请你?)?(?:(?:再|重新|重)(?:给我)?发(?:送)?"
+                     r"(?:一下|一次|一遍|一遍给我|给我|上一条|刚才那条)?|补发(?:一下|一次|上一条)?)"
+                     r"(?:刚才的回复|刚才那条|上一条|吧|好吗|可以吗)?")
+
+
+@dataclass
+class SavedText:
+    message: object
+    budget: ReplyBudget
+    revision: int
+    guard: object
+    parts: tuple
+    submission: object
+    expires: float
+    used: bool = False
+
+
+class _AlreadyConfirmed(Exception):
+    pass
 
 
 class ReplyWait:
@@ -20,6 +45,7 @@ class ReplyWait:
         self.lock = threading.Lock()
         self.jobs = {}
         self.outcomes = OrderedDict()
+        self.saved_texts = OrderedDict()
         self.thread = threading.Thread(target=self._run, name="MentionChat.wait", daemon=True)
         self.thread.start()
 
@@ -31,6 +57,60 @@ class ReplyWait:
         with self.lock:
             self.jobs[id(budget)] = (budget, message, ctx, snapshot, personality)
         return budget
+
+    def keep_text(self, message, budget, revision, guard, parts, submission):
+        key = turn_key(message)
+        with self.lock:
+            if self.stopped.is_set() or budget.revision != revision:
+                return
+            self.saved_texts[key] = SavedText(message, budget, revision, guard, parts, submission,
+                                             time.monotonic() + TEXT_RECEIPT_SECONDS)
+            self.saved_texts.move_to_end(key)
+            if len(self.saved_texts) > 64:
+                self.saved_texts.popitem(last=False)
+
+    def new_question(self, message):
+        key = turn_key(message)
+        with self.lock:
+            saved = self.saved_texts.get(key)
+            if saved and message.received_at > saved.message.received_at:
+                self.saved_texts.pop(key)
+
+    def resend(self, message, ctx, question):
+        if not _RESEND.fullmatch(re.sub(r"[\s，,。！!？?、]", "", question)):
+            return False
+        key = turn_key(message)
+        with self.lock:
+            saved = self.saved_texts.get(key)
+            if (not saved or time.monotonic() >= saved.expires
+                    or message.received_at <= saved.message.received_at):
+                return False
+            if saved.used:
+                return True
+            saved.used = True
+        proof = saved.submission if isinstance(saved.submission, PendingText) else None
+        for index, (part, at) in enumerate(saved.parts):
+            @contextmanager
+            def guard():
+                with saved.guard():
+                    with self.lock:
+                        if (self.saved_texts.get(key) is not saved or self.stopped.is_set()
+                                or saved.revision != saved.budget.revision or time.monotonic() >= saved.expires):
+                            raise SnapshotExpired("旧回复已失效")
+                    if index == 0 and proof is not None:
+                        proof.check_report()
+                        if proof.confirmed:
+                            raise _AlreadyConfirmed
+                    yield
+            try:
+                send = ctx.reply_at if at else ctx.reply
+                if not send(message, part, delivery_guard=guard):
+                    break
+            except _AlreadyConfirmed:
+                continue
+            except (SnapshotExpired, RuntimeError, OSError):
+                break
+        return True
 
     def wrap(self, turn, budget):
         try:
@@ -82,7 +162,10 @@ class ReplyWait:
                     return
                 if budget.attempted:
                     draft = None
-                    reason = "回复发送结果未确认，已停止补发"
+                    saved = self.saved_texts.get(key)
+                    reason = ("微信文字入口仍忙，这次没有接收文字"
+                              if saved and isinstance(saved.submission, TextNotSubmitted)
+                              else "回复发送结果未确认，已停止自动补发")
             if draft is None:
                 facts = {"结果": reason}
                 self.outcomes[key] = (job, facts, time.monotonic(), blocked)
@@ -98,9 +181,13 @@ class ReplyWait:
         key = turn_key(message)
         with self.lock:
             outcome = self.outcomes.get(key)
+            saved = self.saved_texts.get(key)
         if outcome is None:
             return False
         job, facts, ended, blocked = outcome
+        if (saved and saved.budget is job[0] and isinstance(saved.submission, PendingText)
+                and saved.submission.confirmed):
+            facts = {"结果": "微信随后确认接收了之前回执未知的那段文字"}
         elapsed = message.received_at - job[1].received_at
         if elapsed <= 0:
             return False
@@ -123,7 +210,8 @@ class ReplyWait:
         try:
             with guard():
                 pass
-            if not blocked_retry and not judge_turn(ctx.jev, "status", "上一轮请求处理结果",
+            anchor = "上一轮请求处理结果" if blocked else job[1].text
+            if not blocked_retry and not judge_turn(ctx.jev, "status", anchor,
                                                     previous=facts["结果"], new=question):
                 return False
         except (SnapshotExpired, ValueError):
@@ -169,7 +257,8 @@ class ReplyWait:
                             draft.on_sent(part)
                 return submitted
             speak(draft.text, tier=QA, byte_budget=1023 - len(("@" + display + "\u2005\n").encode("utf-8")),
-                  send_at=send_at)
+                  send_at=send_at, on_unconfirmed=lambda submission, parts: self.keep_text(
+                      message, budget, draft.revision, self._guard(job), parts, submission))
         except (SnapshotExpired, RuntimeError):
             ctx.logger.info("回复状态未提交")
 
@@ -177,6 +266,8 @@ class ReplyWait:
         while not self.stopped.wait(0.25):
             with self.lock:
                 jobs = tuple(self.jobs.values())
+                while self.saved_texts and next(iter(self.saved_texts.values())).expires <= time.monotonic():
+                    self.saved_texts.popitem(last=False)
             for job in jobs:
                 budget = job[0]
                 with budget.lock:
@@ -193,4 +284,5 @@ class ReplyWait:
                 job[0].closed = True
             self.jobs.clear()
             self.outcomes.clear()
+            self.saved_texts.clear()
         self.thread.join()

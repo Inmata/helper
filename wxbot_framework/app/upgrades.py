@@ -55,68 +55,162 @@ def read_upgrade(knowledge, path):
     return data
 
 
-def apply_upgrade(knowledge, path):
+def _legacy_removals(db, account, room, marker, removed):
+    # 旧审计未记录修订 ID，用同一数据库内该次启动的记账区间找实际执行记录。
+    previous_at = db.execute("SELECT MAX(applied_at) FROM applied_upgrades WHERE account=? AND rowid<?",
+                             (account, marker["rowid"])).fetchone()[0] or ""
+    edits = db.execute("""SELECT previous,replacement FROM knowledge_entity_edits
+        WHERE account=? AND room=? AND editor='local-upgrade' AND action='remove-aliases'
+        AND edited_at>? AND edited_at<=?""", (account, room, previous_at, marker["applied_at"]))
+    resolved = set()
+    for edit in edits:
+        before = json.loads(edit["previous"])
+        names = {name_key(before["name"]), *parse_aliases(before["aliases"])}
+        retained = set(json.loads(edit["replacement"]))
+        resolved.update(person for person, aliases in removed.items()
+                        if name_key(person) in names and not retained.intersection(aliases))
+    return resolved
+
+
+def _resolve_removals(knowledge, room, pending):
+    if not pending:
+        return {}
+    people = [row for row in knowledge._entities(room) if row["entity_key"].startswith("person:")]
+    aliases_by_id = {row["id"]: set(parse_aliases(row["aliases"])) for row in people}
+    targets = {}
+    for person, aliases in pending.items():
+        entity = knowledge.resolve_person(room, person)
+        if entity is None or name_key(entity["name"]) in aliases:
+            continue
+        missing = aliases - aliases_by_id[entity["id"]]
+        # 旧档可能仍挂着这个别名，种子新建的同名档案不能替它完成修订。
+        if any(other_id != entity["id"] and missing & other_aliases
+               for other_id, other_aliases in aliases_by_id.items()):
+            continue
+        targets[person] = entity, aliases
+    return targets
+
+
+def _remove_aliases(knowledge, db, room, targets):
+    for entity, aliases in targets.values():
+        current = db.execute("SELECT aliases FROM knowledge_entities WHERE id=?", (entity["id"],)).fetchone()
+        retained = sorted(set(parse_aliases(current["aliases"])) - aliases)
+        db.execute("UPDATE knowledge_entities SET aliases=?,aliases_manual=1 WHERE id=?",
+                   (json.dumps(retained, ensure_ascii=False), entity["id"]))
+        db.executemany("INSERT OR IGNORE INTO knowledge_alias_blocks VALUES(?,?,?,?)",
+                       [(knowledge.account, room, entity["id"], alias) for alias in sorted(aliases)])
+        knowledge.entity_audit(room, entity["id"], "local-upgrade", "remove-aliases", entity, retained)
+
+
+def apply_upgrade(knowledge, path, *, seed_path=None):
     data = read_upgrade(knowledge, path)
+    changed, pending = _apply_upgrade(knowledge, data)
+    if seed_path is not None:
+        knowledge.import_seed(seed_path)
+        if pending:
+            repaired, pending = _apply_upgrade(knowledge, data)
+            changed = changed or repaired
+    if pending:
+        logger.warning("资料修订 %s 仍有 %d 个人物的别名归属待确认", data["id"], pending)
+    return changed
+
+
+def _apply_upgrade(knowledge, data):
     upgrade_id, room = data["id"], data["room"]
-    profiles, moves, removed = data.get("profiles", []), data.get("moves", []), data.get("remove_aliases", {})
+    profiles, moves = data.get("profiles", []), data.get("moves", [])
+    removed = {person: {name_key(alias) for alias in aliases}
+               for person, aliases in data.get("remove_aliases", {}).items() if aliases}
+    key = knowledge.account, upgrade_id
     with knowledge.lock:
         db = knowledge.connection()
-        if db.execute("SELECT 1 FROM applied_upgrades WHERE account=? AND upgrade_id=?",
-                      (knowledge.account, upgrade_id)).fetchone():
-            return False
-        backup_database(db, knowledge.members.path, "before-profile-fix")
+        marker = db.execute("SELECT rowid,applied_at FROM applied_upgrades WHERE account=? AND upgrade_id=?",
+                            key).fetchone()
+        progress = db.execute("SELECT resolved FROM upgrade_alias_progress WHERE account=? AND upgrade_id=?",
+                              key).fetchone()
+        if marker and (progress or not removed):
+            return False, 0
+        if progress:
+            resolved = set(json.loads(progress["resolved"]))
+        elif marker:
+            resolved = _legacy_removals(db, knowledge.account, room, marker, removed)
+        else:
+            resolved = set()
+        pending = {person: aliases for person, aliases in removed.items() if person not in resolved}
+        targets = _resolve_removals(knowledge, room, pending)
+        apply_payload = marker is None and progress is None
+        if not targets and (progress or (apply_payload and pending and not (profiles or moves))):
+            return False, len(pending)
+        if targets or apply_payload:
+            backup_database(db, knowledge.members.path, "before-profile-fix")
         with db:
-            # 全部直接 SQL 在同一个事务内完成，失败不会留下半份人物修订。
-            for person, aliases in removed.items():
-                try:
-                    entity = knowledge.find_person(room, person)
-                except MemberError:
-                    continue  # 全新数据库没有待清理的旧别名。
-                retained = set(parse_aliases(entity["aliases"])) - {name_key(a) for a in aliases}
-                db.execute("UPDATE knowledge_entities SET aliases=?,aliases_manual=1 WHERE id=?",
-                           (json.dumps(sorted(retained), ensure_ascii=False), entity["id"]))
-                for alias in aliases:
-                    db.execute("INSERT OR IGNORE INTO knowledge_alias_blocks VALUES(?,?,?,?)",
-                               (knowledge.account, room, entity["id"], name_key(alias)))
-                knowledge.entity_audit(room, entity["id"], "local-upgrade", "remove-aliases", entity, sorted(retained))
-            for profile in profiles:
-                key = "person:" + name_key(profile["name"])
-                aliases = sorted({name_key(a) for a in profile.get("aliases", [])})
-                existing = db.execute("SELECT * FROM knowledge_entities WHERE account=? AND room=? AND entity_key=?",
-                                      (knowledge.account, room, key)).fetchone()
-                knowledge.assert_person_names(room, profile["name"], aliases, existing["id"] if existing else None)
-                db.execute("""INSERT INTO knowledge_entities(account,room,entity_key,name,aliases,pinned,aliases_manual)
-                    VALUES(?,?,?,?,?,1,1) ON CONFLICT(account,room,entity_key) DO UPDATE SET
-                    aliases=excluded.aliases,pinned=1,aliases_manual=1""",
-                    (knowledge.account, room, key, profile["name"], json.dumps(aliases, ensure_ascii=False)))
-            for move in moves:
-                source, target = knowledge.find_person(room, move["from"]), knowledge.find_person(room, move["to"])
-                for slot in move["slots"]:
-                    item = db.execute("SELECT * FROM knowledge_items WHERE entity_id=? AND epoch=? AND slot=?",
-                                      (source["id"], source["epoch"], slot)).fetchone()
-                    if not item:
-                        continue
-                    content = item["content"].replace(source["name"], target["name"])
-                    db.execute("UPDATE knowledge_items SET entity_id=?,epoch=?,content=?,manual=1,revision=revision+1,updated_at=? WHERE id=?",
-                               (target["id"], target["epoch"], content, knowledge.now(), item["id"]))
-                    knowledge.entity_audit(room, target["id"], "local-upgrade", "move-memory", dict(item),
-                                           {"item_id": item["id"], "content": content})
-            for profile in profiles:
-                entity = knowledge.find_person(room, profile["name"])
-                for memory in profile.get("memories", []):
-                    old = db.execute("SELECT * FROM knowledge_items WHERE entity_id=? AND epoch=? AND slot=?",
-                                     (entity["id"], entity["epoch"], memory["key"])).fetchone()
-                    db.execute("""INSERT INTO knowledge_items(account,room,entity_id,slot,kind,content,tags,manual,updated_at,epoch)
-                        VALUES(?,?,?,?,?,?,?,1,?,?) ON CONFLICT(account,room,entity_id,epoch,slot) DO UPDATE SET
-                        kind=excluded.kind,content=excluded.content,tags=excluded.tags,manual=1,
-                        revision=knowledge_items.revision+1,updated_at=excluded.updated_at""",
-                        (knowledge.account, room, entity["id"], memory["key"], memory.get("kind", "人工确认"),
-                         memory["content"], json.dumps(memory["tags"], ensure_ascii=False), knowledge.now(), entity["epoch"]))
-                    item_id = db.execute("SELECT id FROM knowledge_items WHERE entity_id=? AND epoch=? AND slot=?",
-                                         (entity["id"], entity["epoch"], memory["key"])).fetchone()[0]
-                    db.execute("INSERT OR IGNORE INTO knowledge_sources VALUES(?,?,NULL,NULL,?)",
-                               (item_id, "owner-upgrade:" + upgrade_id, knowledge.now()))
-                    knowledge.entity_audit(room, entity["id"], "local-upgrade", "owner-confirmed",
-                                           dict(old) if old else {}, memory)
-            db.execute("INSERT INTO applied_upgrades VALUES(?,?,?)", (knowledge.account, upgrade_id, knowledge.now()))
-        return True
+            _remove_aliases(knowledge, db, room, targets)
+            resolved.update(targets)
+            if apply_payload:
+                blocked_by_id = {}
+                for entity, aliases in targets.values():
+                    blocked_by_id.setdefault(entity["id"], set()).update(aliases)
+                _apply_profiles(knowledge, db, room, profiles, blocked_by_id)
+                if profiles and pending.keys() - resolved:
+                    new_targets = _resolve_removals(knowledge, room,
+                                                    {person: aliases for person, aliases in pending.items()
+                                                     if person not in resolved})
+                    _remove_aliases(knowledge, db, room, new_targets)
+                    resolved.update(new_targets)
+                _apply_memories(knowledge, db, room, upgrade_id, profiles, moves)
+            pending_count = len(removed.keys() - resolved)
+            if removed:
+                db.execute("""INSERT INTO upgrade_alias_progress VALUES(?,?,?)
+                    ON CONFLICT(account,upgrade_id) DO UPDATE SET resolved=excluded.resolved""",
+                           (*key, json.dumps(sorted(resolved), ensure_ascii=False)))
+            if pending_count:
+                db.execute("DELETE FROM applied_upgrades WHERE account=? AND upgrade_id=?", key)
+            elif marker is None:
+                db.execute("INSERT INTO applied_upgrades VALUES(?,?,?)", (*key, knowledge.now()))
+        return apply_payload or bool(targets), pending_count
+
+
+def _apply_profiles(knowledge, db, room, profiles, blocked_by_id):
+    for profile in profiles:
+        key = "person:" + name_key(profile["name"])
+        aliases = {name_key(a) for a in profile.get("aliases", [])}
+        existing = db.execute("SELECT id FROM knowledge_entities WHERE account=? AND room=? AND entity_key=?",
+                              (knowledge.account, room, key)).fetchone()
+        if existing:
+            aliases.difference_update(blocked_by_id.get(existing["id"], ()))
+        knowledge.assert_person_names(room, profile["name"], aliases, existing["id"] if existing else None)
+        db.execute("""INSERT INTO knowledge_entities(account,room,entity_key,name,aliases,pinned,aliases_manual)
+            VALUES(?,?,?,?,?,1,1) ON CONFLICT(account,room,entity_key) DO UPDATE SET
+            aliases=excluded.aliases,pinned=1,aliases_manual=1""",
+                   (knowledge.account, room, key, profile["name"], json.dumps(sorted(aliases), ensure_ascii=False)))
+
+
+def _apply_memories(knowledge, db, room, upgrade_id, profiles, moves):
+    for move in moves:
+        source, target = knowledge.find_person(room, move["from"]), knowledge.find_person(room, move["to"])
+        for slot in move["slots"]:
+            item = db.execute("SELECT * FROM knowledge_items WHERE entity_id=? AND epoch=? AND slot=?",
+                              (source["id"], source["epoch"], slot)).fetchone()
+            if not item:
+                continue
+            content = item["content"].replace(source["name"], target["name"])
+            db.execute("UPDATE knowledge_items SET entity_id=?,epoch=?,content=?,manual=1,revision=revision+1,updated_at=? WHERE id=?",
+                       (target["id"], target["epoch"], content, knowledge.now(), item["id"]))
+            knowledge.entity_audit(room, target["id"], "local-upgrade", "move-memory", dict(item),
+                                   {"item_id": item["id"], "content": content})
+    for profile in profiles:
+        entity = knowledge.find_person(room, profile["name"])
+        for memory in profile.get("memories", []):
+            old = db.execute("SELECT * FROM knowledge_items WHERE entity_id=? AND epoch=? AND slot=?",
+                             (entity["id"], entity["epoch"], memory["key"])).fetchone()
+            db.execute("""INSERT INTO knowledge_items(account,room,entity_id,slot,kind,content,tags,manual,updated_at,epoch)
+                VALUES(?,?,?,?,?,?,?,1,?,?) ON CONFLICT(account,room,entity_id,epoch,slot) DO UPDATE SET
+                kind=excluded.kind,content=excluded.content,tags=excluded.tags,manual=1,
+                revision=knowledge_items.revision+1,updated_at=excluded.updated_at""",
+                       (knowledge.account, room, entity["id"], memory["key"], memory.get("kind", "人工确认"),
+                        memory["content"], json.dumps(memory["tags"], ensure_ascii=False), knowledge.now(), entity["epoch"]))
+            item_id = db.execute("SELECT id FROM knowledge_items WHERE entity_id=? AND epoch=? AND slot=?",
+                                 (entity["id"], entity["epoch"], memory["key"])).fetchone()[0]
+            db.execute("INSERT OR IGNORE INTO knowledge_sources VALUES(?,?,NULL,NULL,?)",
+                       (item_id, "owner-upgrade:" + upgrade_id, knowledge.now()))
+            knowledge.entity_audit(room, entity["id"], "local-upgrade", "owner-confirmed",
+                                   dict(old) if old else {}, memory)

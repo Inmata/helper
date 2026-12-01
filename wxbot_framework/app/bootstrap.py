@@ -1,6 +1,6 @@
 """服务装配与显式初始化：在线启动、离线脚本共用同一顺序。
 
-顺序即契约：建库与自愈 → 本地资料修订 → 知识种子 → 群状态 → 启动公告。
+顺序即契约：建库与自愈 → 本地资料修订 → 知识种子 → 补做待完成的别名修订 → 群状态 → 启动公告。
 只有显式调用这里才会写库；解析配置或读取上下文属性不会触发建库。
 停止顺序同样固定：先断原生连接，再等后台与插件，最后关闭数据库。
 """
@@ -20,6 +20,16 @@ logger = logging.getLogger("Bot")
 DEFAULT_SEED = ".runtime/group_knowledge_seed.json"
 
 
+def _load_knowledge_data(knowledge, directory, upgrade, seed):
+    seed_path = directory / seed if seed else None
+    if seed_path is not None and not seed_path.is_file():
+        seed_path = None
+    if upgrade:
+        apply_upgrade(knowledge, directory / upgrade, seed_path=seed_path)
+    elif seed_path is not None:
+        knowledge.import_seed(seed_path)
+
+
 def open_knowledge(config, directory, *, display_timezone=None, seed=True):
     """离线装配成员库与知识库；调用方负责在 finally 中关闭成员库。"""
     directory = Path(directory)
@@ -30,13 +40,8 @@ def open_knowledge(config, directory, *, display_timezone=None, seed=True):
     knowledge = KnowledgeStore(
         members, display_timezone=display_timezone or config.get("display_timezone", "Asia/Shanghai"))
     knowledge.initialize()
-    upgrade = maintenance_options(config)["upgrade_file"]
-    if upgrade:
-        apply_upgrade(knowledge, directory / upgrade)
-    if seed:
-        path = directory / ((config.get("memory") or {}).get("seed_file") or DEFAULT_SEED)
-        if path.is_file():
-            knowledge.import_seed(path)
+    seed_file = (config.get("memory") or {}).get("seed_file") or DEFAULT_SEED
+    _load_knowledge_data(knowledge, directory, maintenance_options(config)["upgrade_file"], seed_file if seed else None)
     return members, knowledge
 
 
@@ -46,12 +51,8 @@ def startup_services(app):
         return
     app.members.initialize()
     app.knowledge.initialize()
-    upgrade = app.maintenance_options["upgrade_file"]
-    if upgrade:
-        apply_upgrade(app.knowledge, app.store.path.parent / upgrade)
-    seed = app.store.path.parent / app.memory_options["seed_file"]
-    if seed.is_file():
-        app.knowledge.import_seed(seed)
+    _load_knowledge_data(app.knowledge, app.store.path.parent,
+                         app.maintenance_options["upgrade_file"], app.memory_options["seed_file"])
     if app.room_state is not None:
         app.room_state.initialize()
     notices = app.maintenance_options["announcements"]

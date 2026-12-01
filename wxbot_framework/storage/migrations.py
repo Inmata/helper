@@ -119,6 +119,9 @@ CREATE TABLE IF NOT EXISTS maintenance_confirmations (
 CREATE TABLE IF NOT EXISTS applied_upgrades (
     account TEXT NOT NULL, upgrade_id TEXT NOT NULL, applied_at TEXT NOT NULL,
     PRIMARY KEY(account,upgrade_id));
+CREATE TABLE IF NOT EXISTS upgrade_alias_progress (
+    account TEXT NOT NULL, upgrade_id TEXT NOT NULL, resolved TEXT NOT NULL,
+    PRIMARY KEY(account,upgrade_id));
 CREATE TABLE IF NOT EXISTS startup_notices (
     account TEXT NOT NULL, room TEXT NOT NULL, notice_id TEXT NOT NULL, status TEXT NOT NULL,
     updated_at TEXT NOT NULL, PRIMARY KEY(account,room,notice_id));

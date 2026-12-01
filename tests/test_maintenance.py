@@ -18,6 +18,7 @@ from wxbot_framework.app.runtime import BotApplication
 from wxbot_framework.sdk import Message
 from wxbot_framework.app.announcements import (
     AnnouncementQueue, StartupGreeting, StartupNotice, send_startup_messages)
+from wxbot_framework.app.bootstrap import open_knowledge
 from wxbot_framework.app.upgrades import apply_upgrade
 from wxbot_framework.plugin_engine.manifest import announcement_contributions
 
@@ -440,12 +441,14 @@ class MaintenanceTests(unittest.TestCase):
         path = self.root / "upgrade.json"
         payload = {"id": "test-split", "account": ROBOT, "room": ROOM,
                    "remove_aliases": {"示例甲": ["示例乙", "示例丙", "待确认外号"]},
-                   "profiles": [{"name": "示例甲", "memories": [{"key": "背景", "content": "喜欢运动"}]},
+                   "profiles": [{"name": "示例甲", "aliases": ["待确认外号"],
+                                 "memories": [{"key": "背景", "content": "喜欢运动"}]},
                                 {"name": "示例乙"}, {"name": "示例丙"}],
                    "moves": [{"from": "示例甲", "to": "示例乙", "slots": ["配音"]}]}
         path.write_text(json.dumps(payload), encoding="utf-8")
         self.assertTrue(apply_upgrade(k, path))
         self.assertFalse(apply_upgrade(k, path))
+        self.assertIsNone(k.resolve_person(ROOM, "待确认外号"))
         self.assertEqual(k.admin_item(ROOM, item)["entity_id"], k.find_person(ROOM, "示例乙")["id"])
         self.assertIn("示例乙", k.admin_item(ROOM, item)["content"])
         self.assertTrue(k.connection().execute("SELECT 1 FROM knowledge_sources WHERE item_id=?", (item,)).fetchone())
@@ -524,6 +527,86 @@ class MaintenanceTests(unittest.TestCase):
         result = k.search(ROOM, "吉他")[0]
         self.assertNotIn("example@", result["content"])
         self.assertEqual(json.loads(result["tags"]), ["吉他"])
+
+    def test_startup_removes_alias_from_person_first_created_by_seed(self):
+        path = self.root / "upgrade.json"
+        path.write_text(json.dumps({"id": "restore", "account": ROBOT, "room": ROOM,
+                                    "remove_aliases": {"示例甲": ["错误别名"]}}), encoding="utf-8")
+        seed = self.root / "seed.json"
+        seed.write_text(json.dumps({"groups": {ROOM: [
+            {"name": "示例甲", "aliases": ["错误别名", "保留别名"]}]}}), encoding="utf-8")
+        config = {"wechat_account": ROBOT, "members_config_file": self.path.name,
+                  "maintenance": {"upgrade_file": path.name}, "memory": {"seed_file": seed.name}}
+        for _ in range(2):
+            members, k = open_knowledge(config, self.root)
+            try:
+                self.assertIsNone(k.resolve_person(ROOM, "错误别名"))
+                self.assertEqual(k.find_person(ROOM, "保留别名")["name"], "示例甲")
+                self.assertIsNotNone(k.connection().execute(
+                    "SELECT 1 FROM applied_upgrades WHERE upgrade_id='restore'").fetchone())
+            finally:
+                members.close()
+
+    def test_upgrade_repairs_legacy_completion_without_replaying_applied_profiles(self):
+        k = self.kb()
+        entity, item = self.person_memory(k)
+        unrelated = k.entity(ROOM, "旧名甲", aliases=["错误别名"], pinned=True)
+        path = self.root / "upgrade.json"
+        path.write_text(json.dumps({"id": "restore", "account": ROBOT, "room": ROOM,
+                                    "remove_aliases": {"示例甲": ["错误别名"]},
+                                    "profiles": [{"name": "示例甲", "memories": [
+                                        {"key": "爱好", "content": "旧版认为喜欢钢琴"}]}]}), encoding="utf-8")
+        with k.connection() as db:
+            db.execute("INSERT INTO applied_upgrades(account,upgrade_id,applied_at) VALUES(?,?,?)",
+                       (ROBOT, "restore", k.now()))
+        with self.assertLogs("Upgrade", level="WARNING"):
+            apply_upgrade(k, path)
+        self.assertIsNone(k.connection().execute(
+            "SELECT 1 FROM applied_upgrades WHERE upgrade_id='restore'").fetchone())
+        self.assertEqual(k.find_person(ROOM, "错误别名")["id"], unrelated["id"])
+        k.change_identity(ROOM, unrelated["id"], OWNER, alias="错误别名", remove=True)
+        k.change_identity(ROOM, entity["id"], OWNER, alias="错误别名")
+        self.assertTrue(apply_upgrade(k, path))
+        self.assertIsNone(k.resolve_person(ROOM, "错误别名"))
+        self.assertEqual(k.admin_item(ROOM, item)["content"], "喜欢吉他")
+        k.change_identity(ROOM, entity["id"], OWNER, alias="错误别名")
+        self.assertFalse(apply_upgrade(k, path))
+        self.assertEqual(k.find_person(ROOM, "错误别名")["id"], entity["id"])
+
+    def test_startup_leaves_unlinked_old_identity_pending_after_seeding_new_name(self):
+        k = self.kb()
+        old = k.entity(ROOM, "旧名甲", aliases=["错误别名"], pinned=True)
+        path = self.root / "upgrade.json"
+        path.write_text(json.dumps({"id": "restore", "account": ROBOT, "room": ROOM,
+                                    "remove_aliases": {"新名甲": ["错误别名"]}}), encoding="utf-8")
+        seed = self.root / "seed.json"
+        seed.write_text(json.dumps({"groups": {ROOM: [{"name": "新名甲"}]}}), encoding="utf-8")
+        config = {"wechat_account": ROBOT, "members_config_file": self.path.name,
+                  "maintenance": {"upgrade_file": path.name}, "memory": {"seed_file": seed.name}}
+        with self.assertLogs("Upgrade", level="WARNING"):
+            members, k = open_knowledge(config, self.root)
+        try:
+            self.assertNotEqual(k.find_person(ROOM, "新名甲")["id"], old["id"])
+            self.assertEqual(k.find_person(ROOM, "错误别名")["id"], old["id"])
+            self.assertIsNone(k.connection().execute(
+                "SELECT 1 FROM applied_upgrades WHERE upgrade_id='restore'").fetchone())
+        finally:
+            members.close()
+
+    def test_upgrade_preserves_deliberately_readded_alias_on_legacy_completion(self):
+        k = self.kb()
+        entity = k.entity(ROOM, "示例甲", aliases=["旧别名"], pinned=True)
+        path = self.root / "upgrade.json"
+        path.write_text(json.dumps({"id": "legacy", "account": ROBOT, "room": ROOM,
+                                    "remove_aliases": {"示例甲": ["旧别名"]}}), encoding="utf-8")
+        k.change_identity(ROOM, entity["id"], OWNER, alias="旧别名", remove=True)
+        with k.connection() as db:
+            k.entity_audit(ROOM, entity["id"], "local-upgrade", "remove-aliases", entity, [])
+            db.execute("INSERT INTO applied_upgrades(account,upgrade_id,applied_at) VALUES(?,?,?)",
+                       (ROBOT, "legacy", k.now()))
+        k.change_identity(ROOM, entity["id"], OWNER, alias="旧别名")
+        self.assertFalse(apply_upgrade(k, path))
+        self.assertEqual(k.find_person(ROOM, "旧别名")["id"], entity["id"])
 
     def test_failed_upgrade_rolls_back_identity_changes(self):
         k = self.kb()

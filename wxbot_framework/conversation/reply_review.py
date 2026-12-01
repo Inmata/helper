@@ -214,7 +214,7 @@ def review_cited_reply(jev, question, reply, claims, material):
                                         if ids else f"只评第{i}项，这项没有引用。若超出本轮阅读范围能直接核实的局限说明或追问，"
                                         "含有关于人物或事件的判断，请判 true。单纯说明抽样的局限可判 false。"),
                        "true": "张冠李戴、混淆转述和本人观点、从片段断定内心或群体名次、使用未核实的最高级等。只罗列与问题无关的摘抄也不合格。",
-                       "false": "准确引用、在适用范围内的观察、按条件正确的统计，或说明证据中的例外及局限。无需逐字复述原话。"}
+                       "false": "准确引用、在适用范围内的观察、根据具体行为提出并注明边界的心理解释、按条件正确的统计，或说明反例和局限。无需逐字复述原话。"}
                       for i, (_, ids) in enumerate(segments, 1)]
             calls += 1
             state = {"提问": question, "拟发送的回答": "\n".join(s for s, _ in segments), "依据": evidence}
@@ -227,17 +227,25 @@ def review_cited_reply(jev, question, reply, claims, material):
                 else:
                     accepted.append(statement)
                     accepted_sources.update(references)
-        if not removed:
+        profile = coverage.get("答复方式") == "人物详析"
+        if not removed and not profile:
             return ReplyReview(ACCEPTED), reply, calls, len(checked_sources), len(accepted_sources)
         if accepted:
-            partial = "\n".join(accepted)
+            partial = "\n".join(accepted) if removed else reply
             calls += 1
-            incomplete, = jev.noul({"提问": question, "拟发送的回答": partial, "已剔除的待证说法": removed},
-                [{"instructions":"已剔除的说法不可作为依据。剩下的回答能否独立回答当前问题？判断是否仍有实质缺口。",
+            check = {"instructions":"已剔除的说法不可作为依据。剩下的回答能否独立回答当前问题？判断是否仍有实质缺口。",
                   "true":"剩下的只有铺垫、指代已断、丢失必要的比较对象或重要反例、未满足明确要求，或做出了已剔除说法才能支撑的结论。",
-                  "false":"剩下的文字独立可读，已经实质回答；可只在证据支持的范围内给出观察。"}], timeout=4)
+                  "false":"剩下的文字独立可读，已经实质回答；可只在证据支持的范围内给出观察。"}
+            if profile:
+                check["instructions"] += "任务要求详细分析人物。核对正文是否把不同场合的具体行为、解释和判断边界讲清楚。"
+                check["true"] += "资料丰富却只给绰号、兴趣清单、泛泛形容词，或把猜测当作内心事实。"
+                check["false"] += "资料少时，充分解释有依据的局部观察也合格。"
+            incomplete, = jev.noul({"提问": question, "拟发送的回答": partial, "本轮阅读范围": scope,
+                                    "已剔除的待证说法": removed}, [check], timeout=6)
             if incomplete < 0.7:
                 return ReplyReview(ACCEPTED), partial, calls, len(checked_sources), len(accepted_sources)
+            if profile:
+                return ReplyReview(REJECTED, error="人物分析需要展开"), "", calls, len(checked_sources), 0
         return ReplyReview(REJECTED), "", calls, len(checked_sources), 0
     except (JevError, OSError, TimeoutError, TypeError, ValueError, AttributeError) as error:
         return ReplyReview(UNAVAILABLE, error=type(error).__name__), "", calls, len(checked_sources), 0

@@ -128,12 +128,12 @@ class ReplyBudget:
             if self.research_started is None:
                 self.remaining(1)
                 self.research_started = self.clock()
-                self.deadline = max(self.deadline, min(self.arrived + 150, self.research_started + 120))
-                self.answer_until = self.deadline - 10
+                self.deadline = max(self.deadline, min(self.arrived + 250, self.research_started + 220))
+                self.answer_until = self.deadline - 25
                 logging.getLogger(__name__).info("本群取材计时：消息=%s 进入前=%.1f秒 取材可用=%.1f秒",
-                    self.source_id, self.research_started - self.arrived, self.deadline - 35 - self.research_started)
+                    self.source_id, self.research_started - self.arrived, self.deadline - 105 - self.research_started)
             self.llm_limit = max(7, self.llm_limit)
-            self.prepare_until = max(self.prepare_until, self.deadline - 35)
+            self.prepare_until = max(self.prepare_until, self.deadline - 105)
             return self.prepare_until
 
     @contextmanager

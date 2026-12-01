@@ -85,6 +85,7 @@ PERSON_SYSTEM = """你负责判断当前答复需要什么证据。先看允许�
 原话、档案、总结底稿、翻页、上下文共用任务中列出的剩余额度；在各调用的参数里分配数量。每次结果会带回还可读多少。
 独立查询放一批，需要先看结果才能决定下一步就继续查。若这批资料取到就足以写正文，同时返回“取完直接作答”:true。
 精确数量、并列和分母查 history_stats。单人的计数只说明此人的情况，全群比较必须有相同范围下全群的统计。
+交付人物详析时，挑能解释他怎样做决定、回应别人或面对不确定性的具体场景。兼顾不同时间和场合、前后对话以及相反表现，给这些材料留足额度。
 要找谁说过一件事可先从事件搜起。日期分散时可跨日取样，再查相关话题、相反例子及上下文。
 长期观察要看不同场合。只有一件事就只评价这件事。档案、总结和原话要按原始消息去重；人工修订按当前修订归因。
 用户要求的原句要回到原文；片段之外的内容可按词或字符位置回读。具体问题答案已找到就停。
@@ -103,7 +104,9 @@ SCOPE_PROMPT = """只解释这次请求交付什么及取证的硬限制。此�
 人物是要查明的答案（如某件事谁最先说、先排名再总结）时留空。特定个人但没有可靠名字时用请求人、本次艾特、引用作者或原称呼，不猜别名。
 续问返回“承接上轮”:true，以及“改动”数组，按用户明确替换的条件填写：人物、来源、时段、候选数量、输出数量、发言类型。
 新任务独立。不要补入用户没有要求的筛选。只有回答确实需要将指定的人与整个群比较，而且用户允许此总体，
-才额外返回 "与全群比较":true；它只允许计算同口径名次，普通人物分析无需扩大比较范围。"""
+才额外返回 "与全群比较":true；它只允许计算同口径名次，普通人物分析无需扩大比较范围。
+另返回“答复方式”，取“人物详析”“简答”或“常规”。按所需交付判断：想理解、评价或分析一个人的整体表现、心理或性格，默认人物详析；
+用户要求简短或限定一句话时选简答；只查某一句原话、一个事实、数字或单纯调取档案选常规。"""
 
 
 def interpret_scope(model, question, evidence, quote=None, previous=None):
@@ -157,7 +160,8 @@ def interpret_scope(model, question, evidence, quote=None, previous=None):
                 for key in keys:
                     if key in prior["范围"]:
                         bounds[key] = prior["范围"][key]
-    return people, sources, bounds, str(raw.get("目标") or question)[:800]
+    form = raw.get("答复方式")
+    return people, sources, bounds, str(raw.get("目标") or question)[:800], form if form in ("人物详析", "简答") else "常规"
 
 
 def reading_windows(reading, calls, available):
@@ -187,7 +191,7 @@ def reading_windows(reading, calls, available):
     return windows
 
 
-def gather_person_material(model, evidence, request, names, *, guard, logger, bounds=None, objective=None):
+def gather_person_material(model, evidence, request, names, *, guard, logger, bounds=None, objective=None, form="常规"):
     """受限目录、概况、查询和正文使用同一个快照。未限定查询对象时允许从群内事件查找作者。"""
     options = history_options(request.question)
     if bounds is None:
@@ -279,7 +283,7 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
     if not single_command and callable(getattr(model, "complete_json", None)):
         try:
             decision = run_tools(model, PERSON_SYSTEM, {"消息编号": evidence.snapshot.anchor_id, "当前问题": request.question, "交付目标": objective or request.question,
-                "已确认的人物": targets, "范围": evidence.bounds, "可用资料概况": overview,
+                "已确认的人物": targets, "答复方式": form, "范围": evidence.bounds, "可用资料概况": overview,
                 "可再阅读条数": available()}, catalog, guard=guard,
                 logger=logger, rounds=4, max_tokens=None, repair=False, allow_plan=True,
                 allocate=lambda calls: reading_windows(evidence.reading, calls, available()))
@@ -334,7 +338,7 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
                          "资料": [r for r in q.get("资料", ()) if r["来源编号"] in ids]} for q in queries)
     coverage = [{k: r[k] for k in ("工具", "对象", "范围", "关键词", "状态", "匹配总数", "返回条数", "还有更多", "候选条数", "覆盖条数", "总条数", "新增阅读条数", "排序", "覆盖发言日数", "不同摘录数", "比较范围")
                  if k in r} for r in outputs]
-    metadata = {"范围": evidence.bounds, "人物": list(targets.values()), "来源": list(names), "概况": overview, "查询结果": coverage, "判断": str(decision.get("判断") or "")[:600],
+    metadata = {"范围": evidence.bounds, "人物": list(targets.values()), "来源": list(names), "概况": overview, "查询结果": coverage, "答复方式": form, "判断": str(decision.get("判断") or "")[:600],
                 "需要确认": str(decision.get("需要确认") or "")[:240]}
     roots = {mid for row in chosen for mid in row.get("原始消息", ())}
     metadata["可追溯的不同原始消息数"] = len(roots)
@@ -366,7 +370,7 @@ def gather_local_material(model, evidence, question, quote, request, *, previous
         if request:
             return gather_person_material(None, evidence, request, specified or ("search_messages",), guard=guard, logger=logger)
         return None
-    labels, names, bounds, objective = plan
+    labels, names, bounds, objective, form = plan
     allowed = source_limit(task)
     names = tuple(n for n in names if n in allowed)
     if not request:
@@ -389,7 +393,7 @@ def gather_local_material(model, evidence, question, quote, request, *, previous
         request = PersonRequest(tuple(dict.fromkeys(keys)), task)
     if not names:
         return AnswerMaterial((), (), (), (), {"判断": "允许来源不足，请澄清资料范围"})
-    return gather_person_material(model, evidence, request, names, guard=guard, logger=logger, bounds=bounds, objective=objective)
+    return gather_person_material(model, evidence, request, names, guard=guard, logger=logger, bounds=bounds, objective=objective, form=form)
 
 
 def gather_answer_material(model, members, knowledge, message, snapshot, question, quote, *, current, search, guard, logger,

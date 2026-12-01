@@ -218,6 +218,23 @@ class LLMTests(unittest.TestCase):
         # 服务端每 30ms 吐一行响应头，共 4.5 秒；裸 urlopen 会读完才返回。
         self.assertLess(time.monotonic() - started, 2.5)
 
+    def test_detailed_research_writing_gets_longer_request_within_the_reply_deadline(self):
+        from wxbot_framework.integrations.reply_budget import CURRENT, ReplyBudget
+        now = [41]
+        budget = ReplyBudget(0, 90, clock=lambda: now[0])
+        budget.local_research()
+        token = CURRENT.set(budget)
+        try:
+            with budget.work("写回复", budget.answer_until), patch(
+                    "wxbot_framework.integrations.llm.urlopen", side_effect=[self.response("正文"), self.response("正文")]) as call:
+                self.client.complete_text("系统", "分析", detail=True)
+                self.assertEqual(call.call_args.kwargs["timeout"], 120)
+                now[0] = 200
+                self.client.complete_text("系统", "分析", detail=True)
+                self.assertEqual(call.call_args.kwargs["timeout"], 25)
+        finally:
+            CURRENT.reset(token)
+
     def test_detail_budget_falls_back_to_chat_budget(self):
         client = LLMClient({**self.options, "chat_max_tokens": 640})
         self.assertEqual(client.detail_max_tokens, 640)

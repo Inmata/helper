@@ -156,7 +156,7 @@ class StrategyTests(unittest.TestCase):
             def complete_json(self, system, user, **opts):
                 return {"需要群内资料": True, "承接上轮": True, "改动": ["时段"], "人物": [], "来源": ["原话", "档案"],
                         "开始日期": "2026-09-01", "结束日期": "2026-09-30"}
-        people, sources, bounds, _ = interpret_scope(Plan(), ev.message.text, ev, previous=previous)
+        people, sources, bounds, _, _ = interpret_scope(Plan(), ev.message.text, ev, previous=previous)
         self.assertEqual((people, sources), (["测试成员"], ("read_profile",)))
         self.assertEqual(bounds, {"recent": 2, "date_from": "2026-09-01", "date_to": "2026-09-30"})
 

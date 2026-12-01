@@ -423,16 +423,16 @@ class ChatEvidenceTests(unittest.TestCase):
         model = self.ctx._llm = Mock()
 
         def plan(system, user, **options):
-            self.assertEqual(remaining(100, kind="llm"), 85)
+            self.assertEqual(remaining(200, kind="llm"), 115)
             if "当前日期" in json.loads(user):
                 return {"需要群内资料": True, "来源": ["原话"], "人物": []}
             if not json.loads(user)["取材记录"]:
                 return images_test.lookup("search_messages", keywords=["路线"])
-            now[0] = 85
+            now[0] = 115
             raise TimeoutError()
 
         def answer(system, user, **options):
-            self.assertEqual(remaining(60, kind="llm"), 25)
+            self.assertEqual(remaining(120, kind="llm"), 80)
             self.assertIn("走北门", user)
             return "走北门。"
 
@@ -459,6 +459,27 @@ class ChatEvidenceTests(unittest.TestCase):
                 self._reply(message, message.text)
                 self.assertIn(expected, self.fixture.backend.texts[-1][1])
                 model.complete_text.assert_not_called()
+
+    def test_scope_selects_depth_for_writing_and_review_in_the_normal_reply_path(self):
+        self.fixture.members.register("阿青", ROOM, "wxid_qing")
+        self.fixture.message("我先听大家的意见，再定路线。", sender="wxid_qing")
+        for question, form in (("新人想知道阿青是怎样一个人", "人物详析"), ("用一句话介绍阿青", "简答")):
+            with self.subTest(form=form):
+                msg = self.fixture.message(question)
+                model = self.ctx._llm = Mock()
+                model.complete_json.side_effect = [
+                    {"需要群内资料": True, "来源": ["原话"], "人物": ["阿青"], "答复方式": form},
+                    images_test.lookup("search_messages"), {"完成": True}]
+                model.complete_text.return_value = "阿青提议先听大家的意见。<依据>E1</依据>"
+                judge = self.ctx._jev = Mock()
+                judge.noul.side_effect = lambda state, questions, **kw: [0.01] * len(questions)
+                with patch("plugins.mention_chat.material_needs", return_value=(False, True, False)):
+                    self._reply(msg, question)
+                writing = model.complete_text.call_args
+                self.assertEqual(writing.kwargs.get("detail", False), form == "人物详析")
+                self.assertEqual("这次要交付一篇" in writing.args[0], form == "人物详析")
+                self.assertEqual(any("已剔除的待证说法" in call.args[0] for call in judge.noul.call_args_list), form == "人物详析")
+                self.assertIn("先听大家的意见", self.fixture.backend.texts[-1][1])
 
     def test_quoted_image_reaches_text_without_a_material_round_or_reply_review(self):
         self.plugin.tools = read_tool_options({})

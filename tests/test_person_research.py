@@ -149,7 +149,7 @@ class PersonResearchTests(unittest.TestCase):
         token = CURRENT.set(budget)
         try:
             until = budget.local_research()
-            self.assertEqual(budget.deadline,120)
+            self.assertEqual(budget.deadline,220)
             with budget.work("查人物资料",until,reserve_llm=2):
                 for _ in range(5):
                     remaining(45,kind="llm")
@@ -163,10 +163,10 @@ class PersonResearchTests(unittest.TestCase):
     def test_delayed_research_gets_time_once_and_cannot_revive_an_expired_reply(self):
         now = [41]
         budget = ReplyBudget(0, 90, clock=lambda: now[0])
-        self.assertEqual(budget.local_research(), 115)
+        self.assertEqual(budget.local_research(), 145)
         now[0] = 70
-        self.assertEqual(budget.local_research(), 115)
-        self.assertEqual((budget.deadline, budget.answer_until), (150, 140))
+        self.assertEqual(budget.local_research(), 145)
+        self.assertEqual((budget.deadline, budget.answer_until), (250, 225))
         now[0] = 91
         expired = ReplyBudget(0, 90, clock=lambda: now[0])
         with self.assertRaises(ReplyExpired):

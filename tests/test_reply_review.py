@@ -27,6 +27,15 @@ class ReviewJev(FakeJev):
 
 
 class ReplyReviewTests(unittest.TestCase):
+    def test_factually_supported_but_shallow_profile_requires_revision(self):
+        record = {"来源编号": "E1", "内容": "我常钓鱼。"}
+        material = SimpleNamespace(local=(record,), coverage={"本轮已读条数": 60, "答复方式": "人物详析"})
+        judge = Mock()
+        judge.noul.side_effect = [[0.01], [0.98]]
+        result, text, calls, _, _ = review_cited_reply(judge, "你怎么看这个人", "他喜欢钓鱼。",
+                                                      [("他喜欢钓鱼。", ["E1"])], material)
+        self.assertEqual((result.status, result.error, text, calls), (REJECTED, "人物分析需要展开", "", 2))
+
     def test_citation_before_punctuation_and_uncited_scope_note_get_independent_checks(self):
         from wxbot_framework.conversation.evidence_answer import extract_references
         source = {"来源编号": "E1", "内容": "我先问完再定。"}

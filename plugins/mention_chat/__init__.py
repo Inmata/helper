@@ -18,7 +18,7 @@ from .portraits import MAX_REFERENCES, SELF_AVATAR_HINT, asks_portrait_list
 from wxbot_framework.conversation.slow_replies import SlowReplies
 from wxbot_framework.conversation.person_context import person_context
 from wxbot_framework.conversation.evidence_tools import ConversationEvidence
-from wxbot_framework.conversation.evidence_answer import CITATION_PROMPT, extract_references, source_view
+from wxbot_framework.conversation.evidence_answer import CITATION_PROMPT, PROFILE_PROMPT, extract_references, source_view
 from wxbot_framework.conversation.person_search import requested_history, resolve_request, search_reply
 from wxbot_framework.conversation.reply_wait import ReplyWait
 from wxbot_framework.conversation.status_replies import StatusReplies
@@ -1191,7 +1191,8 @@ class Plugin:
                 ctx.logger.info("群聊补课完成：记录=%d", len(rows))
                 return
 
-            detail = wants_detail(clean_query)
+            form = investigation.coverage.get("答复方式") if cited_local else None
+            detail = form == "人物详析" or (form != "简答" and wants_detail(clean_query))
             tools = build_default_tools(ctx.knowledge, self.members)
             if personal or investigation and investigation.coverage:
                 context = MentionContext([], None, None, [], [])
@@ -1289,6 +1290,8 @@ class Plugin:
             claims = None
             if cited_local:
                 options["system"] = options.get("system", SYSTEM) + CITATION_PROMPT
+                if form == "人物详析":
+                    options["system"] += PROFILE_PROMPT
 
             def generate(*, guidance="", revision=None):
                 nonlocal claims
@@ -1397,6 +1400,8 @@ class Plugin:
                 if attempt == 0 and can_revise and (active_budget is None or active_budget.clock() + 8 < active_budget.answer_until):
                     try:
                         reply, voice_preference = generate(revision=reply, guidance=(
+                            "重写为完整的人物分析，选择不同场合的具体事例，说明能看出什么、哪些只是可能的心理解释，逐项引用。"
+                            if cited_local and decision.error == "人物分析需要展开" else
                             "按已有资料答当前问题，删掉没有依据的细节。每个独立判断分别给出实际所需的依据编号和相关反例。"
                             if cited_local else "按已有资料答当前问题，删掉没有依据的细节。纠错时区分群友和机器人各自说过的话，"
                             "公开资料只支持其中一部分时，只写那部分的出处和时间，并具体指出余下哪个说法缺依据。"
@@ -1426,8 +1431,14 @@ class Plugin:
             # 用了工具的回复按问答单条发出；带网址的消息容易触发微信风控，模型照抄了网址也在这里去掉。
             if outcome.used or correction_material:
                 reply = strip_links(reply) or reply
-            tier = QA if self_facts else ((DETAIL if detail else QA) if outcome.used or outcome.ask or material or investigation
-                                         else classify_tier(clean_query, detail=detail))
+            if form == "人物详析":
+                tier = DETAIL
+            elif self_facts:
+                tier = QA
+            elif outcome.used or outcome.ask or material or investigation:
+                tier = DETAIL if detail else QA
+            else:
+                tier = classify_tier(clean_query, detail=detail)
             remember_draft(reply)
             yield from respond(reply, tier, preference=voice_preference if can_voice else False)
             ctx.logger.info("艾特对话完成：room=%s persona=%s context=%d", message.chat_id,

@@ -215,5 +215,8 @@ class LLMClient:
         if type(budget) is not int or not 128 <= budget <= 4096:
             raise ValueError("任务 max_tokens 应为128—4096的整数")
         messages = self._messages(system, user, history)
-        return self._post(messages, budget, json_mode=False, timeout=self.chat_timeout,
+        from .reply_budget import CURRENT
+        active = CURRENT.get()
+        timeout = max(self.chat_timeout, 120) if detail and active and active.research_started is not None else self.chat_timeout
+        return self._post(messages, budget, json_mode=False, timeout=timeout,
                           reasoning_effort=self.chat_reasoning_effort)

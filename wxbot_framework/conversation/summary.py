@@ -37,6 +37,44 @@ SHORT_SYSTEM = """仅依据给出的聊天记录，用一句完整短话概括�
 输出仅为 JSON 对象，唯一字段 summary 是非空纯文本字符串。"""
 
 
+def summary_attribution(rows):
+    """在切片前辨认转发和复读，让群聊总结和艾特补课共用来源。"""
+    cards, repeats, direct, ordinary = [], [], [], []
+    originals, copied_at = {}, {}
+    for index, row in enumerate(rows, 1):
+        body = row["text"]
+        source_id = row["id"]
+        speaker = row.get("speaker_name", "")
+        speaker_key = row.get("sender_id") or speaker
+        if row.get("context_kind") == "forwarded" or body.startswith("[合并转发]"):
+            for line, author, stamp, text in forwarded_entries(body):
+                cards.append((index, source_id, line, author, stamp, speaker, text))
+                key = _body(text)
+                if 14 <= len(key) <= 240:
+                    originals[key] = (index, source_id, line, text)
+            continue
+        key = _body(body)
+        original = originals.get(key)
+        edited = False
+        if original is None and APOLOGY.search(body) and len(key) >= 14:
+            # 同一段后缀被重复改写时只比较原卡片，避免把常见的致歉句判成复读。
+            suffix = key[-12:]
+            original = next((origin for words, origin in reversed(originals.items())
+                             if index - origin[0] <= 120 and words.endswith(suffix)
+                             and (similarity(key, words) >= 0.55 or
+                                  index - copied_at.get((speaker_key, origin[1], origin[2]), -120) <= 8)), None)
+            edited = original is not None
+        if original is not None and index - original[0] <= 120:
+            repeats.append((source_id, original[1:3], edited, bool(APOLOGY.search(original[3]))))
+            if not edited and speaker_key:
+                copied_at[(speaker_key, original[1], original[2])] = index
+        elif APOLOGY.search(body):
+            direct.append((source_id, speaker, body))
+        else:
+            ordinary.append((index, row))
+    return ordinary, cards, repeats, direct
+
+
 def conversation_rows(snapshot):
     # 功能指令仍保存在数据库，但不当作聊天观点交给模型。
     return [row for row in snapshot.messages if effective_text(row["text"])]
@@ -109,39 +147,6 @@ class ChatSummarizer:
             raise LLMError("大模型总结格式不正确或过长，请重试")
         return summary.strip()
 
-    def _attributed(self, rows):
-        """在切片前辨认转发和复读，让跨批材料沿用同一个来源。"""
-        cards, repeats, direct, ordinary = [], [], [], []
-        originals = {}
-        for index, row in enumerate(rows, 1):
-            body = row["text"]
-            source_id = row["id"]
-            speaker = row.get("speaker_name", "")
-            if row.get("context_kind") == "forwarded" or body.startswith("[合并转发]"):
-                for line, author, stamp, text in forwarded_entries(body):
-                    cards.append((index, source_id, line, author, stamp, speaker, text))
-                    key = _body(text)
-                    if 14 <= len(key) <= 240:
-                        originals[key] = (index, source_id, line, text)
-                continue
-            key = _body(body)
-            original = originals.get(key)
-            edited = False
-            if original is None and APOLOGY.search(body) and len(key) >= 14:
-                # 同一段后缀被重复改写时只比较原卡片，避免把常见的致歉句判成复读。
-                suffix = key[-12:]
-                original = next((origin for words, origin in reversed(originals.items())
-                                 if index - origin[0] <= 120 and words.endswith(suffix)
-                                 and similarity(key, words) >= 0.55), None)
-                edited = original is not None
-            if original is not None and index - original[0] <= 120:
-                repeats.append((source_id, original[1:3], edited, bool(APOLOGY.search(original[3]))))
-            elif APOLOGY.search(body):
-                direct.append((source_id, speaker, body))
-            else:
-                ordinary.append((index, row))
-        return ordinary, cards, repeats, direct
-
     def _protected_summary(self, cards, repeats, direct, current):
         lines = []
         if repeats:
@@ -188,7 +193,7 @@ class ChatSummarizer:
         # JSON 控制字符最多展开成六个字符；最小批次配置也不能溢出。
         group = isinstance(snapshot, GroupChatSnapshot)
         fragment_chars = min(2000, (self.chunk_chars - (1100 if group else 640)) // 6)
-        ordinary, cards, repeats, direct = self._attributed(rows)
+        ordinary, cards, repeats, direct = summary_attribution(rows)
         for index, row in ordinary:
             timestamp = format_local(row["received_at"], self.display_timezone,
                                      pattern="%Y-%m-%d %H:%M:%S")

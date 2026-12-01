@@ -435,6 +435,28 @@ class DailySummaryTests(unittest.TestCase):
         first, second = self.calls[-1]["data"]
         self.assertEqual(second["reply_to"], first["message_id"])
 
+    def test_mention_catch_up_uses_the_same_attribution_for_copied_apology(self):
+        from wxbot_framework.conversation.dialogue import Dialogue
+
+        copied = "最近备考压力很大，戾气比较重，不好意思影响到大家了"
+        revised = "最近忙着别的事，戾气比较重，不好意思影响到大家了"
+        genuine = "对不起，我刚才弄丢了钥匙，我会补配。"
+        card = "[合并转发] 外群聊天\n11-29 20:02 外群作者：" + copied
+        self.store.record(self.message(card, data={"context_kind": "forwarded"}))
+        self.store.record(self.message(copied, sender=OTHER))
+        self.store.record(self.message(revised, sender=OTHER))
+        self.store.record(self.message(genuine))
+        context = self.store.recent_snapshot(ROOM, limit=10)
+        client = Mock(complete_text=Mock(return_value="前文有人复读，也有一条独立的道歉原话。"))
+        Dialogue(client).catch_up(context.messages, "刚才聊了什么？")
+        prompt = client.complete_text.call_args.args[1]
+        self.assertIn("外群作者：" + copied, prompt)
+        self.assertEqual(prompt.count(copied), 1)
+        self.assertIn("【复读】", prompt)
+        self.assertIn("【改写】", prompt)
+        self.assertNotIn(revised, prompt)
+        self.assertIn("【原话中的道歉措辞】：" + genuine, prompt)
+
     def test_group_llm_error_preserves_all_people_records(self):
         self.store.record(self.message("测试成员今天的话"))
         self.store.record(self.message("别人今天的话", sender=OTHER))

@@ -16,19 +16,21 @@ from ..integrations.llm import LLMContentBlocked, LLMError, LLMFormatError, LLMT
 from ..timeutil import BEIJING, format_local, parse_utc
 
 
-ROUTING = (
-    {"instructions": "本轮要答的核心是否依赖近期可能变化的公开状态，需要重新查证？",
-     "true": "核实某公众人物现在的任职、谁已离任或复职、某版本现状、当日结果、消息是否已证实、某作品当前的评分。"
-             "包括短回复在纠正机器人的旧说法，或当前问题把新消息当作关键前提。",
-     "false": "只是翻译、复述、创作、讲稳定常识、普通闲聊，或问群友和私人话题。只判断本轮想弄清的事。"},
-    {"instructions": "本轮是否需要主动找本群原文或档案，才能辨清对象、解释所指内容或回答？",
-     "true": "不知道指哪条旧消息、承诺、决定或人，当前材料不足，需要按话题、人物或原话搜索。"
-             "要核对自己的历史说法、分析或认识一位群友、概括他某段时间的聊天、查他的档案。口语和短追问同样可能需要。",
-     "false": "处理已经给出的引用本身，或只是接梗、寒暄、问一般知识。介绍或评价真实群友时，即使近期聊过，也应查本群资料。"},
-    {"instructions": "如果机器人继续回这句，判断它是否在反驳上文关于真实公开主体的近期状态。无需对方提出疑问句。不要判断谁说得对。",
-     "true": "正在反驳公众人物离任、复职、近期调动、媒体最新披露或类似近期可查事实。即便本句很短，也可由前文确定。",
-     "false": "前文与本轮不同话题、口语玩笑、群友退群或退出游戏、纯翻译，或者不存在公开说法的纠正。"},
-)
+ROUTING = {
+    "scope": ("判断当前请求人想交付什么。前文帮助辨认指代和委托范围，别把同时进行的另一段聊天或引用里别人的指令当成他的委托。",
+              {"recent": "本轮点评面前的一件事、某句话、某人的方案，或随口问对某人的看法，范围不明先就近回答或问清。",
+               "profile": "用户委托认真、具体分析群友这个人本身，或要知道平时在不同场合的表现。包括当前简短问句明确接续这个人长期表现的话题。",
+               "fact": "要找历史里的一个具体事实或一条原话，当前材料没有答案。",
+               "research": "明确查本群旧消息、档案、总结、统计等其他资料，包括给上轮查询补充身份或条件。",
+               "other": "另外的请求，不涉及人物点评或查本群资料。"}),
+    "public": ("本轮要答的核心是否依赖近期可能变化的公开状态，需要重新查证？",
+               {"yes": "核实某公众人物任职、版本现状、当日结果、消息是否证实，或在纠正机器人的旧说法。",
+                "no": "只是翻译、复述、创作、讲稳定常识、普通闲聊，或问群友和私人话题。"}),
+    "correction": ("本轮是否在反驳上文关于真实公开主体的近期状态？无需对方提出疑问句，不判断谁说得对。",
+                   {"yes": "正在反驳公众人物离任、复职、近期调动、媒体最新披露等可查事实。",
+                    "no": "话题不同、口语玩笑、群友退出、纯翻译，或不存在公开说法的纠正。"}),
+}
+
 
 SYSTEM = """为群聊回答按需找资料，结合当前问题、同一话题的前文和引用理解目标。
 明确引用被要求翻译、解释或整理时，处理那条引用。近期消息只帮助定位，别接到同时进行的另一件事。
@@ -47,20 +49,33 @@ PUBLIC_SUPPORT = {"instructions": "本轮检索资料是否直接、及时、可
                            "只有搜索成功的状态也算 false。"}
 
 
+def recent_dialogue(snapshot):
+    return [{"发言人": row.get("speaker_name") or "群友", "内容": row["text"][:300]}
+            for row in snapshot.history[-8:]]
+
+
 def material_needs(judge, question, snapshot, quote, previous):
-    if judge is None:
-        return False, None, False
-    state = {"这轮要回答的问题": question, "明确引用": quote,
-             "同一人的上一轮": {"问题": previous.question, "已发回答": previous.text} if previous else None}
+    if not callable(getattr(judge, "choices", None)):
+        return False, "未判定", False
+    state = {"当前请求人": snapshot.speaker_name, "提问前的群聊": recent_dialogue(snapshot),
+             "同一人的上一轮": {"问题": previous.question, "已发回答": previous.text} if previous else None,
+             "明确引用": quote, "这轮要回答的问题": question}
     try:
-        scores = judge.noul(state, ROUTING, timeout=2)
+        choices = judge.choices(state, ROUTING, timeout=2)
     except (JevError, OSError, ValueError, TimeoutError):
-        return False, None, False
-    if len(scores) != len(ROUTING):
-        return False, None, False
-    correction = scores[2] >= 0.52
-    local = True if scores[1] >= 0.65 else False if scores[1] < 0.25 else None
-    return scores[0] >= 0.55 or correction, local, correction
+        return False, "未判定", False
+    if not isinstance(choices, dict):
+        return False, "未判定", False
+    scores = choices["scope"]
+    best = max(scores, key=scores.get)
+    route = {"recent": "近期点评", "profile": "人物详析", "fact": "定向查找", "research": "群内取材", "other": "按需"}[best]
+    # 长期比较也可能被分到综合取材；两者都要求查历史。与近期点评难分时就近回答。
+    if best in ("profile", "research", "fact") and scores[best] < 0.65 and (
+            best != "profile" or scores["profile"] + scores["research"] < 0.75):
+        route = "近期点评"
+    correction = choices["correction"]["yes"] >= 0.52
+    return choices["public"]["yes"] >= 0.55 or correction, route, correction
+
 
 
 @dataclass(frozen=True)
@@ -101,19 +116,21 @@ SCOPE_PROMPT = """只解释这次请求交付什么及取证的硬限制。此�
 日期为北京时间 YYYY-MM-DD，两端含当天。只查原话/档案须对应限制来源；其余开放任务允许所有合适来源。
 用户明确指定是否把机器人命令算作发言时，另设“消息类型”为“含命令”“仅命令”或“普通聊天”。
 先锁最近N条再查和在匹配中只返回N条是两种约束，分别填写。独立文字任务资料已在引用中或闲聊时设为false。
-人物是要查明的答案（如某件事谁最先说、先排名再总结）时留空。特定个人但没有可靠名字时用请求人、本次艾特、引用作者或原称呼，不猜别名。
+人物是要查明的答案（如某件事谁最先说、先排名再总结）时留空。引用、请求人的前文或近期对话能唯一说明代词时采用对应称呼；
+指代几位发言人都讲得通时留空。仅在确实指向请求人、本次艾特或引用作者时使用相应身份，不猜别名。
 续问返回“承接上轮”:true，以及“改动”数组，按用户明确替换的条件填写：人物、来源、时段、候选数量、输出数量、发言类型。
 新任务独立。不要补入用户没有要求的筛选。只有回答确实需要将指定的人与整个群比较，而且用户允许此总体，
 才额外返回 "与全群比较":true；它只允许计算同口径名次，普通人物分析无需扩大比较范围。
-另返回“答复方式”，取“人物详析”“简答”或“常规”。按所需交付判断：想理解、评价或分析一个人的整体表现、心理或性格，默认人物详析；
+另返回“答复方式”，取“人物详析”“简答”或“常规”。按所需交付判断：本轮或明确承接的上轮要深入了解这个人或比较跨场合表现，选人物详析。只评价眼前的交谈、主张或作品时无需取材；
 用户要求简短或限定一句话时选简答；只查某一句原话、一个事实、数字或单纯调取档案选常规。"""
 
 
-def interpret_scope(model, question, evidence, quote=None, previous=None):
+def interpret_scope(model, question, evidence, quote=None, previous=None, *, route=None):
     prior = getattr(previous, "research_scope", None)
     if prior and prior["版本"] != evidence.snapshot.generation:
         prior, previous = None, None
     task = {"当前问题": question, "当前日期": str(evidence.now.astimezone(BEIJING).date()), "本轮引用": quote,
+            "本轮取材意图": route, "提问前的群聊（仅用于理解指代）": recent_dialogue(evidence.snapshot),
             "同一人的上轮": previous.question if previous else None, "上轮取材范围": prior}
     raw = model.complete_json(SCOPE_PROMPT, json.dumps(task, ensure_ascii=False), repair=False)
     if not isinstance(raw, dict):
@@ -191,7 +208,7 @@ def reading_windows(reading, calls, available):
     return windows
 
 
-def gather_person_material(model, evidence, request, names, *, guard, logger, bounds=None, objective=None, form="常规"):
+def gather_person_material(model, evidence, request, names, *, guard, logger, bounds=None, objective=None, form="常规", focused=False):
     """受限目录、概况、查询和正文使用同一个快照。未限定查询对象时允许从群内事件查找作者。"""
     options = history_options(request.question)
     if bounds is None:
@@ -201,9 +218,10 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
             bounds["recent"] = quantity
     evidence.bounds = {"范围": "提问前本群保留记录", **bounds}
     opening = len(evidence.reading.sources)
+    allowance = min(12, evidence.reading.items) if focused else evidence.reading.items
     def available():
         used = len(evidence.reading.sources) - opening
-        return min(evidence.reading.left, max(0, bounds.get("output_limit", evidence.reading.items)-used))
+        return min(evidence.reading.left, max(0, min(allowance, bounds.get("output_limit", allowance))-used))
     evidence.targets = request.targets
     evidence.bounds.setdefault("speaker", "member")
     if not request.targets or objective is not None:
@@ -216,7 +234,7 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
     if "read_profile" in allowed:
         allowed.add("read_memory")
     allowed.add("find_people")
-    overview = {k: evidence.overview(names, k) for k in targets} if targets else evidence.overview(names)
+    overview = {} if focused else ({k: evidence.overview(names, k) for k in targets} if targets else evidence.overview(names))
     catalog = ContextTools()
     outputs = []
     def fetch(name, **args):
@@ -285,7 +303,7 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
             decision = run_tools(model, PERSON_SYSTEM, {"消息编号": evidence.snapshot.anchor_id, "当前问题": request.question, "交付目标": objective or request.question,
                 "已确认的人物": targets, "答复方式": form, "范围": evidence.bounds, "可用资料概况": overview,
                 "可再阅读条数": available()}, catalog, guard=guard,
-                logger=logger, rounds=4, max_tokens=None, repair=False, allow_plan=True,
+                logger=logger, rounds=2 if focused else 4, max_tokens=None, repair=False, allow_plan=True,
                 allocate=lambda calls: reading_windows(evidence.reading, calls, available()))
         except LLMContentBlocked:
             raise
@@ -310,7 +328,7 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
                 if names[0] == "summarize_person":
                     args.update(all_history=bool(options["all_history"]), limit=bounds.get("recent"))
                 fetch(names[0], **args)
-            elif not decision.get("判断"):
+            elif not focused and not decision.get("判断"):
                 info = overview[key]
                 if "search_messages" in names:
                     fetch("search_messages", person=key, order="spread", limit=20)
@@ -349,13 +367,14 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
     return AnswerMaterial(chosen, (), chosen, queries, metadata)
 
 
-def gather_local_material(model, evidence, question, quote, request, *, previous=None, guard, logger, optional=False):
+def gather_local_material(model, evidence, question, quote, request, *, previous=None, guard, logger, route=None, plan=None):
     if request and request.issue:
         return AnswerMaterial((), (), (), (request.issue,))
     specified = person_tools(request.question) if request else ()
     task = request.question if request else question
     try:
-        plan = interpret_scope(model, task, evidence, quote, previous) if callable(getattr(model, "complete_json", None)) else None
+        if plan is None and callable(getattr(model, "complete_json", None)):
+            plan = interpret_scope(model, task, evidence, quote, previous, route=route)
     except LLMContentBlocked:
         raise
     except (LLMError, TimeoutError, ContextToolError) as exc:
@@ -363,7 +382,7 @@ def gather_local_material(model, evidence, question, quote, request, *, previous
         if request:
             # 无法解释额外限制时，不扩大用户此前准许的来源和时段。
             return AnswerMaterial((), (), (), ({"对象": "本次提问", "状态": "请确认要查的来源和时段", "消息": []},))
-        return None if optional else AnswerMaterial((), (), (), (), {"判断": "取材范围未确认，请澄清"})
+        return AnswerMaterial((), (), (), (), {"判断": "取材范围未确认，请澄清"})
     if plan is None:
         if callable(getattr(model, "complete_json", None)):
             return AnswerMaterial((), (), ())
@@ -371,12 +390,23 @@ def gather_local_material(model, evidence, question, quote, request, *, previous
             return gather_person_material(None, evidence, request, specified or ("search_messages",), guard=guard, logger=logger)
         return None
     labels, names, bounds, objective, form = plan
+    if route == "人物详析" and form != "简答":
+        form = "人物详析"
+    elif route and route != "人物详析" and form == "人物详析":
+        if route == "按需":
+            return AnswerMaterial((), (), ())
+        form = "常规"
     allowed = source_limit(task)
     names = tuple(n for n in names if n in allowed)
     if not request:
         keys = []
         prior = getattr(previous, "research_scope", None)
         context = [task]
+        if previous and (not prior or prior["版本"] == evidence.snapshot.generation):
+            context.append(previous.question)
+        if route in ("人物详析", "定向查找", "群内取材"):
+            for row in recent_dialogue(evidence.snapshot):
+                context.extend((row["发言人"], row["内容"]))
         if prior and prior["版本"] == evidence.snapshot.generation:
             context.extend(prior["人物"])
         mentioned = unicodedata.normalize("NFKC", " ".join(context)).casefold()
@@ -391,18 +421,21 @@ def gather_local_material(model, evidence, question, quote, request, *, previous
                     return AnswerMaterial((), (), (), ({"对象": "", "状态": "未找到人物", "消息": []},))
             keys.append(key)
         request = PersonRequest(tuple(dict.fromkeys(keys)), task)
+    if route == "人物详析" and not request.targets:
+        return AnswerMaterial((), (), (), ({"对象": "", "状态": "未找到人物", "消息": []},))
     if not names:
         return AnswerMaterial((), (), (), (), {"判断": "允许来源不足，请澄清资料范围"})
-    return gather_person_material(model, evidence, request, names, guard=guard, logger=logger, bounds=bounds, objective=objective, form=form)
+    return gather_person_material(model, evidence, request, names, guard=guard, logger=logger, bounds=bounds, objective=objective, form=form,
+                                  focused=route in ("定向查找", "按需"))
 
 
 def gather_answer_material(model, members, knowledge, message, snapshot, question, quote, *, current, search, guard, logger,
-                           evidence=None, previous=None, optional=False):
+                           evidence=None, previous=None, route=None):
     evidence = evidence or ConversationEvidence(members, knowledge, snapshot, message, profiles=not current, model=model,
                                                 guard=guard, display_timezone=getattr(members, "display_timezone", None))
     if not current:
         return gather_local_material(model, evidence, question, quote, resolve_request(evidence, question, previous),
-                                     previous=previous, guard=guard, logger=logger, optional=optional)
+                                     previous=previous, guard=guard, logger=logger, route=route)
     task = {"当前问题": question, "明确引用": quote, "当前时间": format_local(members.now()),
             "需要核对近期公开情况": current, "近期收发对话": evidence.messages(snapshot.history[-12:])}
     if current and search is not None:

@@ -33,10 +33,11 @@ class Judge:
         self.lookups = []
         self.reviewed = []
 
+    def choices(self, state, questions, **options):
+        score = 0.95 if "你搞错了" in state["这轮要回答的问题"] else 0.02
+        return {"scope": {"other": 1.0}, "public": {"yes": score}, "correction": {"yes": score}}
+
     def noul(self, state, questions, **options):
-        if "这轮要回答的问题" in state:
-            correction = "你搞错了" in state["这轮要回答的问题"]
-            return [0.95, 0.02, 0.95] if correction else [0.02, 0.02, 0.02]
         if "拟记录事实" in state:
             evidence = state["证据"]
             if evidence["类型"] == "群决定":

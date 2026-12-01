@@ -52,6 +52,36 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual([hits["消息"][0]["内容"], second["消息"][0]["内容"]], ["我提北门", "先去北门"])
         self.assertFalse(second["还有更多"])
 
+    def test_single_fact_search_skips_overview_and_limits_actual_reads(self):
+        for i in range(25):
+            self.say(f"集合地点的第{i}份通知")
+        ev = self.question("测试成员定的集合地点在哪？")
+        class Plan:
+            def complete_json(self, system, user, **kwargs):
+                task = json.loads(user)
+                if "当前日期" in task:
+                    return {"需要群内资料": True, "来源": ["原话"], "人物": ["测试成员"]}
+                return {"工具调用": [{"名称": "search_messages", "参数": {"keywords": ["地点"], "limit": 100}}],
+                        "取完直接作答": True}
+        with patch.object(ev, "overview", side_effect=AssertionError("点查无需全量概况")):
+            material = gather_local_material(Plan(), ev, ev.message.text, None, None, guard=nullcontext,
+                                             logger=logging.getLogger(), route="定向查找")
+        self.assertEqual(len(material.local), 12)
+        self.assertEqual(material.coverage["本轮已读条数"], 12)
+
+    def test_unresolved_subject_or_writer_request_cannot_open_a_person_profile(self):
+        ev = self.question("平常也会这样吗？")
+        class Plan:
+            def complete_json(self, system, user, **kwargs):
+                return {"需要群内资料": True, "来源": ["原话"], "人物": [], "答复方式": "人物详析"}
+        with patch.object(ev, "overview", side_effect=AssertionError("没有确认人物，不可全群取样")):
+            for route in ("按需", "人物详析"):
+                material = gather_local_material(Plan(), ev, ev.message.text, None, None,
+                                                 guard=nullcontext, logger=logging.getLogger(), route=route)
+                self.assertEqual(material.local, ())
+                self.assertEqual(bool(material.person_queries), route == "人物详析")
+        self.assertFalse(ev.reading.sources)
+
     def test_spread_pages_and_read_original_past_the_first_fragment(self):
         for days in range(3):
             self.now += timedelta(days=1)

@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import date
 from pathlib import Path
 
 from ..storage.database import backup_database
 from ..memory.knowledge import KINDS, sanitized
+from ..memory.corrections import NICKNAME_DENIAL
 from ..conversation.members import MemberError, name_key, parse_aliases
 
 logger = logging.getLogger("Upgrade")
@@ -52,6 +54,21 @@ def read_upgrade(knowledge, path):
             raise MemberError("迁移主题必须为列表")
         for slot in move["slots"]:
             sanitized(slot, 80)
+    denials = data.get("nickname_denials", [])
+    if not isinstance(denials, list):
+        raise MemberError("称呼纠错应为列表")
+    for row in denials:
+        if (not isinstance(row, dict) or not isinstance(row.get("wxid"), str)
+                or not row["wxid"].startswith("wxid_") or not isinstance(row.get("person_key"), str)
+                or not row["person_key"].startswith("person:") or type(row.get("message_id")) is not int
+                or row["message_id"] <= 0 or not isinstance(row.get("aliases"), list) or not row["aliases"]):
+            raise MemberError("称呼纠错缺少已确认的人物、群消息编号或称呼")
+        for alias in row["aliases"]:
+            name_key(alias)
+        try:
+            row["effective_on"] = date.fromisoformat(row["effective_on"]).isoformat()
+        except (KeyError, TypeError, ValueError) as error:
+            raise MemberError("称呼纠错需要有效日期") from error
     return data
 
 
@@ -91,27 +108,63 @@ def _resolve_removals(knowledge, room, pending):
     return targets
 
 
-def _remove_aliases(knowledge, db, room, targets):
+def _remove_aliases(knowledge, room, targets):
     for entity, aliases in targets.values():
-        current = db.execute("SELECT aliases FROM knowledge_entities WHERE id=?", (entity["id"],)).fetchone()
-        retained = sorted(set(parse_aliases(current["aliases"])) - aliases)
-        db.execute("UPDATE knowledge_entities SET aliases=?,aliases_manual=1 WHERE id=?",
-                   (json.dumps(retained, ensure_ascii=False), entity["id"]))
-        db.executemany("INSERT OR IGNORE INTO knowledge_alias_blocks VALUES(?,?,?,?)",
-                       [(knowledge.account, room, entity["id"], alias) for alias in sorted(aliases)])
-        knowledge.entity_audit(room, entity["id"], "local-upgrade", "remove-aliases", entity, retained)
+        knowledge.block_person_aliases(room, entity["id"], aliases)
+
+
+def _apply_nickname_denials(knowledge, data):
+    room = data["room"]
+    pending = 0
+    with knowledge.lock:
+        db = knowledge.connection()
+        ready = []
+        for row in data.get("nickname_denials", []):
+            people = db.execute("""SELECT * FROM knowledge_entities WHERE account=? AND room=?
+                AND (wxid=? OR (entity_key=? AND wxid IS NULL))""",
+                                (knowledge.account, room, row["wxid"], row["person_key"])).fetchall()
+            if len(people) != 1 or name_key(people[0]["name"]) in {name_key(alias) for alias in row["aliases"]}:
+                pending += 1
+                continue
+            ready.append((row, people[0]))
+        if any({name_key(alias) for alias in row["aliases"]} - knowledge.blocked_aliases(entity["id"])
+               for row, entity in ready):
+            backup_database(db, knowledge.members.path, "before-nickname-fix")
+        with knowledge.members.transaction():
+            for row, entity in ready:
+                message = db.execute("""SELECT text FROM messages WHERE account=? AND room=? AND id=?
+                    AND sender_id=? AND bot_generated=0 AND context_kind<>'forwarded'""",
+                                     (knowledge.account, room, row["message_id"], row["wxid"])).fetchone()
+                exact = max((name_key(alias) for alias in row["aliases"]
+                             if message and name_key(alias) in message["text"].casefold()), key=len, default="")
+                for alias in row["aliases"]:
+                    object_key = name_key(alias)
+                    from_speaker = object_key == exact
+                    source = {"消息编号": row["message_id"], "类型": "本人" if from_speaker else "维护者确认",
+                              "正文": message["text"] if from_speaker else "由维护者确认停用这个称呼。"}
+                    statement = (f"{entity['name']}本人不接受‘{alias}’这个称呼。" if from_speaker
+                                 else f"本群已确认停用‘{alias}’作为{entity['name']}的称呼。")
+                    fields = dict(scope="本群", subject_key="member:" + row["wxid"], subject=entity["name"],
+                                  relation=NICKNAME_DENIAL, object_key=object_key, kind="状态", statement=statement,
+                                  names=(entity["name"],), phrases=(f"{alias}是谁",), effective_on=row["effective_on"],
+                                  observed_on=row["effective_on"], source=source)
+                    knowledge.confirm_nickname_denial(room, entity, fields, row["message_id"])
+    return pending
 
 
 def apply_upgrade(knowledge, path, *, seed_path=None):
     data = read_upgrade(knowledge, path)
     changed, pending = _apply_upgrade(knowledge, data)
+    denied_pending = _apply_nickname_denials(knowledge, data) if data.get("nickname_denials") else 0
     if seed_path is not None:
         knowledge.import_seed(seed_path)
         if pending:
             repaired, pending = _apply_upgrade(knowledge, data)
             changed = changed or repaired
-    if pending:
-        logger.warning("资料修订 %s 仍有 %d 个人物的别名归属待确认", data["id"], pending)
+        if denied_pending:
+            denied_pending = _apply_nickname_denials(knowledge, data)
+    if pending or denied_pending:
+        logger.warning("资料修订 %s 仍有称呼归属待确认（别名 %d，否认 %d）", data["id"], pending, denied_pending)
     return changed
 
 
@@ -143,20 +196,21 @@ def _apply_upgrade(knowledge, data):
         if targets or apply_payload:
             backup_database(db, knowledge.members.path, "before-profile-fix")
         with db:
-            _remove_aliases(knowledge, db, room, targets)
+            _remove_aliases(knowledge, room, targets)
+            affected = {entity["id"] for entity, _ in targets.values()}
             resolved.update(targets)
             if apply_payload:
-                blocked_by_id = {}
-                for entity, aliases in targets.values():
-                    blocked_by_id.setdefault(entity["id"], set()).update(aliases)
-                _apply_profiles(knowledge, db, room, profiles, blocked_by_id)
+                _apply_profiles(knowledge, db, room, profiles)
                 if profiles and pending.keys() - resolved:
                     new_targets = _resolve_removals(knowledge, room,
                                                     {person: aliases for person, aliases in pending.items()
                                                      if person not in resolved})
-                    _remove_aliases(knowledge, db, room, new_targets)
+                    _remove_aliases(knowledge, room, new_targets)
+                    affected.update(entity["id"] for entity, _ in new_targets.values())
                     resolved.update(new_targets)
                 _apply_memories(knowledge, db, room, upgrade_id, profiles, moves)
+            for entity_id in affected:
+                knowledge.suppress_nickname_memories(entity_id, "local-upgrade")
             pending_count = len(removed.keys() - resolved)
             if removed:
                 db.execute("""INSERT INTO upgrade_alias_progress VALUES(?,?,?)
@@ -169,14 +223,14 @@ def _apply_upgrade(knowledge, data):
         return apply_payload or bool(targets), pending_count
 
 
-def _apply_profiles(knowledge, db, room, profiles, blocked_by_id):
+def _apply_profiles(knowledge, db, room, profiles):
     for profile in profiles:
         key = "person:" + name_key(profile["name"])
         aliases = {name_key(a) for a in profile.get("aliases", [])}
         existing = db.execute("SELECT id FROM knowledge_entities WHERE account=? AND room=? AND entity_key=?",
                               (knowledge.account, room, key)).fetchone()
         if existing:
-            aliases.difference_update(blocked_by_id.get(existing["id"], ()))
+            aliases.difference_update(knowledge.blocked_aliases(existing["id"]))
         knowledge.assert_person_names(room, profile["name"], aliases, existing["id"] if existing else None)
         db.execute("""INSERT INTO knowledge_entities(account,room,entity_key,name,aliases,pinned,aliases_manual)
             VALUES(?,?,?,?,?,1,1) ON CONFLICT(account,room,entity_key) DO UPDATE SET
@@ -193,6 +247,8 @@ def _apply_memories(knowledge, db, room, upgrade_id, profiles, moves):
             if not item:
                 continue
             content = item["content"].replace(source["name"], target["name"])
+            if knowledge.blocked_nickname_in(target["id"], content):
+                raise MemberError("迁移目标仍有这项称呼纠错，请先核对资料归属")
             db.execute("UPDATE knowledge_items SET entity_id=?,epoch=?,content=?,manual=1,revision=revision+1,updated_at=? WHERE id=?",
                        (target["id"], target["epoch"], content, knowledge.now(), item["id"]))
             knowledge.entity_audit(room, target["id"], "local-upgrade", "move-memory", dict(item),
@@ -200,6 +256,8 @@ def _apply_memories(knowledge, db, room, upgrade_id, profiles, moves):
     for profile in profiles:
         entity = knowledge.find_person(room, profile["name"])
         for memory in profile.get("memories", []):
+            if knowledge.blocked_nickname_in(entity["id"], memory["content"]):
+                continue
             old = db.execute("SELECT * FROM knowledge_items WHERE entity_id=? AND epoch=? AND slot=?",
                              (entity["id"], entity["epoch"], memory["key"])).fetchone()
             db.execute("""INSERT INTO knowledge_items(account,room,entity_id,slot,kind,content,tags,manual,updated_at,epoch)

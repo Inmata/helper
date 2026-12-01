@@ -24,10 +24,16 @@ def _load_knowledge_data(knowledge, directory, upgrade, seed):
     seed_path = directory / seed if seed else None
     if seed_path is not None and not seed_path.is_file():
         seed_path = None
+    revisions = knowledge.corrections.nickname_revisions()
+    pending = knowledge.replay_nickname_revisions(revisions) if revisions else 0
     if upgrade:
         apply_upgrade(knowledge, directory / upgrade, seed_path=seed_path)
     elif seed_path is not None:
         knowledge.import_seed(seed_path)
+    if pending and seed_path is not None:
+        pending = knowledge.replay_nickname_revisions(revisions)
+    if pending:
+        logger.warning("仍有 %d 项称呼纠错等待确认对应档案", pending)
 
 
 def open_knowledge(config, directory, *, display_timezone=None, seed=True):

@@ -393,6 +393,48 @@ class DailySummaryTests(unittest.TestCase):
             self.assertTrue(all(unit["speaker"] == ("P2" if index == 2 else "P1") for unit in parts))
         self.assertTrue(any(call["task"] == "合并为最终总结" for call in self.calls))
 
+    def test_forwarded_fragments_keep_original_authors_and_repeated_apologies_stay_quotes(self):
+        copied = "最近备考压力很大，戾气比较重，不好意思影响到大家了"
+        revised = "最近罐头附身，戾气比较重，不好意思影响到大家了"
+        genuine = "对不起，我刚才弄丢了你的钥匙，我正在补配一把。"
+        card = "[合并转发] 外群聊天\n11-29 20:01 外群甲：" + "闲聊" * 1600 + "\n11-29 20:02 外群乙：" + copied
+        self.store.record(self.message(card, data={"context_kind": "forwarded"}))
+        for index in range(30):
+            self.store.record(self.message(f"第{index}条消息，继续讨论周末的活动安排。" * 8))
+        self.store.record(self.message(copied, sender=OTHER))
+        self.store.record(self.message(revised, sender=OTHER))
+        self.store.record(self.message(genuine))
+        snapshot = self.store.recent_snapshot(ROOM, limit=50)
+
+        def model(system, user):
+            call = json.loads(user)
+            self.calls.append(call)
+            if call["task"] == "选择转发资料":
+                return {"选用": [unit["evidence"] for unit in call["data"] if unit["author_original"] == "外群乙"]}
+            return {"summary": "群友讨论了周末的活动。"}
+
+        result = ChatSummarizer(Mock(complete_json=model), chunk_chars=4000).summarize(
+            snapshot, conversation_rows(snapshot), current=lambda: True)
+        cards = [u for call in self.calls if call["task"] == "选择转发资料" for u in call["data"]]
+        self.assertGreater(len({u["part"] for u in cards if u["author_original"] == "外群甲"}), 1)
+        self.assertTrue(all(unit["kind"] == "forwarded" and "speaker" not in unit for unit in cards))
+        self.assertEqual({u["source_line"] for u in cards if copied in u["text"]}, {3})
+        self.assertTrue(all(copied not in u.get("text", "") and revised not in u.get("text", "")
+                            for call in self.calls if call["task"] != "选择转发资料" for u in call["data"]))
+        self.assertIn("复读并改写了转发材料里的道歉措辞", result)
+        self.assertIn("原署名「外群乙」", result)
+        self.assertIn(genuine, result)
+
+    def test_saved_text_quotes_keep_the_verified_parent_message_id(self):
+        original = self.message("先核对活动的时间", sequence=100, data={"native_message_id":"10001"})
+        reply = self.message("我来核对", sequence=101, data={"native_message_id":"10002", "quote":{"svrid":"10001"}})
+        self.store.record(original)
+        self.store.record(reply)
+        snapshot = self.store.recent_snapshot(ROOM, limit=10)
+        ChatSummarizer(self.ctx.llm).summarize(snapshot, snapshot.messages, current=lambda: True)
+        first, second = self.calls[-1]["data"]
+        self.assertEqual(second["reply_to"], first["message_id"])
+
     def test_group_llm_error_preserves_all_people_records(self):
         self.store.record(self.message("测试成员今天的话"))
         self.store.record(self.message("别人今天的话", sender=OTHER))
@@ -419,6 +461,7 @@ class DailySummaryTests(unittest.TestCase):
         app.members.close()
         app.members = Mock()
         app.knowledge = Mock()
+        app.knowledge.corrections.nickname_revisions.return_value = []
         app.room_state = Mock()
         app._connect = Mock()
         app.run(seconds=0.65)

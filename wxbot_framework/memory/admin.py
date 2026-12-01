@@ -3,10 +3,27 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
+import unicodedata
 
 from ..authorization import editor_label
 from ..conversation.members import MemberError, name_key, parse_aliases
+
+
+def _nickname_text(text):
+    return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
+
+
+def _assigns_nickname(text, alias):
+    if text == alias:
+        return True
+    value = re.escape(alias)
+    before = r"(?<!不是)(?<!不叫)(?<!别叫)(?:就是|是|叫作|叫做|称为|称作|昵称|外号|绰号|别名|叫)(?:他|她|我)?"
+    assigned = re.search(before + value, text)
+    if assigned and text[max(0, assigned.start() - 1):assigned.start()] not in ("不", "别"):
+        return True
+    return bool(re.search(value + r"是.{0,26}(?:外号|称号|绰号|昵称|别称)", text))
 
 
 class KnowledgeAdminMixin:
@@ -41,12 +58,63 @@ class KnowledgeAdminMixin:
         except MemberError:
             return self.find_entity(room, value)
 
-    def entity_audit(self, room, entity_id, editor, action, previous, replacement):
+    def entity_audit(self, room, entity_id, editor, action, previous, replacement, *, invalidate=True):
         self.connection().execute("""INSERT INTO knowledge_entity_edits
             (account,room,entity_id,editor,action,previous,replacement,edited_at) VALUES(?,?,?,?,?,?,?,?)""",
             (self.account, room, entity_id, editor_label(editor), action,
              json.dumps(previous, ensure_ascii=False), json.dumps(replacement, ensure_ascii=False), self.now()))
-        self.invalidate(room)
+        if invalidate:
+            self.invalidate(room)
+
+    def blocked_aliases(self, entity_id):
+        return {row[0] for row in self.connection().execute(
+            "SELECT alias FROM knowledge_alias_blocks WHERE entity_id=?", (entity_id,))}
+
+    def blocked_nickname_in(self, entity_id, content):
+        aliases = self.blocked_aliases(entity_id)
+        if not aliases:
+            return False
+        text = _nickname_text(content)
+        return any(_assigns_nickname(text, token) for alias in aliases if (token := _nickname_text(alias)))
+
+    def prune_member_aliases(self, room, entity):
+        self.connection().execute("""DELETE FROM aliases AS a WHERE a.account=? AND a.room=?
+            AND a.alias IN (SELECT alias FROM knowledge_alias_blocks WHERE entity_id=?)
+            AND (a.person_key=? OR a.person_key IN (SELECT person_key FROM people
+                WHERE account=a.account AND room=a.room AND wxid=?))""",
+            (self.account, room, entity["id"], entity["entity_key"], entity["wxid"]))
+
+    def block_person_aliases(self, room, entity_id, aliases, *, editor="local-upgrade", invalidate=True):
+        db = self.connection()
+        previous = dict(db.execute("SELECT * FROM knowledge_entities WHERE id=?", (entity_id,)).fetchone())
+        old = set(parse_aliases(previous["aliases"]))
+        retained = sorted(old - aliases)
+        added = aliases - self.blocked_aliases(entity_id)
+        db.executemany("INSERT OR IGNORE INTO knowledge_alias_blocks VALUES(?,?,?,?)",
+                       [(self.account, room, entity_id, alias) for alias in sorted(added)])
+        self.prune_member_aliases(room, previous)
+        if old.intersection(aliases) or added:
+            db.execute("UPDATE knowledge_entities SET aliases=?,aliases_manual=1 WHERE id=?",
+                       (json.dumps(retained, ensure_ascii=False), entity_id))
+            self.entity_audit(room, entity_id, editor, "remove-aliases", previous, retained, invalidate=invalidate)
+
+    def suppress_nickname_memories(self, entity_id, editor):
+        db = self.connection()
+        items = db.execute("SELECT id,content FROM knowledge_items WHERE entity_id=? AND status IN ('active','candidate')",
+                           (entity_id,)).fetchall()
+        for item in items:
+            if not self.blocked_nickname_in(entity_id, item["content"]):
+                continue
+            db.execute("UPDATE knowledge_items SET status='forgotten',manual=1,revision=revision+1,updated_at=? WHERE id=?",
+                       (self.now(), item["id"]))
+            db.execute("""INSERT INTO knowledge_edits(item_id,editor,action,previous,replacement,edited_at)
+                VALUES(?,?,?,?,?,?)""", (item["id"], editor, "denied-nickname", item["content"], "", self.now()))
+
+    def transfer_alias_blocks(self, source, target):
+        db = self.connection()
+        db.execute("""INSERT OR IGNORE INTO knowledge_alias_blocks
+            SELECT account,room,?,alias FROM knowledge_alias_blocks WHERE entity_id=?""", (target, source))
+        db.execute("DELETE FROM knowledge_alias_blocks WHERE entity_id=?", (source,))
 
     def sync_person_member(self, room, entity_id, *, previous_key=None, previous_wxid=None):
         db = self.connection()
@@ -85,7 +153,7 @@ class KnowledgeAdminMixin:
             db.execute("""INSERT INTO people(account,room,person_key,name,display_name,wxid,self_named)
                 VALUES(?,?,?,?,?,?,0)""",
                 (self.account, room, person_key, entity["name"], entity["name"], entity["wxid"]))
-            for alias in sorted(all_aliases):
+            for alias in sorted(all_aliases - self.blocked_aliases(entity_id)):
                 db.execute("INSERT OR REPLACE INTO aliases(account,room,alias,person_key) VALUES(?,?,?,?)",
                            (self.account, room, alias, person_key))
 
@@ -110,6 +178,8 @@ class KnowledgeAdminMixin:
                     db.execute("INSERT OR IGNORE INTO knowledge_alias_blocks VALUES(?,?,?,?)",
                                (self.account, room, entity["id"], alias))
                 else:
+                    if entity["wxid"] and self.corrections.denies_nickname(room, "member:" + entity["wxid"], alias):
+                        raise MemberError("本人仍有有效的称呼纠错，请先按证据停用纠错")
                     aliases.add(alias)
                     db.execute("DELETE FROM knowledge_alias_blocks WHERE entity_id=? AND alias=?", (entity["id"], alias))
             aliases.discard(name_key(entity["name"]))
@@ -120,6 +190,8 @@ class KnowledgeAdminMixin:
             db.execute("UPDATE knowledge_entities SET name=?,entity_key=?,aliases=?,wxid=?,aliases_manual=1 WHERE id=?",
                        (entity["name"], entity["entity_key"], entity["aliases"], entity["wxid"], entity["id"]))
             self.sync_person_member(room, entity["id"], previous_key=before["entity_key"], previous_wxid=before["wxid"])
+            if remove:
+                self.suppress_nickname_memories(entity["id"], editor_label(editor))
             self.entity_audit(room, entity["id"], editor, "identity", before, entity)
             return entity
 
@@ -154,6 +226,8 @@ class KnowledgeAdminMixin:
             raise MemberError("未知知识类别")
         with self.lock, self.connection() as db:
             entity = self.admin_entity(room, value)
+            if self.blocked_nickname_in(entity["id"], content):
+                raise MemberError("这条记忆包含已纠正的称呼，请先核对称呼归属")
             if db.execute("SELECT 1 FROM knowledge_items WHERE entity_id=? AND epoch=? AND slot=?",
                           (entity["id"], entity["epoch"], slot)).fetchone():
                 raise MemberError("当前已有这个主题，请用记忆修改命令")
@@ -175,6 +249,8 @@ class KnowledgeAdminMixin:
             target = self.admin_entity(room, value)
             if item["epoch"] != source["epoch"]:
                 raise MemberError("清空前的条目请先恢复，再移动")
+            if self.blocked_nickname_in(target["id"], item["content"]):
+                raise MemberError("这条记忆包含目标人物已纠正的称呼")
             if db.execute("SELECT 1 FROM knowledge_items WHERE entity_id=? AND epoch=? AND slot=? AND id<>?",
                           (target["id"], target["epoch"], item["slot"], item_id)).fetchone():
                 raise MemberError("目标人物已有同主题条目，请先分别核对")
@@ -327,11 +403,14 @@ class KnowledgeAdminMixin:
             db.execute("DELETE FROM member_styles WHERE entity_id=?", (left["id"],))
             aliases = sorted(set(parse_aliases(right["aliases"])) | set(parse_aliases(left["aliases"])) |
                              {name_key(left["name"])} - {name_key(right["name"])})
+            self.transfer_alias_blocks(left["id"], right["id"])
+            aliases = sorted(set(aliases) - self.blocked_aliases(right["id"]))
             wxid = right["wxid"] or left["wxid"]
             db.execute("UPDATE knowledge_entities SET aliases=?,wxid=?,pinned=1 WHERE id=?",
                        (json.dumps(aliases, ensure_ascii=False), wxid, right["id"]))
             db.execute("DELETE FROM knowledge_entities WHERE id=?", (left["id"],))
             merged = dict(db.execute("SELECT * FROM knowledge_entities WHERE id=?", (right["id"],)).fetchone())
             self.sync_person_member(room, right["id"])
+            self.suppress_nickname_memories(right["id"], editor_label(editor))
             self.entity_audit(room, right["id"], editor, "merge-person", left, merged)
             return merged, moved

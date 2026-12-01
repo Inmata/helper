@@ -1,5 +1,26 @@
 """把微信合并转发的内嵌文字整理成一条有原作者标注的聊天资料。"""
 import xml.etree.ElementTree as ET
+import re
+
+_ENTRY = re.compile(r"^(?:(?P<time>\d{2,4}-\d{1,2}(?:-\d{1,2})?\s+\d{1,2}:\d{2}(?::\d{2})?)\s+)?"
+                    r"(?P<author>[^：\n]{1,80})：(?P<text>.+)$")
+
+
+def forwarded_entries(text):
+    """恢复保存的卡片行；原库截断处没有完整署名时只提供资料正文。"""
+    truncated = False
+    for number, line in enumerate(text.splitlines(), 1):
+        if line.startswith("[合并转发]"):
+            continue
+        if line == "（中间部分省略）":
+            truncated = True
+            continue
+        entry = _ENTRY.fullmatch(line)
+        if entry and (not truncated or entry["time"]):
+            yield number, entry["author"], entry["time"] or "", entry["text"]
+        elif line:
+            yield number, "", "", line
+        truncated = False
 
 
 def forwarded_text(source):

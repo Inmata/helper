@@ -13,7 +13,7 @@ from ..conversation.members import MemberError, name_key, parse_aliases, parse_j
 from ..storage.migrations import initialize_database
 from ..timeutil import iso_utc
 from .admin import KnowledgeAdminMixin
-from .corrections import VerifiedCorrections
+from .corrections import NICKNAME_DENIAL, VerifiedCorrections
 from .learning import LearningBatch
 
 KINDS = frozenset({"人工确认", "本人陈述", "他人提及", "群内玩笑", "存在争议", "语言习惯"})
@@ -97,6 +97,11 @@ class KnowledgeStore(KnowledgeAdminMixin):
         with self.lock:
             initialize_database(self.members.connection(), self.members.path)
             self._heal_json_columns()
+            with self.members.transaction() as db:
+                for entity in db.execute("""SELECT e.* FROM knowledge_entities e WHERE e.account=? AND EXISTS
+                    (SELECT 1 FROM knowledge_alias_blocks b WHERE b.entity_id=e.id)""", (self.account,)).fetchall():
+                    self.block_person_aliases(entity["room"], entity["id"], self.blocked_aliases(entity["id"]))
+                    self.suppress_nickname_memories(entity["id"], "local-upgrade")
         if seed_file and Path(seed_file).is_file():
             self.import_seed(seed_file)
 
@@ -150,9 +155,7 @@ class KnowledgeStore(KnowledgeAdminMixin):
             if existing and existing["aliases_manual"]:
                 clean = parse_aliases(existing["aliases"])
             if existing:
-                blocked = {r[0] for r in db.execute("SELECT alias FROM knowledge_alias_blocks WHERE entity_id=?",
-                                                    (existing["id"],))}
-                clean = [alias for alias in clean if alias not in blocked]
+                clean = [alias for alias in clean if alias not in self.blocked_aliases(existing["id"])]
             self.assert_person_names(room, name, clean, existing["id"] if existing else None)
             db.execute("""INSERT OR IGNORE INTO knowledge_entities
                 (account,room,entity_key,name,aliases,pinned,status) VALUES(?,?,?,?,?,?,'active')""",
@@ -192,7 +195,7 @@ class KnowledgeStore(KnowledgeAdminMixin):
         """给其他成员的姓名查询使用：返回可核对的身份信息。"""
         wxid = entity["wxid"]
         return {"name": entity["name"], "aliases": parse_aliases(entity["aliases"]), "bound": bool(wxid),
-                "wechat_name": self.members.wechat_name(wxid) if wxid else None}
+                "wechat_name": self.members.safe_wechat_name(wxid, room) if wxid else None}
 
     def lookup_people(self, room, text, *, limit=3):
         """从当前提问里找出被提到的已建档人物，供其他成员按姓名查询身份。"""
@@ -391,9 +394,14 @@ class KnowledgeStore(KnowledgeAdminMixin):
                     db.execute("UPDATE OR IGNORE knowledge_mentions SET entity_id=? WHERE entity_id=?", (target["id"], old["id"]))
                     db.execute("DELETE FROM knowledge_mentions WHERE entity_id=?", (old["id"],))
                     db.execute("UPDATE OR REPLACE member_styles SET entity_id=? WHERE entity_id=?", (target["id"], old["id"]))
+                    self.transfer_alias_blocks(old["id"], target["id"])
                     db.execute("DELETE FROM knowledge_entities WHERE id=?", (old["id"],))
                 db.execute("UPDATE knowledge_entities SET wxid=?,pinned=1 WHERE id=?", (wxid, target["id"]))
+                denied = {fact.object_key for fact in self.corrections.list(room) if fact.relation == NICKNAME_DENIAL
+                          and fact.subject_key == "member:" + wxid and fact.object_key and fact.status == "active"}
+                self.block_person_aliases(room, target["id"], denied | self.blocked_aliases(target["id"]))
                 self.sync_person_member(room, target["id"], previous_wxid=previous_target_wxid)
+                self.suppress_nickname_memories(target["id"], editor_label(editor))
                 self.entity_audit(room, target["id"], editor, "link", target, {"wxid": wxid, "member_entity": old["id"]})
             return self.member_entity(room, wxid)
 
@@ -401,7 +409,7 @@ class KnowledgeStore(KnowledgeAdminMixin):
         self._room(room)
         with self.lock:
             entity = self.member_entity(room, wxid)
-            wechat = self.members.wechat_name(wxid)
+            wechat = self.members.safe_wechat_name(wxid, room)
             if entity["entity_key"].startswith("person:"):
                 return {
                     "bound": True,
@@ -438,6 +446,8 @@ class KnowledgeStore(KnowledgeAdminMixin):
         if origin and origin.startswith("seed:") and entity["epoch"]:
             return None
         if sources and any(source["id"] <= entity["learning_floor"] for source in sources):
+            return None
+        if self.blocked_nickname_in(entity_id, content):
             return None
         old = db.execute("SELECT * FROM knowledge_items WHERE account=? AND room=? AND entity_id=? AND epoch=? AND slot=?",
                          (self.account, room, entity_id, entity["epoch"], slot)).fetchone()
@@ -545,6 +555,45 @@ class KnowledgeStore(KnowledgeAdminMixin):
     def cursor(self, room):
         self._room(room)
         return self.learning.cursor(room)
+
+    def confirm_nickname_denial(self, room, entity, fields, correction_id, *, persist=False):
+        alias = fields["object_key"]
+        if alias == name_key(entity["name"]):
+            raise MemberError("请先确认人物的正式称呼，再停用此前的主名")
+        with self.members.transaction():
+            number = self.corrections.record(room, fields, correction_id)
+            if number is not None and self.corrections.denies_nickname(room, fields["subject_key"], alias):
+                if persist:
+                    self.corrections.append_nickname_revision(room, fields, correction_id, person_key=entity["entity_key"])
+                self.block_person_aliases(room, entity["id"], {alias}, editor="nickname-correction", invalidate=False)
+                self.suppress_nickname_memories(entity["id"], "nickname-correction")
+            return number
+
+    def replay_nickname_revisions(self, revisions):
+        pending = 0
+        with self.members.transaction() as db:
+            subjects = {}
+            for row in revisions:
+                room, fields = row["room"], row["fields"]
+                if row["account"] != self.account or room not in self.members.groups:
+                    continue
+                number = self.corrections.record(room, fields, row["correction_id"])
+                if row["revoke"] and number is not None:
+                    self.corrections.revoke(room, number, persist=False)
+                if row["person_key"]:
+                    subjects[(room, fields["subject_key"], fields["object_key"])] = row["person_key"]
+            for (room, subject, alias), person_key in subjects.items():
+                if not self.corrections.denies_nickname(room, subject, alias):
+                    continue
+                people = db.execute("""SELECT * FROM knowledge_entities WHERE account=? AND room=?
+                    AND (wxid=? OR (entity_key=? AND wxid IS NULL))""",
+                                    (self.account, room, subject.removeprefix("member:"), person_key)).fetchall()
+                if len(people) != 1 or alias == name_key(people[0]["name"]):
+                    pending += 1
+                    continue
+                self.block_person_aliases(room, people[0]["id"], {alias})
+                self.suppress_nickname_memories(people[0]["id"], "nickname-correction")
+        return pending
 
     def batch(self, room, limit=50):
         """按游标取下一批原文；实现在 ``memory.learning``。"""
@@ -671,6 +720,8 @@ class KnowledgeStore(KnowledgeAdminMixin):
             if row["epoch"] != current:
                 raise MemberError("这是清空前的历史条目，请先使用记忆恢复命令")
             replacement = row["content"] if forget else sanitized(content)
+            if not forget and self.blocked_nickname_in(row["entity_id"], replacement):
+                raise MemberError("这条记忆包含已纠正的称呼，请先核对称呼归属")
             db.execute("""UPDATE knowledge_items SET content=?,status=?,manual=1,revision=revision+1,
                 kind=CASE WHEN ? OR kind IN ('群内玩笑','语言习惯') THEN kind ELSE '人工确认' END,updated_at=? WHERE id=?""",
                 (replacement, "forgotten" if forget else "active", int(forget), self.now(), item_id))

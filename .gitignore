@@ -1,6 +1,7 @@
 # Local account, group and model settings
 /bot_config.json
 /members_config.json
+*.nickname-corrections.jsonl
 /llm_config.json
 .env
 .env.*

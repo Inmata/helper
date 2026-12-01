@@ -608,6 +608,70 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse(apply_upgrade(k, path))
         self.assertEqual(k.find_person(ROOM, "旧别名")["id"], entity["id"])
 
+    def test_verified_nickname_denial_cleans_directory_memory_and_restored_seed(self):
+        k = self.kb()
+        entity = k.entity(ROOM, "示例甲", aliases=["错误外号", "保留别名"], pinned=True)
+        source = self.record("我不是错误外号", sender=OTHER)
+        k.link(ROOM, OTHER, "示例甲", OWNER)
+        memory = k.add_memory(ROOM, entity["id"], "过去称呼", "群内玩笑", "示例甲就是错误外号", OWNER)
+        other_group = k.entity(OTHER_ROOM, "示例乙", aliases=["错误外号"], pinned=True)
+        path = self.root / "upgrade.json"
+        path.write_text(json.dumps({"id": "nickname-denial", "account": ROBOT, "room": ROOM,
+                                    "nickname_denials": [{"wxid": OTHER, "person_key": "person:示例甲",
+                                                          "message_id": source, "aliases": ["错误外号"],
+                                                          "effective_on": "2026-10-10"}]}), encoding="utf-8")
+        seed = self.root / "seed.json"
+        seed.write_text(json.dumps({"groups": {ROOM: [{"name": "示例甲", "aliases": ["错误外号"],
+                                    "memories": [{"key": "另一个槽位", "content": "叫他错 误 外 号"}]}]}}), encoding="utf-8")
+        for _ in range(2):
+            apply_upgrade(k, path, seed_path=seed)
+            with self.assertRaises(MemberError):
+                self.store.recent_snapshot(ROOM, name="错误外号")
+            self.assertEqual(self.store.resolve("保留别名", ROOM).wxid, OTHER)
+            self.assertEqual(k.find_person(OTHER_ROOM, "错误外号")["id"], other_group["id"])
+            self.assertEqual(k.admin_item(ROOM, memory)["status"], "forgotten")
+            self.assertEqual(k.search(ROOM, "错误外号"), [])
+            self.assertNotIn("错误外号", k.profile_candidates(ROOM)[0]["aliases"])
+            with k.connection():
+                self.assertIsNone(k.put(ROOM, entity["id"], "新的主题", "他人提及", "适合叫错误外号"))
+            saved, = k.corrections.list(ROOM)
+            self.assertEqual(saved.source["消息编号"], source)
+        self.assertEqual(self.store.recent_rows(ROOM, limit=1)[0]["id"], source)
+
+    def test_removed_alias_in_ordinary_description_does_not_retire_confirmed_name(self):
+        k = self.kb()
+        entity = k.entity(ROOM, "示例助手", aliases=["机器人本人"], pinned=True)
+        item = k.add_memory(ROOM, entity["id"], "档案姓名", "人工确认",
+                            "本群机器人本人的档案姓名是「示例助手」。", OWNER)
+        k.change_identity(ROOM, entity["id"], OWNER, alias="机器人本人", remove=True)
+        self.assertIsNone(k.resolve_person(ROOM, "机器人本人"))
+        self.assertEqual(k.admin_item(ROOM, item)["status"], "active")
+
+    def test_restore_new_database_replays_verified_nickname_journal_before_serving(self):
+        k = self.kb()
+        entity = k.entity(ROOM, "示例甲", aliases=["错误外号"], pinned=True)
+        k.link(ROOM, OTHER, "示例甲", OWNER)
+        source = self.record("别叫我错误外号", sender=OTHER)
+        k.confirm_nickname_denial(ROOM, k.find_person(ROOM, "示例甲"),
+            dict(scope="本群", subject_key="member:" + OTHER, subject="示例甲", relation="不接受的称呼",
+                 object_key="错误外号", kind="状态", statement="示例甲不接受错误外号", names=("示例甲",), phrases=(),
+                 effective_on="2026-10-10", observed_on="2026-10-10", source={"消息编号": source, "正文": "别叫我错误外号"}),
+            source, persist=True)
+        self.assertIn("错误外号", k.blocked_aliases(entity["id"]))
+        config = json.loads(self.path.read_text(encoding="utf-8"))
+        self.path.write_text(json.dumps({**config,"database_file":"restored.sqlite3"}), encoding="utf-8")
+        seed = self.root / "old-seed.json"
+        seed.write_text(json.dumps({"groups": {ROOM: [{"name": "示例甲", "aliases": ["错误外号"],
+                                    "memories": [{"key": "外号", "content": "示例甲就是错误外号"}]}]}}), encoding="utf-8")
+        members, restored = open_knowledge({"wechat_account": ROBOT, "members_config_file": self.path.name,
+                                            "memory": {"seed_file": seed.name}}, self.root)
+        try:
+            self.assertIsNone(restored.resolve_person(ROOM, "错误外号"))
+            self.assertEqual(restored.search(ROOM, "错误外号"), [])
+            self.assertEqual(restored.corrections.list(ROOM)[0].source["消息编号"], source)
+        finally:
+            members.close()
+
     def test_failed_upgrade_rolls_back_identity_changes(self):
         k = self.kb()
         entity = k.entity(ROOM, "示例甲", aliases=["旧别名"], pinned=True)

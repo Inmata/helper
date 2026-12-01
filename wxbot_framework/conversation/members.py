@@ -270,6 +270,8 @@ class MemberStore:
                         display_name=CASE WHEN people.self_named=0 THEN excluded.display_name ELSE people.display_name END,
                         wxid=COALESCE(people.wxid,excluded.wxid)""", (self.account, room, key, name, display, wxid))
                 for alias in aliases:
+                    if self.nickname_blocked(room, alias, wxid=wxid, person_key=key, db=db):
+                        continue
                     old = db.execute("SELECT person_key FROM aliases WHERE account=? AND room=? AND alias=?",
                                      (self.account, room, alias)).fetchone()
                     if old and old["person_key"] != key:
@@ -598,7 +600,8 @@ class MemberStore:
         raw = self.wechat_name(wxid)
         if not raw:
             return None
-        if room is not None and self.is_impersonating_name(wxid, room, raw):
+        if room is not None and (self.nickname_blocked(room, name_key(raw), wxid=wxid)
+                                 or self.is_impersonating_name(wxid, room, raw)):
             return None
         return raw
 
@@ -684,7 +687,8 @@ class MemberStore:
                 validate_mentions(room, [clean])
                 return clean
             key = name_key(clean)
-            by_wechat = [entry for entry in directory if entry["wechat_name"] and name_key(entry["wechat_name"]) == key]
+            by_wechat = [entry for entry in directory if entry["wechat_name"] and name_key(entry["wechat_name"]) == key
+                         and not self.nickname_blocked(room, key, wxid=entry["wxid"])]
             if len(by_wechat) == 1:
                 return by_wechat[0]["wxid"]
             if len(by_wechat) > 1:
@@ -711,7 +715,8 @@ class MemberStore:
             if room is not None:
                 query += " AND m.room=?"
                 parameters.append(room)
-            names = self.connection().execute(query, parameters).fetchall()
+            names = [row for row in self.connection().execute(query, parameters)
+                     if not self.nickname_blocked(row["room"], parameters[1], wxid=row["wxid"])]
             if len(names) > 1:
                 raise MemberError(f"微信名 {name} 对应多个成员或群，请用本群绑定称呼查询")
             if not names:
@@ -731,6 +736,20 @@ class MemberStore:
     def resolve(self, name, room=None):
         with self.database.lock:
             return self._member(self._row(name, room))
+
+    def nickname_blocked(self, room, alias, *, wxid=None, person_key=None, db=None):
+        if not wxid and not person_key:
+            return False
+        db = db if db is not None else self.connection()
+        scope = self.account, room, alias
+        if not db.execute("SELECT 1 FROM knowledge_alias_blocks WHERE account=? AND room=? AND alias=?",
+                          scope).fetchone():
+            return False
+        # 仅查这个群里的目标人物，别名可以另有经确认的归属。
+        return db.execute("""SELECT 1 FROM knowledge_alias_blocks b
+            JOIN knowledge_entities e ON e.id=b.entity_id
+            WHERE b.account=? AND b.room=? AND b.alias=? AND (e.wxid=? OR e.entity_key=?)""",
+            (*scope, wxid, person_key)).fetchone() is not None
 
     def list_members(self, room=None):
         with self.database.lock:
@@ -771,6 +790,8 @@ class MemberStore:
         if room not in self.groups:
             raise MemberError("这个群尚未启用成员目录")
         with self.database.lock:
+            if self.nickname_blocked(room, alias, wxid=wxid):
+                raise MemberError("这个称呼已有纠错记录，请先找维护者核对")
             db = self.connection()
             by_name = db.execute("""SELECT p.* FROM people p JOIN aliases a USING(account,room,person_key)
                 WHERE a.account=? AND a.room=? AND a.alias=?""", (self.account, room, alias)).fetchone()

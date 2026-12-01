@@ -215,13 +215,18 @@ class ConversationHistory:
                 WHERE account=? AND room=? AND wxid=?""",
                        (now, now, members.account, message.chat_id, message.sender_id))
             kind = message.data.get("context_kind", "")
+            native_id = str(message.data.get("native_message_id") or "")
+            parent = None
+            if quote.get("svrid") and quote["svrid"] != "0":
+                parent = db.execute("""SELECT id FROM messages WHERE account=? AND room=? AND context_message_id=?""",
+                                    (members.account, message.chat_id, quote["svrid"])).fetchone()
             result = db.execute("""INSERT OR IGNORE INTO messages
                 (account,room,sender_id,text,received_at,session_id,sequence,is_self,bot_generated,context_message_id,
-                 context_kind) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                 context_kind,reply_to) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (members.account, message.chat_id, message.sender_id, message.text,
                  now, message.session_id, message.sequence,
                  int(message.is_self), int(bool(message.data.get("bot_generated"))),
-                 (message.data.get("native_message_id") or None) if kind else None, kind))
+                 native_id if native_id and native_id != "0" else None, kind, parent["id"] if parent else 0))
             return result.rowcount > 0
 
     def context_text(self, room, message_id):

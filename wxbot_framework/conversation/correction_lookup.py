@@ -25,12 +25,16 @@ def candidates(facts, question, *, quote="", recent=(), used=()):
     """对象、关联消息和问法各保留候选，版本共用一个名额。"""
     groups = {}
     q_terms = _speech_terms(normalize(question))
+    explicit_relations = {fact.identity[:3] for fact in facts if fact.object_key and named(question, fact.object_key)}
     for fact in facts:
-        key = fact.scope, fact.subject_key, fact.relation
+        key = fact.identity
+        if key[:3] in explicit_relations and not (fact.object_key and named(question, fact.object_key)):
+            continue
         group = groups.setdefault(key, {"records": [], "name": False, "exact": False, "phrase": 0,
                                         "indexed": False, "quote": False, "used": False, "context": 0})
         group["records"].append(fact)
-        group["name"] |= any(named(question, name) for name in fact.names)
+        group["name"] |= any(named(question, name) for name in fact.names) or (
+            bool(fact.object_key) and named(question, fact.object_key))
         group["quote"] |= bool(quote) and any(named(quote, name) for name in fact.names)
         group["used"] |= fact.id in used
         group["context"] = max(group["context"], max(
@@ -49,7 +53,7 @@ def candidates(facts, question, *, quote="", recent=(), used=()):
                       key=lambda item: (item["exact"], item[key], item["phrase"], item["context"]), reverse=True)
         for group in lane[:limit]:
             first = group["records"][0]
-            result[(first.scope, first.subject_key, first.relation)] = group
+            result[first.identity] = group
     return list(result.values())[:12]
 
 
@@ -166,7 +170,9 @@ def _version(records, question, now, *, current):
             on = date(int(requested[1] or on.year), int(requested[2]), int(requested[3]))
         except ValueError:
             pass
-    applicable = [row for row in records if (not requested or row.effective_on) and row.effective_on <= on.isoformat()
+    named_values = {row.object_key for row in records if row.object_key and named(question, row.object_key)}
+    applicable = [row for row in records if (not named_values or row.object_key in named_values)
+                  and (not requested or row.effective_on) and row.effective_on <= on.isoformat()
                   and (not current or requested or row.status == "active")]
     if not applicable:
         return None, False

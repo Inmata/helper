@@ -1,16 +1,17 @@
 """从群消息到查证、再到次轮命中和发送的纠错回放。"""
 from datetime import datetime, timezone
+from contextlib import nullcontext
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_image_generation as fixture
 from plugins.mention_chat import reply_seconds
 from plugins.mention_chat.reply_actions import FORMAT_PROMPT
 from wxbot_framework.app.maintenance import MaintenanceService
 from wxbot_framework.authorization import LOCAL_EDITOR
-from wxbot_framework.conversation.correction_capture import PROPOSE
-from wxbot_framework.conversation.correction_lookup import candidates, route
+from wxbot_framework.conversation.correction_capture import PROPOSE, capture_corrections
+from wxbot_framework.conversation.correction_lookup import CorrectionMatches, candidates, route
 from wxbot_framework.conversation.mention_tools import MentionTools, ToolResult, read_tool_options
 from wxbot_framework.conversation.turns import CORRECTION_INTENT
 from wxbot_framework.integrations.magpie_tools import MagpieResult
@@ -183,6 +184,30 @@ class VerifiedCorrectionTests(unittest.TestCase):
         self.assertEqual(saved.subject_key, "member:wxid_qing")
         self.assertEqual(saved.source["消息编号"], 2)
 
+    def test_only_direct_bound_speaker_can_reject_an_alias_and_record_is_replayable(self):
+        self.members.register("阿青", ROOM, "wxid_qing")
+        k = self.fixture.knowledge
+        entity = k.entity(ROOM, "阿青", aliases=["错误外号"], pinned=True)
+        k.link(ROOM, "wxid_qing", "阿青", LOCAL_EDITOR)
+        judge = Mock(noul=Mock(return_value=[0.96]))
+        for text, allowed in (("外群的人说我不是错误外号", False), ("我不是错误外号吧？", False),
+                              ("我他妈不是错误外号", True)):
+            message = self.fixture.message("@机器人\u2005" + text, sender="wxid_qing")
+            snap = self.members.conversation_snapshot(message)
+            self.model.proposal = {"范围": "本群", "对象": "阿青", "关系": "不接受的称呼", "类别": "状态",
+                                   "关系值": "错误外号", "事实": "阿青明确拒绝这个外号。", "依据类型": "本人",
+                                   "消息编号": snap.anchor_id, "常见问法": ["错误外号是谁"]}
+            ids = capture_corrections(self.model, judge, self.ctx, message, snap, text, None, (), CorrectionMatches(),
+                                      guard=nullcontext, store=self.store)
+            self.assertEqual(bool(ids), allowed)
+        self.assertIn("错误外号", k.blocked_aliases(entity["id"]))
+        revisions = self.store.nickname_revisions()
+        self.assertEqual(len(revisions), 1)
+        saved, = self.store.list(ROOM)
+        self.assertEqual(saved.object_key, "错误外号")
+        self.assertTrue(self.store.revoke(ROOM, saved.id))
+        self.assertTrue(self.store.nickname_revisions()[-1]["revoke"])
+
     def test_active_and_historical_versions_and_revoked_entry(self):
         older = self.seed(subject="英伟达", subject_key="英伟达", relation="临时ceo", kind="状态",
                           effective_on="2026-11-12", observed_on="2026-11-17",
@@ -208,6 +233,19 @@ class VerifiedCorrectionTests(unittest.TestCase):
                                     statement="重新转述B接任。"))
         self.assertEqual([row.id for row in self.store.list(ROOM)], [older])
         self.assertEqual(self.store.list("another@chatroom"), [])
+
+    def test_nickname_denials_keep_independent_same_day_and_historical_versions(self):
+        shared = dict(scope="本群", subject="阿青", subject_key="member:wxid_qing", relation="不接受的称呼",
+                      names=("阿青",), kind="状态", effective_on="2026-11-12", observed_on="2026-11-12")
+        first = self.seed(**shared, object_key="外号甲", statement="阿青不接受外号甲", phrases=("外号甲是谁",))
+        second = self.seed(**shared, object_key="外号乙", statement="阿青不接受外号乙", phrases=("外号乙是谁",))
+        later = self.seed(**{**shared,"effective_on":"2026-11-13","observed_on":"2026-11-13"},
+                          object_key="外号乙", statement="阿青再次明确拒绝外号乙", phrases=("外号乙是谁",))
+        records = self.store.list(ROOM)
+        self.assertEqual({fact.id: fact.status for fact in records}, {first:"active", second:"superseded", later:"active"})
+        self.assertEqual([group["records"][0].id for group in candidates(records,"外号甲是谁")], [first])
+        self.assertTrue(self.store.revoke(ROOM, later))
+        self.assertTrue(self.store.denies_nickname(ROOM, shared["subject_key"], "外号甲"))
 
     def test_indexed_relation_recovers_a_direct_paraphrase_without_accepting_translation(self):
         number = self.seed(subject="英伟达", subject_key="英伟达", relation="临时ceo", kind="状态",

@@ -30,6 +30,9 @@ BASE_SCHEMA = """
         account TEXT NOT NULL, room TEXT NOT NULL, alias TEXT NOT NULL, person_key TEXT NOT NULL,
         PRIMARY KEY(account, room, alias),
         FOREIGN KEY(account, room, person_key) REFERENCES people(account, room, person_key));
+    CREATE TABLE IF NOT EXISTS knowledge_alias_blocks (
+        account TEXT NOT NULL, room TEXT NOT NULL, entity_id INTEGER NOT NULL, alias TEXT NOT NULL,
+        PRIMARY KEY(account,room,entity_id,alias));
     CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY, account TEXT NOT NULL, room TEXT NOT NULL, sender_id TEXT NOT NULL,
         text TEXT NOT NULL, received_at TEXT NOT NULL, session_id TEXT NOT NULL,
@@ -61,14 +64,17 @@ BASE_SCHEMA = """
     INSERT OR IGNORE INTO room_members(account,room,wxid) SELECT DISTINCT account,room,sender_id FROM messages;
 """
 
-MEMORY_SCHEMA = """
+CORRECTIONS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS verified_corrections (
     id INTEGER PRIMARY KEY, account TEXT NOT NULL, room TEXT NOT NULL,
     scope TEXT NOT NULL, subject_key TEXT NOT NULL, subject TEXT NOT NULL,
     relation TEXT NOT NULL, kind TEXT NOT NULL, statement TEXT NOT NULL,
     names TEXT NOT NULL, phrases TEXT NOT NULL, effective_on TEXT NOT NULL, observed_on TEXT NOT NULL,
     source TEXT NOT NULL, correction_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'active',
-    UNIQUE(account,room,scope,subject_key,relation,effective_on));
+    object_key TEXT NOT NULL DEFAULT '',
+    UNIQUE(account,room,scope,subject_key,relation,object_key,effective_on))"""
+
+MEMORY_SCHEMA = CORRECTIONS_SCHEMA + ";" + """
 CREATE INDEX IF NOT EXISTS verified_corrections_room
     ON verified_corrections(account,room,status,subject_key,relation);
 CREATE TABLE IF NOT EXISTS correction_reply_uses (
@@ -106,9 +112,6 @@ CREATE TABLE IF NOT EXISTS hourly_runs (
     account TEXT NOT NULL, room TEXT NOT NULL, slot TEXT NOT NULL, status TEXT NOT NULL,
     topic TEXT NOT NULL DEFAULT '', anchor_id INTEGER NOT NULL, updated_at TEXT NOT NULL,
     PRIMARY KEY(account,room,slot));
-CREATE TABLE IF NOT EXISTS knowledge_alias_blocks (
-    account TEXT NOT NULL, room TEXT NOT NULL, entity_id INTEGER NOT NULL, alias TEXT NOT NULL,
-    PRIMARY KEY(account,room,entity_id,alias));
 CREATE TABLE IF NOT EXISTS knowledge_entity_edits (
     id INTEGER PRIMARY KEY, account TEXT NOT NULL, room TEXT NOT NULL, entity_id INTEGER NOT NULL,
     editor TEXT NOT NULL, action TEXT NOT NULL, previous TEXT NOT NULL, replacement TEXT NOT NULL,
@@ -201,6 +204,17 @@ def initialize_memory_schema(db, path):
             db.execute("DROP TABLE knowledge_items")
             db.execute("ALTER TABLE knowledge_items_v2 RENAME TO knowledge_items")
     db.executescript(MEMORY_SCHEMA)
+    if "object_key" not in {row[1] for row in db.execute("PRAGMA table_info(verified_corrections)")}:
+        backup_database(db, path, "before-correction-values")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("ALTER TABLE verified_corrections RENAME TO verified_corrections_old")
+            db.execute(CORRECTIONS_SCHEMA)
+            db.execute("""INSERT INTO verified_corrections
+                SELECT old.*, '' FROM verified_corrections_old AS old""")
+            db.execute("DROP TABLE verified_corrections_old")
+            db.execute("""CREATE INDEX verified_corrections_room
+                ON verified_corrections(account,room,status,subject_key,relation)""")
     if "knowledge_entities" in tables:
         columns = {r[1] for r in db.execute("PRAGMA table_info(knowledge_entities)")}
         if "status" not in columns:

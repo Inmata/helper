@@ -11,7 +11,7 @@ from urllib.error import HTTPError, URLError
 
 from support.recyclable_tempdir import RecyclableTemporaryDirectory
 
-from wxbot_framework.integrations.llm import LLMClient, LLMContentBlocked, LLMError
+from wxbot_framework.integrations.llm import LLMClient, LLMContentBlocked, LLMError, LLMConnectionError, LLMTimeoutError
 from plugins.idiom_chain.judge import IdiomJudge
 
 
@@ -121,6 +121,13 @@ class LLMTests(unittest.TestCase):
                     self.client.complete_json("JSON", "测试")
                 self.assertNotIn("dummy-test-key", str(caught.exception))
 
+    def test_socket_timeout_and_immediate_connection_failure_have_distinct_outcomes(self):
+        for reason, expected in ((TimeoutError(), LLMTimeoutError), (ConnectionRefusedError(), LLMConnectionError)):
+            with self.subTest(reason=reason), patch("wxbot_framework.integrations.llm.urlopen", side_effect=URLError(reason)):
+                with self.assertRaises(LLMConnectionError) as error:
+                    self.client.complete_text("系统", "测试")
+                self.assertIs(type(error.exception), expected)
+
     def test_malformed_or_truncated_model_results(self):
         for content in ("", "[]", None):
             with (self.subTest(content=content),
@@ -206,7 +213,7 @@ class LLMTests(unittest.TestCase):
         client = LLMClient({**self.options, "base_url": f"http://127.0.0.1:{server.port}/v1",
                             "chat_timeout_seconds": 1})
         started = time.monotonic()
-        with self.assertRaises(LLMError):
+        with self.assertRaises(LLMTimeoutError):
             client.complete_text("系统", "测试")
         # 服务端每 30ms 吐一行响应头，共 4.5 秒；裸 urlopen 会读完才返回。
         self.assertLess(time.monotonic() - started, 2.5)

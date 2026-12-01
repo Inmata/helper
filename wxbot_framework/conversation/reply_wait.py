@@ -2,6 +2,7 @@
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
+import logging
 import re
 import threading
 import time
@@ -51,9 +52,12 @@ class ReplyWait:
 
     def accept(self, message, ctx, seconds):
         budget = ReplyBudget(message.received_at, seconds)
+        started = budget.clock()
         personality = ctx.personality(message)
         snapshot = ctx.members.conversation_snapshot(message)
         budget.source_id = snapshot.anchor_id
+        logging.getLogger(__name__).info("艾特受理：消息=%s 到受理入口=%.1f秒 受理耗时=%.1f秒",
+                                        budget.source_id, started - message.received_at, budget.clock() - started)
         with self.lock:
             self.jobs[id(budget)] = (budget, message, ctx, snapshot, personality)
         return budget
@@ -113,6 +117,7 @@ class ReplyWait:
         return True
 
     def wrap(self, turn, budget):
+        logging.getLogger(__name__).info("艾特开始执行：消息=%s 收到后=%.1f秒", budget.source_id, budget.clock() - budget.arrived)
         try:
             while True:
                 token = CURRENT.set(budget)

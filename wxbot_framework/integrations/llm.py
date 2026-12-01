@@ -5,7 +5,7 @@ import json
 import math
 import time
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request
 
@@ -40,6 +40,10 @@ class LLMContentBlocked(LLMError):
 
 class LLMConnectionError(LLMError):
     """请求没有完成，可能是连接失败或超时。"""
+
+
+class LLMTimeoutError(LLMConnectionError):
+    """请求未在实际分配的等待时间内完成。"""
 
 
 class LLMFormatError(LLMError):
@@ -124,6 +128,7 @@ class LLMClient:
                           data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                           headers={"Authorization": "Bearer " + self._api_key,
                                    "Content-Type": "application/json"}, method="POST")
+        until = time.monotonic() + timeout
         try:
             with urlopen(request, timeout=timeout) as response:
                 raw = response.read(1024 * 1024 + 1)
@@ -132,8 +137,10 @@ class LLMClient:
             if error.code in (401, 403):
                 raise LLMAuthError(f"大模型接口 HTTP {error.code}；请核对密钥与模型配置") from None
             raise LLMError(f"大模型接口 HTTP {error.code}；请核对密钥、余额和模型配置") from None
-        except (URLError, TimeoutError, OSError):
-            raise LLMConnectionError("大模型连接失败或超时，请稍后再试") from None
+        except OSError as error:
+            if time.monotonic() >= until or isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError):
+                raise LLMTimeoutError("等待大模型回复超时") from None
+            raise LLMConnectionError("大模型连接失败，请稍后再试") from None
         if len(raw) > 1024 * 1024:
             raise LLMError("大模型响应过大")
         try:

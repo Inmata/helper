@@ -413,7 +413,7 @@ class ChatEvidenceTests(unittest.TestCase):
         self.assertNotIn("马虎",texts[0])
         self.assertNotIn("<依据>",texts[0])
 
-    def test_room_research_can_use_fifty_five_seconds_and_still_deliver_earlier_evidence(self):
+    def test_room_research_preserves_time_to_write_from_earlier_evidence(self):
         self.fixture.message("路线定了，走北门。", sender="wxid_other")
         for number in range(13):
             self.fixture.message(f"闲聊 {number}", sender="wxid_other")
@@ -423,12 +423,12 @@ class ChatEvidenceTests(unittest.TestCase):
         model = self.ctx._llm = Mock()
 
         def plan(system, user, **options):
-            self.assertEqual(remaining(60, kind="llm"), 55)
+            self.assertEqual(remaining(100, kind="llm"), 85)
             if "当前日期" in json.loads(user):
                 return {"需要群内资料": True, "来源": ["原话"], "人物": []}
             if not json.loads(user)["取材记录"]:
                 return images_test.lookup("search_messages", keywords=["路线"])
-            now[0] = 55
+            now[0] = 85
             raise TimeoutError()
 
         def answer(system, user, **options):
@@ -446,6 +446,19 @@ class ChatEvidenceTests(unittest.TestCase):
             CURRENT.reset(token)
         self.assertEqual(model.complete_text.call_count, 1)
         self.assertIn("走北门。", self.fixture.backend.texts[-1][1])
+
+    def test_no_results_reports_the_actual_reason_the_planner_stopped(self):
+        from wxbot_framework.integrations.llm import LLMConnectionError, LLMTimeoutError
+        self.fixture.members.register("阿青", ROOM, "wxid_qing")
+        self.fixture.message("今天走北门。", sender="wxid_qing")
+        for failure, expected in ((LLMConnectionError(), "请求查询计划失败"), (LLMTimeoutError(), "查询计划时超时")):
+            with self.subTest(failure=type(failure).__name__):
+                message = self.fixture.message("分析一下阿青这个人")
+                model = self.ctx._llm = Mock()
+                model.complete_json.side_effect = [{"需要群内资料": True, "来源": ["原话"], "人物": ["阿青"]}, failure]
+                self._reply(message, message.text)
+                self.assertIn(expected, self.fixture.backend.texts[-1][1])
+                model.complete_text.assert_not_called()
 
     def test_quoted_image_reaches_text_without_a_material_round_or_reply_review(self):
         self.plugin.tools = read_tool_options({})

@@ -5,12 +5,17 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import threading
 import time
+import logging
 
 CURRENT = ContextVar("reply_budget", default=None)
 _WORK = ContextVar("reply_work_deadline", default=None)
 
 
 class ReplyExpired(TimeoutError):
+    pass
+
+
+class ReplyCallLimit(ReplyExpired):
     pass
 
 
@@ -93,6 +98,8 @@ class ReplyBudget:
         self._clock = clock
         self._search_started = None
         self._search_elapsed = 0.0
+        self.arrived = arrived
+        self.research_started = None
         self.deadline = arrived + seconds
         self.prepare_until = self.deadline - 70
         self.answer_until = self.deadline - 10
@@ -118,6 +125,13 @@ class ReplyBudget:
     def local_research(self):
         """本轮已认领本群取材，给多次观察留时间，并保留正文、复核和发送的时间。"""
         with self.lock:
+            if self.research_started is None:
+                self.remaining(1)
+                self.research_started = self.clock()
+                self.deadline = max(self.deadline, min(self.arrived + 150, self.research_started + 120))
+                self.answer_until = self.deadline - 10
+                logging.getLogger(__name__).info("本群取材计时：消息=%s 进入前=%.1f秒 取材可用=%.1f秒",
+                    self.source_id, self.research_started - self.arrived, self.deadline - 35 - self.research_started)
             self.llm_limit = max(7, self.llm_limit)
             self.prepare_until = max(self.prepare_until, self.deadline - 35)
             return self.prepare_until
@@ -169,7 +183,7 @@ class ReplyBudget:
             if kind:
                 limit = {"llm": self.llm_limit - reserve_llm, "jev": 8, "search": 2}[kind]
                 if self.calls.get(kind, 0) >= limit:
-                    raise ReplyExpired("本轮调用额度已用完")
+                    raise ReplyCallLimit("本轮调用额度已用完")
                 self.calls[kind] = self.calls.get(kind, 0) + 1
                 if until is None:
                     self.stage = {"llm": "组织回答", "jev": "核对上下文", "search": "检索资料"}[kind]

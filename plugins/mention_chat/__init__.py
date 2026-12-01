@@ -1147,8 +1147,12 @@ class Plugin:
                     return
                 if not investigation.local and not personal:
                     note = investigation.coverage.get("判断")
-                    if note in ("取材预算用尽", "取材提前结束"):
-                        text = "这次没能在可用的时间内核实出答案。"
+                    failures = {"取材调用次数已用完": "这次查询次数用完了，还没找到可以核实答案的资料。",
+                                "等待取材计划超时": "这次等查询计划时超时了，还没拿到能回答问题的资料。",
+                                "取材计划无法执行": "这次生成的查询计划没能执行出可用结果。",
+                                "取材模型请求失败": "这次请求查询计划失败了，还没拿到能回答问题的资料。"}
+                    if note in failures:
+                        text = failures[note]
                     elif investigation.coverage.get("来源"):
                         labels = {"read_profile": "档案", "search_messages": "原话", "summarize_person": "总结", "read_corrections": "更正"}
                         sources = "、".join(labels[name] for name in investigation.coverage["来源"])

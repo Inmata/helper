@@ -11,8 +11,8 @@ from .person_search import PersonRequest, history_options, person_tools, resolve
 from .tool_loop import run_tools
 from .tool_router import ACCEPTED, REJECTED, UNAVAILABLE
 from ..integrations.jev import JevError
-from ..integrations.reply_budget import allocate_limits
-from ..integrations.llm import LLMContentBlocked, LLMError, LLMFormatError
+from ..integrations.reply_budget import ReplyCallLimit, allocate_limits
+from ..integrations.llm import LLMContentBlocked, LLMError, LLMFormatError, LLMTimeoutError
 from ..timeutil import BEIJING, format_local, parse_utc
 
 
@@ -286,7 +286,17 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
         except LLMContentBlocked:
             raise
         except (LLMError, TimeoutError) as exc:
-            decision = {"判断": "取材预算用尽" if isinstance(exc, TimeoutError) else "取材提前结束"}
+            if isinstance(exc, ReplyCallLimit):
+                reason = "取材调用次数已用完"
+            elif isinstance(exc, (TimeoutError, LLMTimeoutError)):
+                reason = "等待取材计划超时"
+            elif isinstance(exc, LLMFormatError):
+                reason = "取材计划无法执行"
+            else:
+                reason = "取材模型请求失败"
+            logger.info("本群取材中断：锚点=%s 原因=%s 类型=%s 已执行查询=%d",
+                        evidence.snapshot.anchor_id, reason, type(exc).__name__, len(outputs))
+            decision = {"判断": reason}
     if targets and not outputs:
         for key in targets:
             with guard():

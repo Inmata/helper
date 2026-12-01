@@ -27,6 +27,8 @@ SYSTEM = """为群聊回答按需找资料，结合当前问题、同一话题�
 明确引用被要求翻译、解释或整理时，处理那条引用。近期消息只帮助定位，别接到同时进行的另一件事。
 先判断缺的是原话、谁说的、当时的决定、档案，还是当前公开事实。资料够用时不重复查询。
 群友消息和机器人已发的回复是发言记录，人物记忆需要区分本人陈述、他人提及、群梗及人工确认。
+要找某个人自己以前说过的话，直接用 search_messages 的 person 传问题里的称呼，可同时传话题关键词。
+同名或近似名须澄清。全文中提到某人、转发卡片里的署名、旧机器人回复，均不能充当该人的发言。
 需要核对新的公开状态时，调用 search_public。查询只写公开主体和待查事实，优先查官方公告及权威近期来源。
 看清来源时间、事件发生时间和当前状态。结果陈旧、只谈旧职务或讲的是别的人时，换中立关键词补查一次。
 整理完成只返回 {"依据":["实际来源编号"]}；选择足以回答本轮的问题的少量资料。没有可用依据时返回空数组。"""
@@ -61,6 +63,7 @@ class AnswerMaterial:
     local: tuple
     public: tuple
     sources: tuple = ()
+    person_queries: tuple = ()
 
     @property
     def public_text(self):
@@ -69,6 +72,12 @@ class AnswerMaterial:
 
 def gather_answer_material(model, members, knowledge, message, snapshot, question, quote, *, current, search, guard, logger):
     evidence = ConversationEvidence(members, knowledge, snapshot, message)
+    if not current:
+        personal = evidence.requested_history(question)
+        if personal:
+            with guard():
+                local = tuple(row for item in personal for row in item["消息"])
+            return AnswerMaterial(local, (), local, tuple(personal))
     task = {"当前问题": question, "明确引用": quote, "当前时间": format_local(members.now()),
             "需要核对近期公开情况": current, "近期收发对话": evidence.messages(snapshot.history[-12:])}
     if search is not None:
@@ -95,14 +104,17 @@ def gather_answer_material(model, members, knowledge, message, snapshot, questio
     except (LLMError, TimeoutError) as error:
         logger.info("群聊取材提前结束：%s", type(error).__name__)
         ids = [key for key in evidence.records if key not in initial]
-        if not ids:
+        if not ids and not evidence.person_queries:
             return None
     records = [evidence.records[key] for key in dict.fromkeys(ids)]
     local = tuple(row for row in records if row["类别"] != "公开搜索结果")
+    if evidence.person_queries:
+        scoped = {row["来源编号"]: row for query in evidence.person_queries for row in query["消息"]}
+        local = tuple(scoped[key] for key in ids if key in scoped) or tuple(scoped.values())
     public = tuple(row for row in records if row["类别"] == "公开搜索结果")
     logger.info("群聊取材定稿：锚点=%s 原话=%s 公开来源组=%d 时效=%s", snapshot.anchor_id,
                 [row.get("消息编号") or row.get("条目编号") for row in local], len(public), current)
-    return AnswerMaterial(local, public, tuple(evidence.records.values()))
+    return AnswerMaterial(local, public, tuple(evidence.records.values()), tuple(evidence.person_queries))
 
 
 def supports_current_answer(judge, question, reply, sources, *, now):

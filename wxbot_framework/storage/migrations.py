@@ -62,6 +62,13 @@ BASE_SCHEMA = """
         account TEXT NOT NULL, room TEXT NOT NULL, wxid TEXT NOT NULL,
         PRIMARY KEY(account,room,wxid));
     INSERT OR IGNORE INTO room_members(account,room,wxid) SELECT DISTINCT account,room,sender_id FROM messages;
+    CREATE TABLE IF NOT EXISTS room_wechat_names (
+        account TEXT NOT NULL, room TEXT NOT NULL, wxid TEXT NOT NULL, name_key TEXT NOT NULL, name TEXT NOT NULL,
+        PRIMARY KEY(account,room,wxid,name_key));
+    INSERT INTO room_wechat_names(account,room,wxid,name_key,name)
+        SELECT m.account,m.room,m.wxid,n.name_key,n.name FROM room_members m JOIN wechat_names n USING(account,wxid)
+        WHERE NOT EXISTS (SELECT 1 FROM room_wechat_names h
+                          WHERE h.account=m.account AND h.room=m.room AND h.wxid=m.wxid);
 """
 
 CORRECTIONS_SCHEMA = """

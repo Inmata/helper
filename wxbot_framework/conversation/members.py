@@ -79,6 +79,7 @@ class ConversationSnapshot:
     history: tuple = ()
     speaker_tag: str = ""
     participants: tuple = ()
+    anchor_time: str = ""
 
 
 @dataclass(frozen=True)
@@ -548,7 +549,7 @@ class MemberStore:
         return Member(row["room"], row["name"], row["display_name"], row["wxid"], tuple(r[0] for r in aliases),
                       bool(row["self_named"]))
 
-    def remember_wechat_name(self, wxid, name):
+    def remember_wechat_name(self, wxid, name, *, room=None):
         """微信原始名字按账号 ID 缓存，不产生任何群内绑定或别名。"""
         validate_account(wxid)
         normalized = name_key(name)
@@ -559,6 +560,9 @@ class MemberStore:
             db.execute("""INSERT INTO wechat_names VALUES(?,?,?,?) ON CONFLICT(account,wxid)
                 DO UPDATE SET name=excluded.name,name_key=excluded.name_key""",
                 (self.account, wxid, cleaned, normalized))
+            if room is not None:
+                db.execute("INSERT OR IGNORE INTO room_wechat_names VALUES(?,?,?,?,?)",
+                           (self.account, room, wxid, normalized, cleaned))
 
     def wechat_name(self, wxid):
         with self.database.lock:
@@ -566,7 +570,7 @@ class MemberStore:
                                              (self.account, wxid)).fetchone()
             return row[0] if row else None
 
-    def is_impersonating_name(self, wxid, room, candidate_name):
+    def is_impersonating_name(self, wxid, room, candidate_name, *, active_profiles_only=False):
         """防冒充校验：未绑定该身份的成员，若微信昵称与管理员、已登记成员或知识库人物主名/别名撞名（含同形字），视为撞名。"""
         try:
             key = name_key(candidate_name)
@@ -586,8 +590,11 @@ class MemberStore:
                     return True
                 has_kb = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_entities'").fetchone()
                 if has_kb:
-                    for row in db.execute("""SELECT name, aliases, wxid FROM knowledge_entities
-                        WHERE account=? AND room=? AND entity_key LIKE 'person:%'""", (self.account, room)):
+                    sql = """SELECT name, aliases, wxid FROM knowledge_entities
+                             WHERE account=? AND room=? AND entity_key LIKE 'person:%'"""
+                    if active_profiles_only:
+                        sql += " AND status='active'"
+                    for row in db.execute(sql, (self.account, room)):
                         if row["wxid"] == wxid:
                             continue
                         aliases = {name_key(row["name"]), *parse_aliases(row["aliases"])}
@@ -631,7 +638,7 @@ class MemberStore:
                     (self.account, room, wxid, now, now))
                 if name:
                     try:
-                        self.remember_wechat_name(wxid, name)
+                        self.remember_wechat_name(wxid, name, room=room)
                     except MemberError:
                         pass
 

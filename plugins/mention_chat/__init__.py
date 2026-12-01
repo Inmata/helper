@@ -17,6 +17,8 @@ from .image_reply import EDIT_HINT, PROGRESS_WORDS, ImageReply
 from .portraits import MAX_REFERENCES, SELF_AVATAR_HINT, asks_portrait_list
 from wxbot_framework.conversation.slow_replies import SlowReplies
 from wxbot_framework.conversation.person_context import person_context
+from wxbot_framework.conversation.evidence_tools import ConversationEvidence
+from wxbot_framework.conversation.person_search import search_reply
 from wxbot_framework.conversation.reply_wait import ReplyWait
 from wxbot_framework.conversation.status_replies import StatusReplies
 from wxbot_framework.integrations.reply_budget import CURRENT, ReplyDraft, ReplyExpired
@@ -36,7 +38,7 @@ from wxbot_framework.conversation.mention_tools import (ALL_IMAGES, IMAGE_WINDOW
 from wxbot_framework.conversation.reply_review import VOICE_CAPABILITY, correction_evidence, reply_evidence, review_reply
 from wxbot_framework.conversation.turns import (COLLECT_SECONDS, TurnFocus, exchange_intent, judge_turn,
                                                 likely_incomplete, recent_exchange, turn_intents, turn_key)
-from wxbot_framework.conversation.tool_router import REJECTED, JevToolRouter
+from wxbot_framework.conversation.tool_router import ACCEPTED, REJECTED, JevToolRouter
 from wxbot_framework.recent_images import RECENT_IMAGES
 from wxbot_framework.integrations.llm import LLMConnectionError, LLMContentBlocked, LLMError, LLMFormatError
 from wxbot_framework.conversation.members import BEIJING, SnapshotExpired
@@ -726,6 +728,11 @@ class Plugin:
             routing_snapshot = snapshot
             quote_is_bot = self.members.account in (raw_quote.get("fromusr"), raw_quote.get("chatusr"))
             quote_hint = {"text": raw_quote.get("text") or "", "作者": "机器人" if quote_is_bot else "群友"} if raw_quote else None
+            personal = None
+            inventory = asks_portrait_list(clean_query)
+            if not inventory and raw_quote.get("ref_type") not in ("3", "47"):
+                personal = ConversationEvidence(self.members, ctx.knowledge, snapshot, message).requested_history(
+                    clean_query, previous)
             display = self.members.at_display_name(message.sender_id, message.chat_id) or snapshot.speaker_name
             budget = 1023 - len(("@" + display + "\u2005\n").encode("utf-8"))
             voice_supported = "voice.send" in getattr(ctx, "capabilities", ())
@@ -734,8 +741,9 @@ class Plugin:
             except ValueError:
                 judge = None
             with work("理解问题", prepare_until):
-                inventory = asks_portrait_list(clean_query)
-                intents = {"photo_inventory"} if inventory else turn_intents(judge, clean_query, quote=quote_hint, previous=previous)
+                intents = {"photo_inventory"} if inventory else set()
+                if not (inventory or personal):
+                    intents = turn_intents(judge, clean_query, quote=quote_hint, previous=previous)
             if "correction" in intents and quote_is_bot:
                 quote, missing_quote = None, ""
             else:
@@ -763,7 +771,7 @@ class Plugin:
                 self_facts["语音能力"] = VOICE_CAPABILITY if voice_supported else "当前连接只可发文字。"
             if previous and previous.voice_action and not clean_query:
                 self_facts["同一发言者上一轮的语音结果"] = previous.voice_action
-            if "correction" in intents:
+            if "correction" in intents and not personal:
                 with work("查群聊资料", prepare_until):
                     originals = correction_evidence(judge if can_prepare() else None, self.members, snapshot, message,
                                                     clean_query, quote=quote_hint if quote_is_bot else None,
@@ -875,7 +883,7 @@ class Plugin:
             fresh = False
             quoted_image = raw_quote.get("ref_type") in ("3", "47")
             learned = False
-            facts = corrections.list(snapshot.room) if corrections is not None and not inventory else []
+            facts = corrections.list(snapshot.room) if corrections is not None and not (inventory or personal) else []
             chain = ()
             quoted_text = ""
             recent = [{"消息编号": row["id"], "发言人": row.get("speaker_name"), "内容": row["text"][:300]}
@@ -908,7 +916,7 @@ class Plugin:
                 planning_model = getattr(ctx, "llm", None)
             except ValueError:
                 planning_model = None
-            if (callable(getattr(planning_model, "complete_json", None))
+            if (not personal and callable(getattr(planning_model, "complete_json", None))
                     and not (missing_quote or quoted_image or inventory) and can_prepare()):
                 target_quote = quote or quote_hint
                 if "correction" in intents and (quote_is_bot or (not target_quote and originals)):
@@ -953,6 +961,8 @@ class Plugin:
                                 planning_model, self.members, ctx.knowledge, message, snapshot, clean_query, target_quote,
                                 current=fresh, search=lookup, guard=lambda: ctx.response_guard(snapshot, personality),
                                 logger=ctx.logger)
+                            if investigation and investigation.person_queries:
+                                personal = investigation.person_queries
                     except LLMContentBlocked:
                         raise
                     except (LLMError, TimeoutError) as error:
@@ -978,6 +988,22 @@ class Plugin:
             if matches.ambiguous:
                 yield from respond(matches.clarification(), QA)
                 return
+            answer_question = clean_query
+            if personal:
+                if not any(item["消息"] for item in personal):
+                    yield from respond(search_reply(personal), QA)
+                    return
+                earlier = personal[0].get("承接的问题")
+                if earlier:
+                    answer_question = f"请接着回答此前的问题：{earlier}\n群友补充的身份线索：{clean_query}"
+                self_facts["本轮本人历史检索"] = [{key: value for key, value in item.items()
+                    if key in ("状态", "对象", "范围", "关键词", "返回条数", "还有更多", "承接的问题")} for item in personal]
+                ctx.logger.info("本人历史检索：锚点=%s 状态=%s 原话=%s", snapshot.anchor_id,
+                                [item["状态"] for item in personal],
+                                [[row["消息编号"] for row in item["消息"]] for item in personal])
+                snapshot = replace(snapshot, messages=(), group_messages=(), history=(), participants=())
+                quote = None
+                remember_draft(search_reply(personal))
             if catch_up and not missing_quote and not self_facts and investigation is None and not matches.facts:
                 rows = snapshot.group_messages
                 with work("写回复", active_budget.deadline if active_budget else None):
@@ -991,7 +1017,9 @@ class Plugin:
 
             detail = wants_detail(clean_query)
             tools = build_default_tools(ctx.knowledge, self.members)
-            if investigation is not None:
+            if personal:
+                context = MentionContext([], None, None, [], [])
+            elif investigation is not None:
                 context = MentionContext([], tools.call("speaker_style", room=message.chat_id, wxid=message.sender_id),
                     tools.call("speaker_profile", room=message.chat_id, wxid=message.sender_id), [],
                     [] if fresh else tools.call("speech_examples", room=message.chat_id))
@@ -1006,7 +1034,7 @@ class Plugin:
             if self.voice_reply.text_only(message, self.room_state):
                 options["turn_context"] = ("本人持续文字偏好已保存。" +
                     ("管理员固定语音仍生效，须说明该冲突，不能承诺本轮只发文字。" if fixed_voice else "后续默认文字回复。"))
-            if inventory:
+            if inventory or personal:
                 outcome = ToolOutcome()
             elif fresh and investigation is not None:
                 outcome = ToolOutcome(results=[ToolResult("search", True, text=item["内容"])
@@ -1022,10 +1050,11 @@ class Plugin:
                 outcome = yield from self._run_tools(message, ctx, clean_query, snapshot, resolved_quote=quote, follow=plain,
                                                      group_context=context.search_scope(snapshot.history), stop_at=prepare_until)
             pending_choices = outcome.image_choices
-            material = []
+            material = [{"id": row["消息编号"], "name": item["对象"], "time": row["时间"], "text": row["内容"]}
+                        for item in personal or () for row in item["消息"]]
             if can_prepare():
                 with work("查群聊资料", prepare_until):
-                    if investigation is None and not (quoted_image or inventory) and "correction" not in intents and not matches.answers:
+                    if not personal and investigation is None and not (quoted_image or inventory) and "correction" not in intents and not matches.answers:
                         material = person_context(self.members, ctx.knowledge, reviewer, message.chat_id, clean_query,
                                                   history=snapshot.history, before_id=self.members.message_id(message),
                                                   quote=quote, sender_id=message.sender_id)
@@ -1041,7 +1070,7 @@ class Plugin:
                     "本轮已核实纠正。适用时简洁交代更正和出处，不清楚的动机或后续省略。")))
             if outcome.context or outcome.ask:
                 options["turn_context"] = "\n".join(filter(None, (options.get("turn_context"), outcome.context, outcome.ask)))
-            if investigation is not None and investigation.local:
+            if investigation is not None and investigation.local and not personal:
                 options["turn_context"] = "\n".join(filter(None, (options.get("turn_context"),
                     "本轮已找到的群聊资料（引用时看清发言人、时间和类别）：" +
                     json.dumps(investigation.local, ensure_ascii=False))))
@@ -1078,7 +1107,7 @@ class Plugin:
                         snapshot, knowledge=context.knowledge, style=context.style,
                         speaker_profile=context.speaker_profile, people=context.people, person_messages=context.person_messages,
                         room_game=self.game_context(game) if game else None, quote=quote,
-                        question=clean_query, revision=revision, self_facts=self_facts,
+                        question=answer_question, revision=revision, self_facts=self_facts,
                         corrections=correction_material, **prompt_options),
                         personality.name)
                 text, preference = voice_reply_format(text) if can_voice else (text, None)
@@ -1088,12 +1117,22 @@ class Plugin:
 
             try:
                 reply, voice_preference = generate()
+            except LLMContentBlocked:
+                raise
             except LLMConnectionError:
+                if personal:
+                    yield from respond(search_reply(personal), QA)
+                    return
                 if active_budget is None:
                     raise
                 if before_send is not None:
                     before_send()
                 reply, voice_preference = generate()
+            except (LLMError, ReplyExpired):
+                if not personal:
+                    raise
+                yield from respond(search_reply(personal), QA)
+                return
             self._ensure_running()
             review_facts = self_facts
             if not review_facts and VOICE_ACTION_WORDS.search(reply):
@@ -1118,12 +1157,12 @@ class Plugin:
                     else:
                         evidence = reply_evidence(snapshot, context, quote=quote, quote_is_bot=quote_is_bot,
                             tools=outcome.payload(), room_game=self.game_context(game) if game else None,
-                            turn_context=outcome.context, self_facts=review_facts)
+                            turn_context=options.get("turn_context", outcome.context), self_facts=review_facts)
                         if verified:
                             evidence["已核实纠错"] = list(verified.values())[:9]
                             evidence["本轮日期"] = self.members.now().date().isoformat()
-                        decision = review_reply(judge if review_facts or verified else reviewer, clean_query, reply, evidence)
-                        accepted = decision.status != REJECTED
+                        decision = review_reply(judge if review_facts or verified else reviewer, answer_question, reply, evidence)
+                        accepted = decision.status == ACCEPTED if personal else decision.status != REJECTED
                         if inventory:
                             accepted = accepted and all(name.casefold() in reply.casefold()
                                 for name in self_facts["本群可用人物档案照"])
@@ -1133,7 +1172,8 @@ class Plugin:
                                         decision.correction, list(verified), decision.error)
                 if accepted:
                     break
-                if attempt == 0 and (active_budget is None or active_budget.clock() + 8 < active_budget.answer_until):
+                can_revise = not personal or fresh or decision.status == REJECTED
+                if attempt == 0 and can_revise and (active_budget is None or active_budget.clock() + 8 < active_budget.answer_until):
                     try:
                         reply, voice_preference = generate(revision=reply, guidance=(
                             "按已有资料答当前问题，删掉没有依据的细节。纠错时区分群友和机器人各自说过的话，"
@@ -1146,7 +1186,9 @@ class Plugin:
                         pass
                 if inventory:
                     return
-                if contradicts and matches.answers:
+                if personal:
+                    reply = search_reply(personal)
+                elif contradicts and matches.answers:
                     reply = "；".join(row.statement.rstrip("。") for row in matches.answers) + "。"
                 else:
                     return
@@ -1155,7 +1197,7 @@ class Plugin:
             # 用了工具的回复按问答单条发出；带网址的消息容易触发微信风控，模型照抄了网址也在这里去掉。
             if outcome.used or correction_material:
                 reply = strip_links(reply) or reply
-            tier = QA if self_facts else ((DETAIL if detail else QA) if outcome.used or outcome.ask or material
+            tier = QA if self_facts else ((DETAIL if detail else QA) if outcome.used or outcome.ask or material or investigation
                                          else classify_tier(clean_query, detail=detail))
             remember_draft(reply)
             yield from respond(reply, tier, preference=voice_preference if can_voice else False)

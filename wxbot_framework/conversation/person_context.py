@@ -1,5 +1,6 @@
 """按当前话题定向读取成员原话；身份和消息范围由程序约束。"""
 from datetime import timedelta
+from collections import Counter
 import logging
 
 logger = logging.getLogger(__name__)
@@ -21,6 +22,7 @@ PERSON_GUIDANCE = ("聊到成员时优先使用【相关成员原话】回答当
                    "不要用‘缺现实资料、不了解全部、摸不清本人’占篇幅；不相关的旧记忆与旧梗不用凑进来。"
                    "优先概括本人原话中的可观察特点，不主动扩写生图是否成功、审核先后、具体次数或动机。"
                    "资料只是节选，不能说他总共只提了几次；转述与玩笑不得写成本人现实经历。"
+                   "问 MBTI 时，区分发言里能观察到的习惯和你据此作出的猜测。"
                    "任务进度只按明确的任务阶段回答，没有该阶段就不说图是否生成或发出。"
                    "直接回答当前话题，不重提你上次怎么回答、是否漏看或答得敷衍，除非用户正在要求纠错。"
                    "资料不足时说清缺哪部分，不用泛泛调侃替代答案。")
@@ -33,8 +35,17 @@ def person_context(members, knowledge, jev, room, question, *, history=(), befor
     recent = [{"name": r.get("speaker_name", ""), "text": r["text"][:300]}
               for r in history[-8:]]
     state = {"当前话语": question, "前文": recent, "引用": quote}
-    explicit = [p for p in candidates if any(len(name) >= 2 and name in question
-                for name in (p['name'], *p['aliases']))]
+    # 此处是普通聊天的附加背景。未绑定昵称可能只是正文里的副词；
+    # 明确点名查发言已由本人搜索核实，此处的称呼重合不能选中任何一方。
+    names = Counter(label.casefold() for p in candidates
+                    for label in set((p["name"], *p["aliases"])) if label)
+    ambiguous = {p["wxid"] for p in candidates if any(label in question and
+                 (not p["registered"] or names[label.casefold()] > 1) for label in (p["name"], *p["aliases"]))}
+    candidates = [p for p in candidates if p["wxid"] not in ambiguous]
+    explicit = [p for p in candidates if p["registered"] and any(len(name) >= 2 and name in question
+                for name in (p["name"], *p["aliases"]))]
+    if ambiguous and not explicit:
+        return []
     selected = list(explicit)
     # 每道题的目标固定，模型只能判断已存在的本群人物，不能返回新的身份。
     for start in range(0, len(candidates), 60):
@@ -54,20 +65,15 @@ def person_context(members, knowledge, jev, room, question, *, history=(), befor
             if score >= 0.85:
                 selected.append(person)
     if not selected:
-        # 明确且唯一的名字仍能读取；模糊代词留给回复询问，不猜身份。
-        selected = [p for p in candidates if any(name and name in question
-                    for name in (p['name'], *p['aliases']))]
-    if not selected:
         return []
     per_person = max(1, 60 // len(selected))
     rows = []
     since = members.now() - timedelta(days=7)
     for person in selected:
         source = members.recent_rows(room, sender_id=person['wxid'], before_id=before_id,
-                                     since=since, limit=per_person, context=True, include_commands=True)
+                                     since=since, limit=per_person, context=True, include_commands=True,
+                                     firsthand=True, members_only=True)
         for row in source:
-            if row.get('context_kind') == 'forwarded':
-                continue
             rows.append({"id": row['id'], "name": person['name'], "time": str(row['received_at']),
                          "text": row['text']})
     if not rows:

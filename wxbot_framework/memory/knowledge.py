@@ -295,25 +295,49 @@ class KnowledgeStore(KnowledgeAdminMixin):
                                    "is_bot": entity["wxid"] == self.account})
             return candidates
 
-    def conversation_people(self, room):
-        """只供本地检索的已绑定人物；身份字段不进入群回复。"""
+    def conversation_people(self, room, *, for_search=False):
+        """按本群留存的发送账号整理称呼；微信名只用作查找线索。"""
         with self.lock:
             self._room(room)
             entities = {e["wxid"]: e for e in self._entities(room) if e["status"] == "active" and e["wxid"]}
-            seen = self.connection().execute("SELECT wxid FROM room_members WHERE account=? AND room=?",
+            seen = self.connection().execute("SELECT wxid FROM room_members WHERE account=? AND room=? ORDER BY wxid",
                                              (self.account, room)).fetchall()
+            observed = {}
+            if for_search:
+                for row in self.connection().execute("SELECT wxid,name FROM room_wechat_names WHERE account=? AND room=?",
+                                                     (self.account, room)):
+                    observed.setdefault(row["wxid"], []).append(row["name"])
             result = []
             for row in seen:
                 wxid = row["wxid"]
                 if wxid == self.account:
                     continue
                 entity = entities.get(wxid)
-                name = self.members.display_name(wxid, room) or (entity["name"] if entity else "")
-                if not name or name == "未绑定成员":
+                member = self.members.find_by_wxid(wxid, room)
+                name = member.display_name if member else self.members.safe_wechat_name(wxid, room)
+                name = name or (entity["name"] if entity else "")
+                if not name and not for_search:
                     continue
-                aliases = parse_aliases(entity["aliases"]) if entity else []
+                aliases = set(parse_aliases(entity["aliases"])) if entity else set()
+                if entity:
+                    aliases.add(entity["name"])
+                if member:
+                    aliases.update((member.name, *member.aliases))
+                aliases = sorted(a for a in aliases if a != name and
+                                 not self.members.nickname_blocked(room, name_key(a), wxid=wxid))
+                nicknames, collisions = [], []
+                if for_search:
+                    for nickname in observed.get(wxid) or [self.members.wechat_name(wxid)]:
+                        if nickname and not self.members.nickname_blocked(room, name_key(nickname), wxid=wxid):
+                            # 已隔离的同名旧档案没有可检索的身份，不能据此否定微信记录中的唯一发言账号。
+                            clash = self.members.is_impersonating_name(wxid, room, nickname, active_profiles_only=True)
+                            labels = collisions if clash else nicknames
+                            labels.append(nickname)
+                    if not name and nicknames:
+                        name = nicknames[-1]
                 result.append({"id": entity["id"] if entity else "member:" + wxid,
-                               "name": name, "aliases": aliases, "wxid": wxid})
+                               "name": name or "", "aliases": aliases, "wxid": wxid,
+                               "registered": bool(member or entity), "nicknames": nicknames, "collisions": collisions})
             return result
 
     def profile_material(self, room, entity_id):

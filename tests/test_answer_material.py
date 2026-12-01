@@ -189,6 +189,54 @@ class ChatEvidenceTests(unittest.TestCase):
             self._reply(message, message.text)
         self.assertIn("阿青最后定的是北门。", self.fixture.backend.texts[-1][1])
 
+    def test_person_nickname_correction_uses_only_the_named_speakers_words_in_final_reply(self):
+        self.fixture.members.register("阿青", ROOM, "wxid_qing")
+        self.fixture.message("我周末常去看展。", sender="wxid_qing", data={"sender_wechat_name": "确实"})
+        self.fixture.message("他喜欢去打猎。", sender="wxid_other")
+        self.fixture.members.record_bot_reply(ROOM, "我没找到阿青的记录。")
+        message = self.fixture.message("他的微信昵称叫确实，按他自己的聊天记录分析。")
+        prompts = []
+
+        class Model:
+            def complete_json(self, system, user, **options):
+                raise AssertionError("指定对象的原话可在本地直接取得")
+
+            def complete_text(self, system, user, **options):
+                prompts.append(user)
+                return "阿青提过周末常去看展。"
+
+        self.ctx._llm = Model()
+        self.ctx._jev = Mock()
+        self.ctx._jev.noul.side_effect = lambda state, questions, **kw: [0.02] * len(questions)
+        with patch("plugins.mention_chat.turn_intents", return_value={"correction"}):
+            self._reply(message, message.text)
+        self.assertIn("阿青提过周末常去看展", self.fixture.backend.texts[-1][1])
+        self.assertTrue(prompts)
+        self.assertTrue(all("我周末常去看展" in p and "打猎" not in p and "没找到阿青" not in p for p in prompts))
+
+    def test_duplicate_nickname_asks_for_an_original_instead_of_writing_an_analysis(self):
+        for sender in ("wxid_one", "wxid_two"):
+            self.fixture.message("私下说过的话", sender=sender, data={"sender_wechat_name": "同名者"})
+        message = self.fixture.message("他的微信昵称叫同名者，根据聊天记录分析")
+        self.ctx._llm = Mock()
+        self._reply(message, message.text)
+        reply = self.fixture.backend.texts[-1][1]
+        self.assertIn("引用", reply)
+        self.assertNotIn("私下说过", reply)
+        self.ctx._llm.complete_text.assert_not_called()
+
+    def test_named_local_search_with_search_verb_never_calls_public_search(self):
+        self.fixture.members.register("阿青", ROOM, "wxid_qing")
+        self.fixture.message("今天出门要带伞", sender="wxid_qing")
+        self.plugin.tools = read_tool_options({})
+        message = self.fixture.message("帮我搜一下阿青之前在群里说过的话")
+        self.ctx._llm = Mock()
+        self.ctx._llm.complete_text.return_value = "阿青说今天出门要带伞。"
+        with patch.object(MentionTools, "search") as public:
+            self._reply(message, message.text)
+        public.assert_not_called()
+        self.assertIn("带伞", self.fixture.backend.texts[-1][1])
+
     def test_preparation_timeout_leaves_firsthand_material_and_sixty_seconds_for_text(self):
         self.fixture.message("路线定了，走北门。", sender="wxid_other")
         for number in range(13):

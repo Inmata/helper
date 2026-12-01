@@ -131,17 +131,19 @@ class ConversationHistory:
             self.rollover()
             day = self._day_bounds()[0]
             db = members.connection()
-            anchor = self.message_id(message)
+            source = self._message_row(message)
             state = db.execute("SELECT generation,context_floor FROM chat_buffers WHERE account=? AND room=?",
                                (members.account, message.chat_id)).fetchone()
-            if anchor is None or anchor <= state[1]:
+            if source is None or source["id"] <= state[1]:
                 raise SnapshotExpired("当前消息已被重置")
+            anchor = source["id"]
             group = self.recent_rows(message.chat_id, limit=group_limit, before_id=anchor, context=True)
             member = members.find_by_wxid(message.sender_id, message.chat_id)
             name = member.name if member else members.safe_wechat_name(message.sender_id, message.chat_id) or "群友"
             if group_only:
                 return ConversationSnapshot(message.chat_id, day, state[0], name, (), message.text,
-                                            tuple(self.label_speakers(group, message.chat_id)), anchor)
+                                            tuple(self.label_speakers(group, message.chat_id)), anchor,
+                                            anchor_time=source["received_at"])
             previous = self.recent_rows(message.chat_id, limit=10, sender_id=message.sender_id,
                                         before_id=anchor, context=True)
             # 真实收发顺序（含机器人自己的回复）用于多轮承接，30 分钟无新消息视为换话题。
@@ -155,7 +157,7 @@ class ConversationHistory:
             participants = tuple((tag, person.name, person.aliases)
                                  for tag, _, person in speakers.values() if person is not None)
             return ConversationSnapshot(message.chat_id, day, state[0], name, tuple(previous), message.text,
-                                        tuple(group), anchor, tuple(history), "P1", participants)
+                                        tuple(group), anchor, tuple(history), "P1", participants, source["received_at"])
 
     @contextmanager
     def delivery_guard(self, snapshot):
@@ -178,7 +180,7 @@ class ConversationHistory:
         native_name = message.data.get("sender_wechat_name")
         if native_name:
             try:
-                members.remember_wechat_name(message.sender_id, native_name)
+                members.remember_wechat_name(message.sender_id, native_name, room=message.chat_id)
             except MemberError:
                 pass
         at_names = message.data.get("at_member_names")
@@ -292,14 +294,17 @@ class ConversationHistory:
                     (members.account, room, members.account, text.strip(), now, "bot-reply", source_id))
                 return result.rowcount > 0
 
-    def message_id(self, message):
+    def _message_row(self, message):
         members = self.members
         with self._lock:
-            row = members.connection().execute("""SELECT id FROM messages WHERE account=? AND room=?
+            return members.connection().execute("""SELECT id,received_at FROM messages WHERE account=? AND room=?
                 AND sender_id=? AND session_id=? AND sequence=? AND text=? ORDER BY id DESC LIMIT 1""",
                 (members.account, message.chat_id, message.sender_id, message.session_id,
                  message.sequence, message.text)).fetchone()
-            return row[0] if row else None
+
+    def message_id(self, message):
+        row = self._message_row(message)
+        return row["id"] if row else None
 
     def latest_id(self, room):
         members = self.members
@@ -310,7 +315,7 @@ class ConversationHistory:
 
     def recent_rows(self, room, *, limit=200, sender_id=None, before_id=None, since=None, until=None,
                     context=False, include_bot=False, continuity_seconds=None, include_commands=False, keywords=(),
-                    after_id=None, earliest=False, reference=None):
+                    after_id=None, earliest=False, reference=None, firsthand=False, members_only=False):
         members = self.members
         if room not in members.groups or type(limit) is not int or not 1 <= limit <= 5000:
             raise MemberError("查询需要已启用的群，条数应为 1—5000")
@@ -320,6 +325,11 @@ class ConversationHistory:
             if not include_bot:
                 sql += " AND bot_generated=0"
             values = [members.account, room]
+            if firsthand:
+                sql += " AND context_kind<>'forwarded' AND text NOT LIKE '[合并转发]%'"
+            if members_only:
+                sql += " AND is_self=0 AND sender_id<>?"
+                values.append(members.account)
             if reference is not None:
                 native_id, text = reference
                 sql += " AND ((?<>'' AND context_message_id=?) OR (?<>'' AND text=?))"

@@ -486,7 +486,7 @@ def gather_local_material(model, evidence, question, quote, request, *, previous
                 if request:
                     continue
                 return AnswerMaterial((), (), (), (issue,))
-            if label not in ("请求人", "本次艾特", "引用作者", "转发者"):
+            if label not in ("请求人", "我", "本人", "我自己", "本次艾特", "引用作者", "转发者"):
                 person = evidence.people[key]
                 identifiers = (person["name"], *person["aliases"], *person["nicknames"])
                 if not any(unicodedata.normalize("NFKC", s).casefold() in mentioned for s in identifiers if s):

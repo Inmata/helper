@@ -164,7 +164,7 @@ class ConversationEvidence:
         except MemberError as error:
             raise ContextToolError() from error
         accounts = None
-        if name == "请求人":
+        if name in ("请求人", "我", "本人", "我自己"):
             accounts = {self.message.sender_id}
         elif name == "本次艾特":
             accounts = set(self.message.data.get("at_members", ())) - {self.members.account}

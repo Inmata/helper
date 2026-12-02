@@ -748,7 +748,7 @@ class ChatEvidenceTests(unittest.TestCase):
             def complete_json(self, system, user, **options):
                 task = json.loads(user)
                 if "当前日期" in task:
-                    return {"需要群内资料": True, "人物": ["阿青", "方脸"], "来源": ["原话"], "答复方式": "常规"}
+                    return {"需要群内资料": True, "人物": ["我", "方脸"], "来源": ["原话"], "答复方式": "常规"}
                 people = list(task["任务"]["已确认的人物"])
                 seen_targets.append(people)
                 self.step += 1

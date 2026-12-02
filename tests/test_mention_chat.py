@@ -458,6 +458,7 @@ class FakeCtx:
         class Client:
             def complete_text(self, system, user, **options):
                 ctx.completions += 1
+                ctx.last_system = system
                 ctx.last_user = user
                 # 后续回合可为各次模型请求准备不同正文。
                 if isinstance(ctx.reply_text, list):
@@ -727,6 +728,15 @@ class MentionDeliveryTests(unittest.TestCase):
         self.assertEqual(ctx.client.complete_text.call_count, 2)
         self.assertEqual(ctx.sent, [("reply_at", "八点集合。")])
         status.submit.assert_not_called()
+
+    def test_song_help_in_chat_uses_current_voice_capability(self):
+        for supported in (True, False):
+            with self.subTest(supported=supported):
+                plugin, ctx = self.build("【文字】可以聊。")
+                ctx.capabilities = {"voice.send"} if supported else set()
+                plugin.on_message(mention("怎么全是清唱"), ctx)
+                self.assertEqual("/点歌 伴奏 歌名" in ctx.last_system, supported)
+                self.assertEqual("当前连接无法发送微信语音条" in ctx.last_system, not supported)
 
     def test_song_request_and_followup_use_normal_chat_and_voice_preference(self):
         turns = self.members.turns = ConversationTurns()

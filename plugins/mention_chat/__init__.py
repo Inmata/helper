@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from .._shared import idiom_state
 from .cold_reply import COMMAND as COLD_COMMAND, LIST_COMMAND as COLD_LIST_COMMAND, ColdReply
 from .reply_actions import FORMAT_SECONDS, ReplyActions
-from .song_request import Songbook, command_song, follow_song, nickname_call
+from .song_request import SONG_CAPABILITY, Songbook, command_song, follow_song, nickname_call
 from .image_plan import ImageProfiles
 from .image_reply import EDIT_HINT, PROGRESS_WORDS, ImageReply
 from .portraits import MAX_REFERENCES, SELF_AVATAR_HINT, asks_portrait_list
@@ -944,6 +944,7 @@ class Plugin:
             display = self.members.at_display_name(message.sender_id, message.chat_id) or snapshot.speaker_name
             budget = 1023 - len(("@" + display + "\u2005\n").encode("utf-8"))
             voice_supported = "voice.send" in getattr(ctx, "capabilities", ())
+            voice_capability = VOICE_CAPABILITY + SONG_CAPABILITY if voice_supported else "当前连接无法发送微信语音条。"
             with work("理解问题", prepare_until):
                 intents = {"photo_inventory"} if inventory else set()
                 if not (inventory or personal):
@@ -972,7 +973,7 @@ class Plugin:
                         "群友直接对你聊这张头像时按档案照接话。引用和转述中的人称按原话的发言者与对象理解。"
                         "这里只确认照片归属，照片内容、挑选经过和微信头像状态没有记录。")
             if "correction" in intents or (previous and previous.voice_action and not clean_query):
-                self_facts["语音能力"] = VOICE_CAPABILITY if voice_supported else "当前连接只可发文字。"
+                self_facts["语音能力"] = voice_capability
             if previous and previous.voice_action and not clean_query:
                 self_facts["同一发言者上一轮的语音结果"] = previous.voice_action
             if "correction" in intents and not personal:
@@ -986,7 +987,7 @@ class Plugin:
                 self_facts["群友原话"] = [row for row in originals if row["发言人"] != "机器人"]
                 snapshot = replace(snapshot, history=tuple(row for row in snapshot.history
                                    if not (row.get("bot_generated") or row.get("is_self"))))
-                if previous and previous.voice_action and (not raw_quote or any(r["形式"] == "朗读语音" for r in own_lines)):
+                if previous and previous.voice_action and (not raw_quote or any(r["形式"] == "微信语音" for r in own_lines)):
                     self_facts["同一发言者上一轮的语音结果"] = previous.voice_action
 
             corrections = getattr(ctx.knowledge, "corrections", None)
@@ -1398,6 +1399,7 @@ class Plugin:
                 options["system"] = SYSTEM + VOICE_PROMPT
                 if fixed_voice:
                     options["system"] += FIXED_VOICE_PROMPT
+            options["system"] = options.get("system", SYSTEM) + "\n" + voice_capability
             if fresh:
                 options["system"] = options.get("system", SYSTEM) + (
                     "\n本轮核实的是近期可能变动的公开状态。以本轮可核对的公开资料为准，"
@@ -1492,7 +1494,7 @@ class Plugin:
                 return
             review_facts = self_facts
             if not review_facts and VOICE_ACTION_WORDS.search(reply):
-                review_facts = {"语音能力": VOICE_CAPABILITY}
+                review_facts = {"语音能力": voice_capability}
             checked_search = any(item.tool == "search" and item.ok for item in outcome.results)
             group_attribution = bool(GROUP_ATTRIBUTION.search(clean_query))
             for attempt in range(2):

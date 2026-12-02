@@ -111,7 +111,7 @@ def correction_evidence(jev, members, snapshot, message, question, *, quote=None
                                 since=members.now() - timedelta(days=14), keywords=tuple(sorted(terms))) if terms else []
     peers = members.label_speakers(related(reversed(peers), 6), snapshot.room)
     own = [direct] if direct is not None else related(rows, 6)
-    evidence = [{"编号": row["id"], "时间": row["received_at"], "形式": "朗读语音" if row["context_kind"] == "voice" else "文字",
+    evidence = [{"编号": row["id"], "时间": row["received_at"], "形式": "微信语音" if row["context_kind"] == "voice" else "文字",
                  "发言人": row.get("speaker_name", "机器人"), "本人": row.get("sender_id") == message.sender_id,
                  "原话": strip_at_labels(row["text"])} for row in (*own, *peers)]
     if direct is not None or jev is None or not evidence:

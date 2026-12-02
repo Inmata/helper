@@ -13,6 +13,10 @@ from wxbot_framework.integrations.llm import LLMError
 from wxbot_framework.integrations.voice_encode import song_voice_clip
 
 
+SONG_CAPABILITY = ("群聊点歌播放正式曲库里预先录好的歌曲片段。默认清唱；想听人声加伴奏，可以说“带伴奏唱《歌名》”"
+                   "或发 /点歌 伴奏 歌名。问到片段长度或缺了哪一段时，说明播放的是已录选段；具体选段原因要有制作记录。")
+
+
 def nickname_call(text, aliases):
     names = sorted({"A姐", "A 姐", "A哥", *aliases}, key=len, reverse=True)
     for name in names:

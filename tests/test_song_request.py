@@ -3,13 +3,15 @@ from pathlib import Path
 import sys
 import unittest
 import wave
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from plugins.mention_chat import Plugin
 from plugins.mention_chat.reply_actions import ReplyActions
 from plugins.mention_chat.song_request import Songbook, follow_song
 from support.recyclable_tempdir import RecyclableTemporaryDirectory
 from wxbot_framework.conversation.members import MemberStore
+from wxbot_framework.conversation.mention_tools import _within
+from wxbot_framework.integrations.reply_budget import remaining
 from wxbot_framework.integrations.voice_encode import TENCENT_HEADER, prepare_voice
 from wxbot_framework.messaging.message import VoiceSubmission
 from wxbot_framework.sdk import Message, PluginContext, ServiceFacade
@@ -108,15 +110,39 @@ class SongTests(unittest.TestCase):
 
     def test_plain_title_delivers_when_bot_cannot_load_the_audio_decoder(self):
         self.set_route([0.99, 0.01, 0.01])
-        class Model:
-            def complete_json(inner, system, user, **options):
-                return {"歌名": "雨爱", "歌手": "", "版本": ""}
-        self.ctx._llm = Model()
-        with patch.dict(sys.modules, {"miniaudio": None, "numpy": None}):
+        self.ctx._llm = Mock()
+        self.ctx._llm.complete_json.side_effect = TimeoutError
+        with (patch.dict(sys.modules, {"miniaudio": None, "numpy": None}),
+              self.assertLogs(self.ctx.logger, "WARNING")):
             self.post("A姐，唱雨爱")
+        self.ctx._llm.complete_json.assert_called_once()
         self.assertEqual(len(self.backend.voices), 1)
         self.assertEqual(prepare_voice(self.backend.voices[0][1])[1], 500)
         self.assertEqual(self.backend.texts, [])
+
+    def test_current_catalog_aliases_ambiguity_and_explicit_artist(self):
+        rows = [{"title": "明天", "artist": name, "aliases": ["Tomorrow!"],
+                 "audio": "确认稿.wav", "vocalAudio": "人声.wav"} for name in ("甲", "乙")]
+        (self.root / "曲库.json").write_text(json.dumps({"songs": rows}), "utf-8")
+        self.set_route([0.99, 0.01, 0.01])
+        self.ctx._llm = Mock()
+        self.ctx._llm.complete_json.side_effect = TimeoutError
+        with self.assertLogs(self.ctx.logger, "WARNING"):
+            self.post("@A姐 唱Tomorrow!")
+            self.assertIn("甲的《明天》、乙的《明天》", self.backend.texts[-1])
+            self.post("@A姐 带伴奏唱一首乙的《明天》")
+            self.post("@A姐 唱一首丙的《明天》")
+        self.assertEqual([prepare_voice(v)[1] for _, v in self.backend.voices], [1000])
+        row = self.members.connection().execute("SELECT title,artist FROM song_wishes").fetchone()
+        self.assertEqual(tuple(row), ("明天", "丙"))
+
+    def test_text_route_never_consults_catalog_even_for_an_exact_title(self):
+        self.set_route([0.01, 0.01, 0.01])
+        with (patch.object(self.plugin.songs, "catalog", side_effect=AssertionError("聊天进入了曲库")),
+              patch.object(self.plugin, "_reply_turn", return_value=iter(())) as chat):
+            self.post("@A姐 唱雨爱")
+            chat.assert_called_once()
+        self.assertFalse(self.backend.voices)
 
     def test_missing_duplicate_admin_and_fulfilled(self):
         self.set_route([0.99, 0.01, 0.01])
@@ -149,11 +175,15 @@ class SongTests(unittest.TestCase):
         self.set_route([0.99, 0.01, 0.01])
         class Model:
             def complete_json(inner, system, user, **options):
+                self.assertGreater(remaining(60), 15)
                 task = json.loads(user)
                 self.assertEqual(task["引用"], "我最近喜欢《雨爱》")
+                self.assertEqual(task["正式曲库"], [{"歌名": "雨爱", "别名": [], "歌手": "杨丞琳", "版本": ""}])
                 return {"歌名": "雨爱", "歌手": "", "版本": ""}
         self.ctx._llm = Model()
-        self.post("A姐，唱这首", data={"quote": {"fromusr": "wxid_other", "text": "我最近喜欢《雨爱》"}})
+        with patch("plugins.mention_chat.song_request._within", wraps=_within) as timed:
+            self.post("A姐，唱这首", data={"quote": {"fromusr": "wxid_other", "text": "我最近喜欢《雨爱》"}})
+        self.assertEqual(timed.call_args.args[1], 20)
         self.assertEqual(len(self.backend.voices), 1)
 
     def test_catalog_and_clip_failure_are_not_wishes(self):

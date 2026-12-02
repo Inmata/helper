@@ -675,7 +675,7 @@ class Plugin:
                 yield
         turn = turns.open(message, question, depth) if turns is not None else None
         try:
-            delivered = self.songs.respond(message, ctx, action, guard, send_guard)
+            delivered = self.songs.respond(message, ctx, action, guard, send_guard, self.image_reply.stopped)
             if delivered and turn:
                 turns.sent(turn, delivered, voice_action="点歌")
         finally:
@@ -683,7 +683,6 @@ class Plugin:
                 turns.close(turn)
 
     def _deliver_steps(self, message, ctx, question, action, snapshot, personality, turns, source, depth, game):
-        from .song_request import resolve_song_request
         from wxbot_framework.conversation.tool_router import ActionDecision
         if not self.actions.claim_step(message, -1):
             return
@@ -725,9 +724,8 @@ class Plugin:
             elif kind in ("create", "edit"):
                 self.image_reply.request(message, ctx, prompt, mode=kind, cold=self.cold, previous_prompt=action.previous_prompt)
             else:
-                song = ActionDecision(kind)
-                if kind in ("song", "song_any"):
-                    song = resolve_song_request(ctx, song, [requirement, "", verified], self.image_reply.stopped)
+                evidence = (requirement, "", verified) if kind in ("song", "song_any") else ()
+                song = ActionDecision(kind, song_evidence=evidence)
                 self._deliver_song(message, ctx, question, song, snapshot, personality, turns, depth)
         if missing and self.actions.claim_step(message, 0):
             note = next(iter(missing.values()))

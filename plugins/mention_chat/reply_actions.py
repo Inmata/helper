@@ -6,7 +6,7 @@ from collections import OrderedDict
 from datetime import timedelta
 from dataclasses import replace
 
-from .song_request import follow_song, resolve_song_request
+from .song_request import follow_song
 from wxbot_framework.conversation.answer_material import gather_local_material
 from wxbot_framework.conversation.evidence_tools import ConversationEvidence
 from wxbot_framework.conversation.person_search import resolve_request, search_reply
@@ -151,7 +151,7 @@ def choose_format(ctx, message, snapshot, text, previous_prompt, stopped, *, jus
         evidence = [text, context["引用"]["正文"], *(r["内容"] for r in recent[-4:])]
         if last_song.startswith("唱了"):
             evidence.append(last_song)
-        decision = resolve_song_request(ctx, decision, evidence, stopped)
+        decision = replace(decision, song_evidence=tuple(evidence))
     return decision, origin, error
 
 

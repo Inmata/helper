@@ -87,6 +87,7 @@ class ActionDecision:
     version: str = ""
     steps: tuple = ()
     a_cappella: bool = True
+    song_evidence: tuple[str, ...] = ()
 
 
 def _threshold(value, name):

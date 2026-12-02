@@ -31,15 +31,22 @@ SIMPLE_TITLE = re.compile(
     r"(?:我(?:想|要)听|(?:请|帮我|给我)?(?:清唱|唱|来|放|点)(?:一?首|一下|个)?)?\s*"
     r"(?:(?P<artist>[^《》的，。？！,!?]{1,40})的)?《(?P<title>[^《》]{1,80})》"
     r"(?:的?(?P<style>清唱版?|伴奏版|带伴奏版))?[吧呗嘛啊呀啦！!。？?\s]*")
+PLAY_PREFIX = re.compile(r"(?:麻烦|请)?你?(?:能不能|可不可以|可以|能)?(?:现在)?(?:帮我|给我)?\s*"
+                         r"(?P<style>带伴奏|加伴奏|不要伴奏|清唱)?\s*(?:清唱|唱|点播|播放|点|放|来|我想听|我要听|想听)\s*")
+PLAY_ENDING = re.compile(r"(?:好吗|好不好|可以吗|行吗|[吧呗嘛啊呀啦吗])?[！!。？?\s]*$")
+PLAY_STYLE = re.compile(r"^(.+?)\s*的?\s*(清唱版?|纯人声版?|带伴奏版?|伴奏版)$")
+QUOTED_TARGET = re.compile(r"(?:([^《》的，。？！,!?]{1,40})的\s*)?《([^《》]{1,80})》")
 FOLLOW_STYLE = re.compile(r"(?:把)?(?:这首歌?|刚才那首|上一首)?(?:再|也)?(?:换回|换成|换个|换|来个|来|要|听)?"
                           r"(?:个)?(?P<style>清唱|纯人声|不要伴奏|加上伴奏|加伴奏|带伴奏|有伴奏|伴奏)(?:版)?(?:的)?[吧呗啊！!。？?\s]*")
 SENT_SONG = re.compile(r"唱了(?P<artist>.*?)的《(?P<title>[^《》]+)》(?:（(?P<version>[^（）]+)）)?")
 RANDOM_SONG = re.compile(r"(?:请|给我|帮我)?(?:随便|随机)?(?:来|清唱|唱|点|放|听)(?:一?首)?(?:歌|清唱版?)?[吧呗嘛啊呀啦！!。？?\s]*")
 TARGET_PROMPT = """从当前点歌、明确引用与同一人的相关往来提取歌曲和唱法。只返回 JSON，键为 歌名、歌手、版本、清唱、任选。
+用正式曲库的歌名、别名、歌手和版本比对请求。歌名可返回请求人说的别名。同名时只保留请求人指定的条件。点了库外歌曲或歌手版本时保留原话，不能改选库中相似的曲目。
 歌名、指定的原唱和版本都要从原话逐字摘取，不从常识补歌手。星瞳和 A 姐作为演唱请求的接收人不用填。
 版本只填点歌人指定的原曲版本如现场版。清唱单独填 JSON 布尔值，默认 true。本轮要清唱、只听人声、不要 BGM 或没提伴奏都是 true。只有本轮明确要带伴奏、加背景音乐或不要清唱才填 false。要伴奏版仍然要唱人声。
 只要求随便唱一首时任选为 true，即使指定了要不要伴奏，歌名仍留空。点了具体歌曲、歌手或指代某首时任选为 false。
 引用与历史只用于辨认歌曲。指代优先看明确引用，其次看最近实际唱过的歌；新点一首不继承唱法。指代不清或多首无法选定时歌名留空。缺少的字符串留空。"""
+SONG_TARGET_SECONDS = 20
 
 
 def follow_song(text, transcript):
@@ -61,20 +68,25 @@ def command_song(args):
     return ActionDecision("song" if title else "song_any", title=title, a_cappella=style not in ("伴奏", "带伴奏"))
 
 
-def resolve_song_request(ctx, decision, evidence, stopped):
+def resolve_song_request(ctx, decision, songs, stopped):
+    evidence = decision.song_evidence
     current = evidence[0].strip()
-    match = SIMPLE_TITLE.fullmatch(current)
-    if match and not re.search(r"你唱|想听|帮我|来首|给我唱|伴奏|清唱|BGM|人声", match["artist"] or "", re.I):
-        return replace(decision, mode="song", title=match["title"].strip(), artist=(match["artist"] or "").strip(),
-                       a_cappella="伴奏" not in (match["style"] or ""))
     if decision.mode == "song_any" and RANDOM_SONG.fullmatch(current):
         return decision
-    task = {"当前点歌": evidence[0], "引用": evidence[1], "与请求人的近期往来": evidence[2:]}
+    task = {"当前点歌": current, "引用": evidence[1], "与请求人的近期往来": evidence[2:],
+            "正式曲库": [{"歌名": s.title, "别名": s.aliases, "歌手": s.artist, "版本": s.version} for s in songs]}
     try:
         values = _within(lambda: ctx.llm.complete_json(TARGET_PROMPT, json.dumps(task, ensure_ascii=False),
-                                                       max_tokens=180, repair=False), 8, stopped)
-    except (LLMError, TimeoutError, ValueError):
-        return replace(decision, mode="song")
+                                                       max_tokens=180, repair=False), SONG_TARGET_SECONDS, stopped)
+    except (LLMError, TimeoutError, ValueError) as exc:
+        ctx.logger.warning("点歌曲名提取失败：%s", type(exc).__name__)
+        values = None
+    # 即使模型超时或从历史选错歌，明确写在本轮的点名和唱法仍以原话为准。
+    named = named_song(current, songs)
+    if named:
+        return named
+    if values is None:
+        return replace(decision, mode="song", error="song_target_unavailable")
     fields = []
     for key in ("歌名", "歌手", "版本"):
         value = values.get(key, "")
@@ -108,6 +120,16 @@ def title_version(title, version):
     return title, version
 
 
+def play_targets(body, solo):
+    # 歌名本身可能带量词、语气词或标点，先匹配完整原文。
+    for target in dict.fromkeys((body, re.sub(r"^(?:一?首|一段|一下|个)\s*", "", body))):
+        for phrase in dict.fromkeys((target, PLAY_ENDING.sub("", target).rstrip())):
+            yield phrase, solo
+            style = PLAY_STYLE.fullmatch(phrase)
+            if style:
+                yield style[1].rstrip(), "伴奏" not in style[2]
+
+
 @dataclass(frozen=True)
 class Song:
     title: str
@@ -118,9 +140,34 @@ class Song:
     vocal_audio: Path | None = None
 
     def matches(self, title, artist, version):
-        return (norm(title) in {norm(s) for s in (self.title, *self.aliases)}
-                and (not artist or norm(artist) == norm(self.artist))
-                and (not version or norm(version) == norm(self.version)))
+        if (artist and norm(artist) != norm(self.artist)) or (version and norm(version) != norm(self.version)):
+            return False
+        names = {norm(s) for s in (self.title, *self.aliases)}
+        key = norm(title)
+        if key in names:
+            return True
+        performer = norm(self.artist)
+        return any(key.startswith(prefix) and key[len(prefix):] in names for prefix in (performer + "的", performer))
+
+def named_song(text, songs):
+    title, version = title_version(text, "")
+    if any(song.matches(title, "", version) for song in songs):
+        return ActionDecision("song", title=title, version=version)
+    prefix = PLAY_PREFIX.match(text)
+    if prefix:
+        for target, solo in play_targets(text[prefix.end():].strip(), prefix["style"] not in ("带伴奏", "加伴奏")):
+            title, version = title_version(target, "")
+            quoted = QUOTED_TARGET.fullmatch(title)
+            artist = ""
+            if quoted:
+                artist, title = quoted[1] or "", quoted[2]
+            if any(song.matches(title, artist, version) for song in songs):
+                return ActionDecision("song", title=title, artist=artist, version=version, a_cappella=solo)
+    match = SIMPLE_TITLE.fullmatch(text)
+    if match and not re.search(r"你唱|想听|帮我|来首|给我唱|伴奏|清唱|BGM|人声", match["artist"] or "", re.I):
+        return ActionDecision("song", title=match["title"].strip(), artist=(match["artist"] or "").strip(),
+                              a_cappella="伴奏" not in (match["style"] or ""))
+
 
 class Songbook:
     def __init__(self, directory=None):
@@ -144,7 +191,7 @@ class Songbook:
                                self.directory / vocal if vocal else None))
         return result
 
-    def respond(self, message, ctx, action, guard, send_guard):
+    def respond(self, message, ctx, action, guard, send_guard, stopped):
         def reply(text):
             return text if ctx.reply(message, text, delivery_guard=send_guard) else ""
 
@@ -153,6 +200,8 @@ class Songbook:
         except (OSError, ValueError, TypeError, KeyError) as exc:
             ctx.logger.warning("点歌读取正式曲库失败：%s", exc)
             return reply("这会儿读不到曲库，等会儿再点一下吧。")
+        if action.song_evidence:
+            action = resolve_song_request(ctx, action, songs, stopped)
         if action.mode == "song_list":
             return reply("现在能唱这些歌：" + "、".join(label(s.title, "", s.version) for s in songs)
                          if songs else "曲库现在还是空的。")
@@ -163,7 +212,9 @@ class Songbook:
             candidates = random.sample(pool, len(pool))
         else:
             if not action.title:
-                return reply("你想听的那首叫什么？同名歌可以带上歌手。")
+                if action.error == "song_target_unavailable":
+                    return reply("这次没能识别点歌要求。可以直接发 /点歌 歌名。")
+                return reply("你想听哪首歌？")
             title, version = title_version(action.title, action.version)
             candidates = [s for s in songs if s.matches(title, action.artist, version)]
             if not candidates:

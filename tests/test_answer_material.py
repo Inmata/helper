@@ -780,3 +780,17 @@ class ChatEvidenceTests(unittest.TestCase):
             budget.remaining(2, kind="jev")
         with self.assertRaises(ReplyCallLimit):
             budget.remaining(2, kind="jev")
+
+    def test_split_topic_and_person_history_probabilities_still_trigger_lookup(self):
+        from types import SimpleNamespace
+        from wxbot_framework.conversation.answer_material import material_needs
+        snapshot = SimpleNamespace(speaker_name="测试群友", generation=1, history=())
+        judge = Mock()
+        judge.choices.return_value = {
+            "scope": {"recent": 0.52, "profile": 0.0, "fact": 0.08, "research": 0.4, "other": 0.0},
+            "history": {"topic": 0.44, "person": 0.4, "bot": 0.0, "material": 0.02, "none": 0.14},
+            "public": {"yes": 0.0, "no": 1.0},
+            "correction": {"yes": 0.0, "no": 1.0},
+        }
+        intent = material_needs(judge, "搜索今天相关的历史记录 点评我和方脸的争论", snapshot, None, None)
+        self.assertEqual(intent.history, "topic")

@@ -101,15 +101,19 @@ def material_needs(judge, question, snapshot, quote, previous):
             best != "profile" or scores["profile"] + scores["research"] < 0.75):
         route = "按需" if scores.get("other", 0) > scores.get("recent", 0) else "近期点评"
     correction = choices["correction"]["yes"] >= 0.52
-    history = max(choices["history"], key=choices["history"].get)
-    if history == "none" or choices["history"][history] < 0.65:
-        history = ""
-        if route in ("定向查找", "群内取材"):
-            route = "按需"
-    elif history == "material":
+    h_scores = choices["history"]
+    raw_history = {k: h_scores.get(k, 0) for k in ("topic", "person", "bot")}
+    raw_total = sum(raw_history.values())
+    if raw_total >= 0.65:
+        history = max(raw_history, key=raw_history.get)
+    elif raw_total + h_scores.get("material", 0) >= 0.65:
         history = ""
         if route != "人物详析":
             route = "群内取材"
+    else:
+        history = ""
+        if route in ("定向查找", "群内取材"):
+            route = "按需"
     if continuing_history and choices["continue_history"]["yes"] >= 0.65 and choices["history"].get("none", 0) < 0.85:
         history = prior["原话委托"]
     return MaterialIntent(choices["public"]["yes"] >= 0.55 or correction, route, correction, history)

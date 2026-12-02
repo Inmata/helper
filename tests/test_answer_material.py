@@ -767,3 +767,16 @@ class ChatEvidenceTests(unittest.TestCase):
             self._reply(message, message.text)
         self.assertEqual(len(seen_targets[0]), 2)
         self.assertIn("先跑通流程", self.fixture.backend.texts[-1][1])
+
+    def test_local_research_raises_jev_call_limit_for_multi_batch_review(self):
+        from wxbot_framework.integrations.reply_budget import ReplyCallLimit
+        budget = ReplyBudget(time.monotonic())
+        for _ in range(8):
+            budget.remaining(2, kind="jev")
+        with self.assertRaises(ReplyCallLimit):
+            budget.remaining(2, kind="jev")
+        budget.local_research()
+        for _ in range(12):
+            budget.remaining(2, kind="jev")
+        with self.assertRaises(ReplyCallLimit):
+            budget.remaining(2, kind="jev")

@@ -105,6 +105,7 @@ class ReplyBudget:
         self.answer_until = self.deadline - 10
         self.calls = {}
         self.llm_limit = 3
+        self.jev_limit = 8
         self.reading = ReadingBudget()
         self.source_id = 0
         self.stage = "排队"
@@ -133,6 +134,7 @@ class ReplyBudget:
                 logging.getLogger(__name__).info("本群取材计时：消息=%s 进入前=%.1f秒 取材可用=%.1f秒",
                     self.source_id, self.research_started - self.arrived, self.deadline - 105 - self.research_started)
             self.llm_limit = max(7, self.llm_limit)
+            self.jev_limit = max(20, self.jev_limit)
             self.prepare_until = max(self.prepare_until, self.deadline - 105)
             return self.prepare_until
 
@@ -181,7 +183,7 @@ class ReplyBudget:
             if self.closed or remaining <= 0:
                 raise ReplyExpired("本轮回复已到截止时间")
             if kind:
-                limit = {"llm": self.llm_limit - reserve_llm, "jev": 8, "search": 2}[kind]
+                limit = {"llm": self.llm_limit - reserve_llm, "jev": self.jev_limit, "search": 2}[kind]
                 if self.calls.get(kind, 0) >= limit:
                     raise ReplyCallLimit("本轮调用额度已用完")
                 self.calls[kind] = self.calls.get(kind, 0) + 1

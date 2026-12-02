@@ -728,3 +728,42 @@ class ChatEvidenceTests(unittest.TestCase):
             "SELECT status FROM reply_receipts WHERE source_id=? AND status='unconfirmed'",
             (self.fixture.members.message_id(request),)).fetchall()
         self.assertEqual(len(stored), 1)
+
+    def test_find_people_name_argument_and_second_person_merge(self):
+        self.fixture.members.register("方脸", ROOM, "wxid_fang")
+        self.fixture.members.register("阿青", ROOM, "wxid_member")
+        self.fixture.message("我主张先验证接口", sender="wxid_member")
+        self.fixture.message("我觉得先跑通流程", sender="wxid_fang")
+        message = self.fixture.message("去历史记录查阿青和方脸的争论，详细分析")
+        judge = self.ctx._jev = Mock()
+        judge.choices.return_value = {"scope": {"research": 1}, "history": {"person": 1},
+                                      "public": {"yes": 0}, "correction": {"yes": 0}}
+        judge.noul.side_effect = lambda state, questions, **kw: [0.01] * len(questions)
+        seen_targets = []
+
+        class Model:
+            def __init__(self):
+                self.step = 0
+
+            def complete_json(self, system, user, **options):
+                task = json.loads(user)
+                if "当前日期" in task:
+                    return {"需要群内资料": True, "人物": ["阿青", "方脸"], "来源": ["原话"], "答复方式": "常规"}
+                people = list(task["任务"]["已确认的人物"])
+                seen_targets.append(people)
+                self.step += 1
+                if self.step == 1:
+                    return {"计划": "先查方脸再查双方原话", "调用": [
+                        {"名称": "find_people", "参数": {"name": "方脸"}},
+                        {"名称": "search_messages", "参数": {"person": people[1], "limit": 5}},
+                    ]}
+                return {"状态": "完成", "依据": ["E1"]}
+
+            def complete_text(self, system, user, **options):
+                return "方脸主张先跑通流程。<依据>E1</依据>"
+
+        self.ctx._llm = Model()
+        with patch("plugins.mention_chat.turn_intents", return_value=set()):
+            self._reply(message, message.text)
+        self.assertEqual(len(seen_targets[0]), 2)
+        self.assertIn("先跑通流程", self.fixture.backend.texts[-1][1])

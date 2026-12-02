@@ -303,7 +303,7 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
     overview = {} if focused else ({k: evidence.overview(names, k) for k in targets} if targets else evidence.overview(names))
     catalog = ContextTools()
     outputs = []
-    def fetch(name, **args):
+    def fetch(name, /, **args):
         if name == "find_people":
             result = evidence.find_people(**args)
             if targets:
@@ -361,7 +361,7 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
             props["person"] = {"type": "string", "enum": list(targets)}
             if len(targets) == 1 and "person" in required:
                 required.remove("person")
-        catalog.register(tool(name, entry.description, props, lambda _name=name, **args: fetch(_name, **args), required=required))
+        catalog.register(tool(name, entry.description, props, lambda _name=name, /, **args: fetch(_name, **args), required=required))
     decision = {}
     single_command = len(names) == 1 and names[0] in ("read_profile", "summarize_person") and targets and objective is None
     if not single_command and callable(getattr(model, "complete_json", None)):
@@ -468,8 +468,8 @@ def gather_local_material(model, evidence, question, quote, request, *, previous
         form = "常规"
     allowed = source_limit(task)
     names = tuple(n for n in names if n in allowed)
-    if not request:
-        keys = []
+    keys = list(request.targets) if request else []
+    if labels:
         prior = getattr(previous, "research_scope", None)
         context = [task]
         if previous and (not prior or prior["版本"] == evidence.snapshot.generation):
@@ -483,14 +483,18 @@ def gather_local_material(model, evidence, question, quote, request, *, previous
         for label in labels:
             key, issue = evidence._target(label)
             if issue:
+                if request:
+                    continue
                 return AnswerMaterial((), (), (), (issue,))
             if label not in ("请求人", "本次艾特", "引用作者", "转发者"):
                 person = evidence.people[key]
                 identifiers = (person["name"], *person["aliases"], *person["nicknames"])
                 if not any(unicodedata.normalize("NFKC", s).casefold() in mentioned for s in identifiers if s):
+                    if request:
+                        continue
                     return AnswerMaterial((), (), (), ({"对象": "", "状态": "未找到人物", "消息": []},))
             keys.append(key)
-        request = PersonRequest(tuple(dict.fromkeys(keys)), task)
+    request = PersonRequest(tuple(dict.fromkeys(keys)), request.question if request else task)
     if not request.targets and bounds.get("speaker") != "bot" and (evidence.history_request == "person" or
             route == "人物详析" and evidence.history_request != "topic"):
         return AnswerMaterial((), (), (), ({"对象": "", "状态": "未找到人物", "消息": []},))

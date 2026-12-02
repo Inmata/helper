@@ -69,6 +69,21 @@ class ReplyReviewTests(unittest.TestCase):
                 self.assertEqual(second.args[0]["拟发送的回答"], claims[0][0])
                 self.assertEqual(second.args[0]["已剔除的待证说法"], [claims[1][0]])
 
+    def test_dropped_opening_or_profile_section_requests_rewrite_instead_of_splicing(self):
+        records = ({"来源编号": "E1", "内容": "青禾说先看场景。"},
+                   {"来源编号": "E2", "内容": "方脸说先懂概念。"})
+        claims = [("开头判断缺依据。", ["E1"]), ("所以你天然觉得各司其职就行。", ["E2"])]
+        for coverage, scores in (({"本轮已读条数": 2}, [0.95, 0.01]),
+                                 ({"本轮已读条数": 2, "答复方式": "人物详析"}, [0.01, 0.95])):
+            with self.subTest(coverage=coverage):
+                material = SimpleNamespace(local=records, coverage=coverage)
+                judge = Mock()
+                judge.noul.return_value = scores
+                result, answer, batches, checked, cited = review_cited_reply(
+                    judge, "详细分析两人", "".join(s for s, _ in claims), claims, material)
+                self.assertEqual((result.status, result.error, answer, batches, checked, cited),
+                                 (REJECTED, "段落缺依据需重写", "", 1, 2, 0))
+
     def test_each_judgment_keeps_its_support_and_counterexample_without_a_fixed_citation_count(self):
         from wxbot_framework.conversation.evidence_answer import extract_references, review_packets
         records = [{"来源编号":f"E{i}", "类别":"群友原话","内容":f"日期{i}的本人观察"} for i in range(1,19)]

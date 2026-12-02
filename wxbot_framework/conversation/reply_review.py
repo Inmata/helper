@@ -205,6 +205,7 @@ def review_cited_reply(jev, question, reply, claims, material):
     accepted, removed = [], []
     checked_sources, accepted_sources = set(), set()
     calls = 0
+    first_removed = False
     try:
         for segments, sources in packets:
             checked_sources.update(row["来源编号"] for row in sources)
@@ -224,6 +225,8 @@ def review_cited_reply(jev, question, reply, claims, material):
                 raise ValueError("复核未逐项返回")
             for (statement, references), score in zip(segments, scores):
                 if score >= 0.7:
+                    if not accepted and not removed:
+                        first_removed = True
                     removed.append(statement)
                 else:
                     accepted.append(statement)
@@ -231,6 +234,8 @@ def review_cited_reply(jev, question, reply, claims, material):
         profile = coverage.get("答复方式") == "人物详析"
         if not removed and not profile:
             return ReplyReview(ACCEPTED), reply, calls, len(checked_sources), len(accepted_sources)
+        if removed and (first_removed or profile):
+            return ReplyReview(REJECTED, error="段落缺依据需重写"), "", calls, len(checked_sources), 0
         if accepted:
             partial = "\n".join(accepted) if removed else reply
             calls += 1

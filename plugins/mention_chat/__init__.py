@@ -1521,6 +1521,8 @@ class Plugin:
                         reply, voice_preference = generate(revision=reply, guidance=(
                             "重写为完整的人物分析，选择不同场合的具体事例，说明能看出什么、哪些只是可能的心理解释，逐项引用。"
                             if cited_local and decision.error == "人物分析需要展开" else
+                            "上稿有段落缺少所引资料支持。去掉无依据的判断，重新组织一篇首尾完整、过渡自然、逐项引用的答复，不要留下残缺开头或断层。"
+                            if cited_local and decision.error == "段落缺依据需重写" else
                             "按已有资料答当前问题，删掉没有依据的细节。每个独立判断分别给出实际所需的依据编号和相关反例。"
                             if cited_local else "按已有资料答当前问题，删掉没有依据的细节。纠错时区分群友和机器人各自说过的话，"
                             "公开资料只支持其中一部分时，只写那部分的出处和时间，并具体指出余下哪个说法缺依据。"

@@ -9,7 +9,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from .._shared import idiom_state
-from .cold_reply import COMMAND as COLD_COMMAND, ColdReply
+from .cold_reply import COMMAND as COLD_COMMAND, LIST_COMMAND as COLD_LIST_COMMAND, ColdReply
 from .reply_actions import FORMAT_SECONDS, ReplyActions
 from .song_request import Songbook, command_song, follow_song, nickname_call
 from .image_plan import ImageProfiles
@@ -115,6 +115,8 @@ RESEARCH_ACK_DELAY = 1.5
 
 
 class Plugin:
+    handles_cold_messages = True
+
     def __init__(self):
         # 同一群、同一发言者、相同提问的回复在生成或发送期间不重复生成。
         # key -> (首次提问到达时刻, 生成开始时刻, 生成结束时刻)；生成中时结束时刻为 None。
@@ -395,14 +397,18 @@ class Plugin:
         return changed
 
     def on_message(self, message, ctx):
-        if message.is_image and message.is_group and message.chat_id in self.members.groups:
-            self.image_reply.portrait_upload(message, ctx, cold=self.cold)
+        if not message.is_group or message.chat_id not in self.members.groups:
             return
-        if (message.type != 1 or not message.is_group or message.chat_id not in self.members.groups or
-                "WXBOT_AT_CHAT_PROBE" in message.text or
-                message.data.get("bot_generated") or message.data.get("profile_confirmation")):
+        cold_at_receipt = message.data.get("cold_at_ingress") or (self.cold is not None and self.cold.active(message))
+        if message.is_image:
+            if not cold_at_receipt:
+                self.image_reply.portrait_upload(message, ctx, cold=self.cold)
             return
-        if is_control(message.text):
+        if (message.type != 1 or "WXBOT_AT_CHAT_PROBE" in message.text or message.data.get("bot_generated")
+                or (message.data.get("profile_confirmation") and not cold_at_receipt)):
+            return
+        turns = getattr(self.members, "turns", None) if message.dispatch_sequence else None
+        if is_control(message.text) and not cold_at_receipt:
             parts = command_text(message.text).split(maxsplit=1)
             args = parts[1] if len(parts) == 2 else ""
             if parts[0] == IMAGE_COMMAND:
@@ -416,23 +422,21 @@ class Plugin:
                 self.voice_reply.command(message, ctx, args)
             elif parts[0] == VOICE_REPLY_COMMAND and not message.is_self:
                 self.voice_reply.reply_command(message, ctx, args)
-            elif parts[0] == COLD_COMMAND and self.cold is not None and not message.is_self:
-                self.cold.command(message, ctx, args)
+            elif parts[0] in (COLD_COMMAND, COLD_LIST_COMMAND) and self.cold is not None and not message.is_self:
+                self.cold.command(message, ctx, parts[0], args)
             if message.is_self:
                 return
             if parts[0] == "/点歌":
-                turns = getattr(self.members, "turns", None) if message.dispatch_sequence else None
                 resume = lambda: self._process_message(message, ctx, turns, song_command=command_song(args))
             elif parts[0] == VOICE_READ_COMMAND:
                 resume = lambda: self._read_voice_command(message, ctx, args)
             else:
                 return
         else:
-            turns = getattr(self.members, "turns", None) if message.dispatch_sequence else None
-            resume = lambda: self._process_message(message, ctx, turns)
+            resume = lambda: self._process_message(message, ctx, turns, cold_at_receipt=cold_at_receipt)
         key = turn_key(message)
         waiting = None
-        if not is_control(message.text) and self._source(message):
+        if not cold_at_receipt and not is_control(message.text) and self._source(message):
             if self._wait is not None:
                 try:
                     waiting = self._wait.accept(message, ctx, reply_seconds(message.text))
@@ -455,6 +459,9 @@ class Plugin:
 
     def _read_voice_command(self, message, ctx, text):
         self._ensure_running()
+        if self.cold is not None and self.cold.active(message):
+            self._reply_when_cold(message, ctx, None)
+            return
         if not text:
             ctx.reply(message, "用法：/语音 要念的原文，无需艾特。普通成员发送后判断内容；不当时全群普通成员停用一小时，管理员豁免。")
             return
@@ -470,8 +477,7 @@ class Plugin:
 
         @contextmanager
         def guard():
-            with ctx.personality_guard(personality):
-                self._ensure_running()
+            with self._delivery_guard(message, ctx.personality_guard, personality):
                 if self.voice_reply.read_pause_seconds(message, ctx):
                     raise SnapshotExpired("本群 /语音 已暂停")
                 yield
@@ -490,9 +496,32 @@ class Plugin:
             if sent_parts:
                 self.voice_reply.review_read(message, ctx, " ".join(sent_parts))
 
-    def _process_message(self, message, ctx, turns, *, song_command=None):
+    def _reply_when_cold(self, message, ctx, turns):
+        if self.cold is None or message.is_self:
+            return
+        source = self._source(message)
+        question = self._clean_query(message, source)
+        if not is_control(message.text):
+            if not source:
+                if turns is None or addressed_elsewhere(message):
+                    return
+                previous = turns.continuation(message)
+                if not turns.claimed(message) and not (
+                        previous and not previous.other_recipient and
+                        (exchange_intent(question, previous.text) == "refer" or
+                         (previous.voice_action == "点歌" and follow_song(question, previous.text)))):
+                    return
+            game = self.room_game(message.chat_id, ctx, message=message)
+            if game and self.is_move(question, game):
+                return
+        self.cold.reply(message, ctx, question, self._ensure_running)
+
+    def _process_message(self, message, ctx, turns, *, song_command=None, cold_at_receipt=False):
         # 判断、模型生成和工具等待都在成员队列内，不占插件收消息的线程。
         self._ensure_running()
+        if cold_at_receipt or (self.cold is not None and self.cold.active(message)):
+            self._reply_when_cold(message, ctx, turns)
+            return
         if self.actions and self.actions.started_steps(message):
             return
         active_budget = CURRENT.get()
@@ -711,29 +740,6 @@ class Plugin:
     def _reply_turn(self, message, ctx, clean_query, game, *, turns=None, source=None, depth=0, prepared=None):
         if self._wait is not None:
             self._wait.new_question(message)
-        if self.cold is not None and self.cold.active(message):
-            reply = self.cold.reply(message, ctx, clean_query)
-            if reply:
-                if ("voice.send" in getattr(ctx, "capabilities", ())
-                        and self.voice_reply.fixed(message, self.room_state)):
-                    personality = ctx.personality(message)
-                    @contextmanager
-                    def guard():
-                        with ctx.personality_guard(personality):
-                            self._ensure_running()
-                            if not self.cold.active(message):
-                                raise SnapshotExpired("冷处理已解除")
-                            yield
-                    try:
-                        remaining = yield from self.voice_reply.deliver(
-                            message, ctx, reply, voice=personality.voice, guard=guard, split=True, fixed=True)
-                        if remaining is not None:
-                            ctx.reply_at(message, remaining, delivery_guard=guard)
-                    except SnapshotExpired:
-                        pass
-                else:
-                    ctx.reply_at(message, reply)
-            return
         if turns is None:
             yield from self._reply_once(message, ctx, clean_query, game, prepared=prepared)
             return

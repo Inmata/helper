@@ -9,11 +9,13 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 from xml.sax.saxutils import escape
 
 from support.recyclable_tempdir import RecyclableTemporaryDirectory
 from plugins.mention_chat import Plugin
+from wxbot_framework.app.ingress import MessageIngress
 from wxbot_framework.conversation.tool_router import ActionDecision
 from wxbot_framework.commands import help_text
 from wxbot_framework.conversation.dialogue import SYSTEM, Dialogue
@@ -26,6 +28,7 @@ from wxbot_framework.conversation.turns import ConversationTurns
 from wxbot_framework.integrations.llm import LLMClient, LLMConnectionError, LLMError
 from wxbot_framework.integrations.reply_budget import ReplyExpired
 from wxbot_framework.messaging.mentions import parse_quote
+from wxbot_framework.plugin_engine.manager import PluginManager
 from wxbot_framework.sdk import Message
 
 ROOM = "12345678@chatroom"
@@ -1023,6 +1026,65 @@ class ColdReplyTests(unittest.TestCase):
         self.command("M1 0m")
         self.ask("提前结束了")
         self.assertEqual(self.ctx.completions, 2)
+
+    def test_active_list_is_private_to_maintainer_and_scoped_to_room_and_expiry(self):
+        def listing(sender=self.OWNER):
+            self.plugin.on_message(Message("/冷处理列表", ROOM, sender_id=sender, is_group=True), self.ctx)
+            return self.ctx.sent[-1][1]
+
+        self.command("M1 30m")
+        self.command("wxid_expired 1m")
+        self.command("wxid_other_room 2h", room=self.OTHER_ROOM)
+        self.now += 61
+        self.assertIn("仅维护者", listing("wxid_visitor"))
+        text = listing()
+        self.assertTrue("M1" in text or self.PLAYER in text, text)
+        self.assertIn("29", text)
+        self.assertNotIn("wxid_other_room", text)
+        self.assertNotIn("wxid_expired", text)
+        self.command("M1 0m")
+        self.assertEqual(listing(), "本群目前没有正在冷处理的成员。")
+
+    def test_ingress_blocks_tool_plugins_and_maintenance_before_they_see_a_cold_request(self):
+        manager = PluginManager(Path(__file__).parent.parent / "plugins", Mock(), None, (),
+                                member_store=self.members, room_state_store=self.ctx.room_state)
+        normal_plugin = SimpleNamespace(instance=object(), enqueue=Mock())
+        manager.records = {"normal": normal_plugin, "cold": SimpleNamespace(
+            instance=self.plugin, enqueue=lambda msg: self.plugin.on_message(msg, self.ctx))}
+        router = Mock()
+        router.submit.return_value = False
+        ingress = MessageIngress(SimpleNamespace(config={}, plugins=manager, members=self.members,
+                                                 room_state=self.ctx.room_state, maintenance_router=router))
+        requests = ("/语音 念这句", "/表情 吃瓜", "/点歌 雨爱", "/档案", "/生图 一只猫", "/管理 帮助",
+                    "帮我联网查一下天气")
+        self.ctx.reply_text = "这活儿分得真熟练。"
+        with patch("wxbot_framework.conversation.cold_state.time", side_effect=lambda: self.now):
+            for seq, request in enumerate(requests, 10):
+                with self.subTest(request=request):
+                    self.command("M1 30m")
+                    message = mention(request)
+                    if request.startswith("/"):
+                        message = replace(message, text=request, data={})
+                    ingress.submit(replace(message, sequence=seq, session_id="test-session"))
+                    self.assertEqual(self.ctx.sent[-1], ("reply_at", self.ctx.reply_text))
+                    normal_plugin.enqueue.assert_not_called()
+                    router.submit.assert_not_called()
+            self.command("M1 0m")
+            ingress.submit(replace(mention("/表情"), text="/表情", data={}, sequence=30, session_id="test-session"))
+            router.submit.assert_called_once()
+            normal_plugin.enqueue.assert_called_once()
+
+    def test_releasing_member_during_generation_discards_reply_and_preserves_other_member(self):
+        self.command("M1 30m")
+        def finish_generation(*args, **kwargs):
+            self.command("M1 0m")
+            self.command("wxid_other 2h")
+            return "这条旧回复该收住了。"
+        with patch.object(self.ctx.client, "complete_text", side_effect=finish_generation):
+            self.ask("还在吗")
+        self.assertFalse(any(method == "reply_at" for method, _ in self.ctx.sent))
+        self.assertFalse(self.plugin.cold.active(mention("还在吗")))
+        self.assertTrue(self.plugin.cold.active(replace(mention("在吗"), sender_id="wxid_other")))
 
     def test_existing_reply_is_canceled_at_send_guard(self):
         def set_cold_before_send(_):

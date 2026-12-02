@@ -14,6 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from ..config import validate_name
+from ..conversation import cold_state
 from ..sdk import PluginContext, LegacyService
 from ..messaging.ordering import MessageWatermarks
 from .manifest import CONTRIBUTOR_FALLBACK, spec_for
@@ -281,7 +282,12 @@ class PluginManager:
             except Exception:
                 logger.warning("读取群功能快照失败，消息继续分发", exc_info=True)
                 states = {}
-            message = replace(message, data=types.MappingProxyType({**message.data, "room_states": states}))
+            data = {**message.data, "room_states": states}
+            if not message.is_self and cold_state.member_active(states.get(cold_state.FEATURE), message.sender_id):
+                data["cold_at_ingress"] = True
+            message = replace(message, data=types.MappingProxyType(data))
+        if message.data.get("cold_at_ingress"):
+            records = (record for record in records if getattr(record.instance, "handles_cold_messages", False))
         for record in records:
             record.enqueue(message)
 

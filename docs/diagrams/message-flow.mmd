@@ -20,6 +20,8 @@ sequenceDiagram
         end
         alt dispatch_to_plugins 为 false
             Note over In,M: 合并转发等资料只保存，不触发回复
+        else 本群冷处理成员
+            In->>P: 只投递给冷处理回复插件
         else 可分发消息
             In->>M: prepare_reset：快速清空上下文
             In->>R: 检查群维护命令

@@ -1,13 +1,14 @@
 flowchart TB
     subgraph Ingress["1　收消息与入队分流"]
         direction TB
-        incoming["原生事件由 ingress 编号、落库并标注档案确认<br/>再交各插件"]
+        incoming["原生事件由 ingress 编号并落库"]
         input_gate{"启用群的合格文本？"}
         asset_only["图片由接收层收录<br/>机器人生成、档案确认等交各自入口"]
         command_gate{"专用命令？"}
         direct_command["/生图 先试续办，否则申请任务 → 第 4 段<br/>/语音 原文按成员排队朗读 → 第 3 段的语音发送<br/>其他控制命令各走自己的入口"]
         member_queue["自然语言进入成员慢队列<br/>同连接、同群、同一成员顺序处理 → 第 2 段"]
-        incoming --> input_gate
+        incoming -->|本群冷处理成员| cold_only["定向消息或命令限频回一句反讽文字<br/>跳过工具和固定语音"]
+        incoming -->|其余消息| input_gate
         input_gate -->|其他事件或不符合| asset_only
         input_gate -->|符合| command_gate
         command_gate -->|有命令| direct_command
@@ -45,7 +46,7 @@ flowchart TB
         text_wait{"匹配本人上一轮普通回复的状态查询？"}
         text_status["回报运行状态<br/>原请求被拦截时说明结果"]
         text_gate["艾特或引用直接接话<br/>无定向限同人 30 秒内最多两次，且确实接上一轮"]
-        text_skip["对别人说、换话题留给群聊<br/>冷处理按频率回话或跳过"]
+        text_skip["对别人说、换话题留给群聊"]
         text_context["同人补充可改稿，转向别人后须明确接回原问题<br/>引用、独立点歌和生图请求保留独立<br/>近期短艾特补条件可由另一位群友补"]
         text_mode["按需看图、查档案、联网或重试原操作<br/>按固定语音、本轮要求、自动语音条件选发送方式"]
         public_answer["只答资料支持的部分<br/>缺依据时现写哪一点待核实"]
@@ -53,7 +54,7 @@ flowchart TB
         output_voice["合成并提交语音<br/>合成失败的未发部分回退文字<br/>提交未确认时停止补发"]
         text_wait -->|匹配| text_status
         text_wait -->|继续接话| text_gate
-        text_gate -->|无法接话或冷处理| text_skip
+        text_gate -->|无法接话| text_skip
         text_gate -->|可回复| text_context --> text_mode
         text_mode -->|文字| output_text
         text_mode -->|公开消息需核实| public_answer --> output_text

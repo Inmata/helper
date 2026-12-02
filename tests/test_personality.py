@@ -675,14 +675,15 @@ class FixedPersonalityTests(unittest.TestCase):
         plugin.on_message(self.chat("详细解释"), self.ctx)
         self.backend.send_voice.assert_called_once()
 
-    def test_fixed_voice_keeps_cold_reply_frequency_and_reads_the_reply(self):
-        plugin, _ = self.setup_fixed_voice("有话直说。")
+    def test_cold_member_gets_only_one_text_even_with_fixed_voice(self):
+        plugin, _ = self.setup_fixed_voice("哟，今天改查岗了？")
         plugin.on_message(self.message("/语音回复 测试成员"), self.ctx)
         plugin.on_message(self.message("/冷处理 @测试成员 30m", data={"at_members": (CAT,)}), self.ctx)
         plugin.on_message(self.chat("在吗"), self.ctx)
         plugin.on_message(self.chat("还在吗", sequence=101), self.ctx)
-        self.backend.send_voice.assert_called_once()
-        plugin.voice_reply._local.synthesize.assert_called_once_with("星瞳", "有话直说。")
+        self.backend.send_voice.assert_not_called()
+        plugin.voice_reply._local.synthesize.assert_not_called()
+        self.assertEqual([row[1] for row in self.backend.sent[2:]], ["@测试成员\u2005\n哟，今天改查岗了？"])
 
     def test_group_and_own_context_are_separate_and_keep_real_at(self):
         self.store.record(self.message("本人前文", sequence=1))

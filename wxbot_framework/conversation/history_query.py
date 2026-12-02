@@ -25,11 +25,13 @@ def number(value, maximum, *, minimum=1):
 class HistoryQuery:
     def __init__(self, members, snapshot, *, sender=None, speaker="member", since=None, until=None,
                  recent=None, firsthand=False, keywords=(), narrow_since=None, narrow_until=None, within_sender=None,
-                 match_limit=None, message_kind="chat"):
+                 match_limit=None, message_kind="chat", retained=False):
         self.members = members
-        sql = """SELECT * FROM messages WHERE account=? AND room=? AND id<?
-            AND id>(SELECT context_floor FROM chat_buffers WHERE account=? AND room=?)"""
-        values = [members.account, snapshot.room, snapshot.anchor_id, members.account, snapshot.room]
+        sql = "SELECT * FROM messages WHERE account=? AND room=? AND id<?"
+        values = [members.account, snapshot.room, snapshot.anchor_id]
+        if not retained:
+            sql += " AND id>(SELECT context_floor FROM chat_buffers WHERE account=? AND room=?)"
+            values.extend((members.account, snapshot.room))
         if speaker == "member":
             sql += " AND is_self=0 AND bot_generated=0 AND sender_id<>?"
             values.append(members.account)

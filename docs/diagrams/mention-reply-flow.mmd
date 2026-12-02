@@ -55,7 +55,10 @@ flowchart TB
         text_wait -->|匹配| text_status
         text_wait -->|继续接话| text_gate
         text_gate -->|无法接话| text_skip
-        text_gate -->|可回复| text_context --> text_mode
+        text_gate -->|可回复| text_context
+        text_context --> history_request{"本轮是否明确委托查本群旧聊天？"}
+        history_request -->|是| history_read["在本群保留的原话中按人或话题查询<br/>读命中消息及上下文，按证据答复或说明实际缺口"] --> text_mode
+        history_request -->|否| text_mode
         text_mode -->|文字| output_text
         text_mode -->|公开消息需核实| public_answer --> output_text
         public_answer -->|固定语音| output_voice

@@ -18,16 +18,21 @@ CITATION_PROMPT = """
 这些标记不会发到群里。缺依据就缩小结论。综合观察要给出有代表性的表现，区分本人原话、他人提及和群梗。
 只保留能回答提问的判断、例子和反例。单次事件只说当时发生了什么；与判断无关的近况、传闻和猜测可以省掉。
 抽样只能说明所读范围。群内排名、频率和比较必须有同一总体上的统计，单人计数、个人档案和群友评价都不能推出全群名次。
-引用群友原话时保持原意。"""
+涉及谁先问、谁后来回时，先把各条原话的发言人、具体内容和时间逐一对上。按消息时间还原先后。
+只有原文或回复关系把两句连起来，才写谁在回应谁。不能从摘录的排列、来源编号或同一关键词推断直接对话。"""
 
 
 def source_view(row):
-    fields = ("来源编号", "类别", "人物", "发言人", "时间", "更新时间", "当前依据", "范围",
+    fields = ("来源编号", "类别", "人物", "发言人", "时间", "消息编号", "回复目标消息编号", "更新时间", "当前依据", "范围",
               "候选条数", "覆盖条数", "起点", "全文字数", "内容")
     out = {key: row[key] for key in fields if key in row}
     if "详情" in row:
         out["更正条件"] = {k: v for k, v in row["详情"].items() if k in ("范围", "生效日期", "适用范围", "关系", "资料确认至")}
     return out
+
+
+def chronological_sources(records):
+    return sorted(records, key=lambda r: ("消息编号" not in r, r.get("时间", ""), r.get("消息编号", 0), r.get("起点", 0)))
 
 
 def tool_view(value):
@@ -76,10 +81,10 @@ def review_packets(records, text, claims):
             return []
         merged = dict.fromkeys((*ids, *references))
         if lines and (line_bytes + length + sum(size[k] for k in merged) > MAX_REVIEW_BYTES or len(lines) == MAX_QUESTIONS):
-            packets.append((lines, [available[k] for k in ids]))
+            packets.append((lines, chronological_sources(available[k] for k in ids)))
             lines, merged, line_bytes = [], dict.fromkeys(references), 0
         lines.append((statement, references))
         line_bytes += length
         ids = merged
-    packets.append((lines, [available[k] for k in ids]))
+    packets.append((lines, chronological_sources(available[k] for k in ids)))
     return packets

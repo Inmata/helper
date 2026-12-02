@@ -21,7 +21,7 @@ def tool(name, description, properties, action, *, required=()):
 
 class ConversationEvidence:
     def __init__(self, members, knowledge, snapshot, message, *, profiles=False, model=None, guard=nullcontext,
-                 display_timezone=None):
+                 display_timezone=None, history_request=""):
         self.members = members
         self.knowledge = knowledge
         self.room = snapshot.room
@@ -34,6 +34,7 @@ class ConversationEvidence:
         self._message_scopes = {}
         self._pages = {}
         self.bounds = {}
+        self.history_request = history_request
         self.targets = ()
         self.person_queries = []
         self.include_profiles = profiles
@@ -52,7 +53,7 @@ class ConversationEvidence:
                   "speaker": {"type": "string", "description": "any、member（所有群友）、bot 或本轮已唯一确认的人物编号"},
                   "days": {"type": "integer", "minimum": 1, "description": "在本轮允许范围内再筛选的最近天数"},
                   "period": {"type": "string", "enum": ["今天", "昨天", "上周", "上个月"], "description": "按人查询的自然日、周或月"},
-                  "all_history": {"type": "boolean", "description": "按人检索本群清空后全部保留时段，返回节选"}}, self.search_messages),
+                  "all_history": {"type": "boolean", "description": "按人检索本轮允许的全部时段，返回节选"}}, self.search_messages),
             tool("read_context", "读某个已找到的消息和它在本群的邻近消息，用于辨别指代、话题和后来更正。",
                  {"source": {"type": "string", "description": "当前资料中的消息来源编号"}},
                  self.read_context, required=("source",)),
@@ -71,7 +72,7 @@ class ConversationEvidence:
                 {"person": person, "period": {"type": "string", "enum": ["今天", "昨天", "上周", "上个月"]},
                  "days": {"type": "integer", "minimum": 1}, "limit": {"type": "integer", "minimum": 1, "maximum": 5000},
                  "sample_size": {"type":"integer", "minimum":1, "maximum":100, "description":"本次分配给归纳底稿的条数"},
-                 "all_history": {"type": "boolean", "description": "候选日期范围为清空后全部时段，实际阅读量受本轮额度限制"}},
+                 "all_history": {"type": "boolean", "description": "候选日期为本轮允许的全部时段，实际阅读量受本轮额度限制"}},
                 self.summarize_person, required=("person",)))
         dates = {k: {"type": "string", "description": "北京时间 YYYY-MM-DD，包含当天"} for k in ("date_from", "date_to")}
         self.tools.get("search_messages").parameters["properties"].update(dates,
@@ -237,6 +238,7 @@ class ConversationEvidence:
             return choose(a, b) if a and b else a or b
         group_window = not self.targets and base.get("recent") and sender is not None
         return HistoryQuery(self.members, self.snapshot, sender=None if group_window else sender, speaker=speaker,
+            retained=bool(self.history_request),
             within_sender=sender if group_window else None, match_limit=base.get("output_limit") if limit_matches else None,
             message_kind=base.get("message_kind", "all" if person and firsthand else "chat"),
             since=bound(after, calendar_bound(base.get("date_from")), max),
@@ -626,6 +628,8 @@ class ConversationEvidence:
             end = start + len(excerpt)
             focus = self.record(entry["类别"], excerpt, 消息编号=mid, 发言人=entry["发言人"], 时间=entry["时间"],
                                 原始消息=[mid], 起点=start, 全文字数=len(text))
+            if row["reply_to"]:
+                focus["回复目标消息编号"] = row["reply_to"]
             self._message_scopes[focus["来源编号"]] = q
             before = q.rows("SELECT * FROM matched WHERE id<? ORDER BY id DESC LIMIT ?", mid, radius)
             after = q.rows("SELECT * FROM matched WHERE id>? ORDER BY id LIMIT ?", mid, radius)

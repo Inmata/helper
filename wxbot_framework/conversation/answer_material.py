@@ -4,7 +4,7 @@ import unicodedata
 from dataclasses import dataclass
 
 from .context_tools import ContextToolError, ContextTools
-from .evidence_answer import tool_view
+from .evidence_answer import chronological_sources, tool_view
 from .evidence_tools import ConversationEvidence, tool
 from .history_query import calendar_bound, number
 from .person_search import PersonRequest, history_options, person_tools, resolve_request, source_limit, summary_limit
@@ -23,6 +23,16 @@ ROUTING = {
                "fact": "明确要查本群历史记录里的某句原话、之前群里定下的决定、谁先提过某事或群内发生过的具体旧事。",
                "research": "明确查本群旧消息、档案、总结、统计等其他资料，包括给上轮查询补充身份或条件。",
                "other": "普通闲聊、玩笑打趣、八卦传闻真假、常识提问，或其他不涉及点评或查本群历史资料的请求。"}),
+    "history": ("独立判断当前请求人委托查哪类群内资料。这可以是分析、点评、制作的一个步骤。"
+                "本轮明确更换上轮已授权查询的日期、对象或条件（哪怕只说另一个月份），是同一查询的续问，沿用其余条件。"
+                "背景、引用或上轮单独出现过命令不算新委托。",
+                {"topic": "明确要收集、回顾或核对本群以前如何讨论某件事、当时怎么定、有哪些人怎么说，发言人不限。"
+                          "包括直接问本群以前怎么聊的、统计本群历次发言，或在原查询上换时段。谁说过是要查出的答案。",
+                 "person": "明确要查某位或几位指定群友自己过去的消息，包括用他们的历史原话做分析或比较。",
+                 "bot": "只找本机器人的历史原话、之前怎么回答。提到当时对话的另一方仅供定位，查询对象是机器人。",
+                 "material": "明确委托查询档案、记忆、已核实更正等其他群内资料。",
+                 "none": "当前请求不要求查本群资料。仅说以前聊过、评价眼前对话、问一般知识、查网络、"
+                         "否定查找、转述别人要求查的指令都选此项。"}),
     "public": ("本轮要答的核心是否依赖近期可能变化的公开状态，需要重新查证？",
                {"yes": "核实某公众人物任职、版本现状、当日结果、消息是否证实，或在纠正机器人的旧说法。",
                 "no": "只是翻译、复述、创作、讲稳定常识、普通闲聊，或问群友和私人话题。"}),
@@ -54,18 +64,35 @@ def recent_dialogue(snapshot):
             for row in snapshot.history[-8:]]
 
 
+@dataclass(frozen=True)
+class MaterialIntent:
+    public: bool = False
+    route: str = "未判定"
+    correcting_public: bool = False
+    history: str = ""
+
+
 def material_needs(judge, question, snapshot, quote, previous):
     if not callable(getattr(judge, "choices", None)):
-        return False, "未判定", False
+        return MaterialIntent()
     state = {"当前请求人": snapshot.speaker_name, "提问前的群聊": recent_dialogue(snapshot),
              "同一人的上一轮": {"问题": previous.question, "已发回答": previous.text} if previous else None,
              "明确引用": quote, "这轮要回答的问题": question}
+    prior = getattr(previous, "research_scope", None)
+    questions = ROUTING
+    continuing_history = prior and prior["版本"] == snapshot.generation and prior.get("原话委托")
+    if continuing_history:
+        state["上轮实际取材范围"] = prior
+        questions = {**ROUTING, "continue_history": (
+            "这是同一人的实际历史查询之后。他是在沿用上轮查询的资料对象，仅更改日期、数量、关键词、要求再查或翻下一批吗？",
+            {"yes": "在已知查询上改条件或继续查。可以只给出替换条件，例如只报另一个时段。",
+             "no": "只是接着评价已查到的资料、提到过去、换了话题、改查另一类对象，或缺乏承接关系。"})}
     try:
-        choices = judge.choices(state, ROUTING, timeout=2)
+        choices = judge.choices(state, questions, timeout=2)
     except (JevError, OSError, ValueError, TimeoutError):
-        return False, "未判定", False
+        return MaterialIntent()
     if not isinstance(choices, dict):
-        return False, "未判定", False
+        return MaterialIntent()
     scores = choices["scope"]
     best = max(scores, key=scores.get)
     route = {"recent": "近期点评", "profile": "人物详析", "fact": "定向查找", "research": "群内取材", "other": "按需"}[best]
@@ -74,7 +101,18 @@ def material_needs(judge, question, snapshot, quote, previous):
             best != "profile" or scores["profile"] + scores["research"] < 0.75):
         route = "按需" if scores.get("other", 0) > scores.get("recent", 0) else "近期点评"
     correction = choices["correction"]["yes"] >= 0.52
-    return choices["public"]["yes"] >= 0.55 or correction, route, correction
+    history = max(choices["history"], key=choices["history"].get)
+    if history == "none" or choices["history"][history] < 0.65:
+        history = ""
+        if route in ("定向查找", "群内取材"):
+            route = "按需"
+    elif history == "material":
+        history = ""
+        if route != "人物详析":
+            route = "群内取材"
+    if continuing_history and choices["continue_history"]["yes"] >= 0.65 and choices["history"].get("none", 0) < 0.85:
+        history = prior["原话委托"]
+    return MaterialIntent(choices["public"]["yes"] >= 0.55 or correction, route, correction, history)
 
 
 
@@ -102,6 +140,8 @@ PERSON_SYSTEM = """你负责判断当前答复需要什么证据。先看允许�
 精确数量、并列和分母查 history_stats。单人的计数只说明此人的情况，全群比较必须有相同范围下全群的统计。
 交付人物详析时，挑能解释他怎样做决定、回应别人或面对不确定性的具体场景。兼顾不同时间和场合、前后对话以及相反表现，给这些材料留足额度。
 要找谁说过一件事可先从事件搜起。日期分散时可跨日取样，再查相关话题、相反例子及上下文。
+受托查话题原话时，第一批用 search_messages 在允许的全时段按话题的简短词及不同写法找原句。通常用 spread 覆盖不同日期，
+核对不同场次、发言人及前后文；避免同一晚的复述挤掉较早的原始讨论。用原话回答用户的完整问题，区分观察和对原因的推测。
 长期观察要看不同场合。只有一件事就只评价这件事。档案、总结和原话要按原始消息去重；人工修订按当前修订归因。
 用户要求的原句要回到原文；片段之外的内容可按词或字符位置回读。具体问题答案已找到就停。
 关键词是字面匹配。若某个对象的命中很少或都重复，先用简短词、不同表达或跨日抽样核对，再决定能概括到什么程度。
@@ -132,16 +172,28 @@ def interpret_scope(model, question, evidence, quote=None, previous=None, *, rou
     task = {"当前问题": question, "当前日期": str(evidence.now.astimezone(BEIJING).date()), "本轮引用": quote,
             "本轮取材意图": route, "提问前的群聊（仅用于理解指代）": recent_dialogue(evidence.snapshot),
             "同一人的上轮": previous.question if previous else None, "上轮取材范围": prior}
-    raw = model.complete_json(SCOPE_PROMPT, json.dumps(task, ensure_ascii=False), repair=False)
+    system = SCOPE_PROMPT
+    if evidence.history_request:
+        task["本轮已明确要求查询的原文"] = {"topic": "全群话题", "bot": "机器人原话", "person": "指定群友原话"}[evidence.history_request]
+        system += ("\n已确认要查聊天原话，解释查询条件及最终交付，来源含原话。只在用户明确限定时收窄日期或发言范围。"
+                   "全群话题可同时包含群友与机器人。引用用于说明讨论对象；只在指定群友原话查询中按用户限定的发言人填写人物，全群话题与机器人原话查询的人物填空数组。"
+                   "若用户还明确要求结合档案、单人聊天总结或已核实更正，在“额外委托来源”列出这些来源。"
+                   "只要求根据旧讨论分析、总结话题，额外委托来源填空数组。")
+    raw = model.complete_json(system, json.dumps(task, ensure_ascii=False), repair=False)
     if not isinstance(raw, dict):
         raise LLMFormatError("取材范围格式无效")
-    if raw.get("需要群内资料") is False:
+    if raw.get("需要群内资料") is False and not evidence.history_request:
         return None
     names, people = raw.get("来源"), raw.get("人物", [])
-    if raw.get("需要群内资料") is not True or not isinstance(names, list) or not isinstance(people, list) or not all(
+    if (not evidence.history_request and raw.get("需要群内资料") is not True) or not isinstance(names, list) or not isinstance(people, list) or not all(
             isinstance(p, str) and 0 < len(p) <= 64 for p in people):
         raise LLMFormatError("来源或人物无效")
     sources = tuple(tool_name for source, tool_name in zip(("原话", "档案", "总结", "更正"), SOURCES) if source in names)
+    if evidence.history_request:
+        extras = raw.get("额外委托来源", [])
+        if not isinstance(extras, list):
+            raise LLMFormatError("额外来源格式无效")
+        sources = ("search_messages", *(name for label, name in zip(("档案", "总结", "更正"), SOURCES[1:]) if label in extras))
     if not sources:
         raise LLMFormatError("缺少可用来源")
     bounds = {}
@@ -170,13 +222,17 @@ def interpret_scope(model, question, evidence, quote=None, previous=None, *, rou
         if "人物" not in changes:
             people = prior["人物"]
         if "来源" not in changes:
-            sources = tuple(n for n in sources if n in prior["来源"])
+            sources = tuple(prior["来源"]) if evidence.history_request else tuple(n for n in sources if n in prior["来源"])
         for field, keys in (("时段", ("period", "days", "date_from", "date_to")), ("候选数量", ("recent",)),
                            ("输出数量", ("output_limit",)), ("发言类型", ("speaker", "message_kind"))):
             if field not in changes:
                 for key in keys:
                     if key in prior["范围"]:
                         bounds[key] = prior["范围"][key]
+    if evidence.history_request in ("topic", "bot"):
+        people = []
+    if evidence.history_request == "bot":
+        bounds["speaker"] = "bot"
     form = raw.get("答复方式")
     return people, sources, bounds, str(raw.get("目标") or question)[:800], form if form in ("人物详析", "简答") else "常规"
 
@@ -208,6 +264,16 @@ def reading_windows(reading, calls, available):
     return windows
 
 
+def research_failure(error):
+    if isinstance(error, ReplyCallLimit):
+        return "取材调用次数已用完"
+    if isinstance(error, (TimeoutError, LLMTimeoutError)):
+        return "等待取材计划超时"
+    if isinstance(error, (LLMFormatError, ContextToolError)):
+        return "取材计划无法执行"
+    return "取材模型请求失败"
+
+
 def gather_person_material(model, evidence, request, names, *, guard, logger, bounds=None, objective=None, form="常规", focused=False):
     """受限目录、概况、查询和正文使用同一个快照。未限定查询对象时允许从群内事件查找作者。"""
     options = history_options(request.question)
@@ -216,14 +282,14 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
         quantity = summary_limit(request.question)
         if quantity and quantity <= 5000:
             bounds["recent"] = quantity
-    evidence.bounds = {"范围": "提问前本群保留记录", **bounds}
+    evidence.bounds = {"范围": "提问前本群保留记录" if evidence.history_request else "上次清空后、提问前的本群记录", **bounds}
     opening = len(evidence.reading.sources)
     allowance = min(12, evidence.reading.items) if focused else evidence.reading.items
     def available():
         used = len(evidence.reading.sources) - opening
         return min(evidence.reading.left, max(0, min(allowance, bounds.get("output_limit", allowance))-used))
     evidence.targets = request.targets
-    evidence.bounds.setdefault("speaker", "member")
+    evidence.bounds.setdefault("speaker", "any" if evidence.history_request == "topic" else "member")
     if not request.targets or objective is not None:
         evidence.bounds.setdefault("message_kind", "chat")
     targets = {key: evidence.people[key]["name"] for key in request.targets}
@@ -308,14 +374,7 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
         except LLMContentBlocked:
             raise
         except (LLMError, TimeoutError) as exc:
-            if isinstance(exc, ReplyCallLimit):
-                reason = "取材调用次数已用完"
-            elif isinstance(exc, (TimeoutError, LLMTimeoutError)):
-                reason = "等待取材计划超时"
-            elif isinstance(exc, LLMFormatError):
-                reason = "取材计划无法执行"
-            else:
-                reason = "取材模型请求失败"
+            reason = research_failure(exc)
             logger.info("本群取材中断：锚点=%s 原因=%s 类型=%s 已执行查询=%d",
                         evidence.snapshot.anchor_id, reason, type(exc).__name__, len(outputs))
             decision = {"判断": reason}
@@ -349,14 +408,19 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
         identity = (("消息", r["消息编号"], r.get("起点", 0)) if "消息编号" in r else
                     ("档案", r["条目编号"], r["修订"]) if "条目编号" in r else r["来源编号"])
         unique.setdefault(identity, r)
-    chosen = tuple(unique.values())
+    chosen = tuple(chronological_sources(unique.values()))
+    if evidence.history_request and not any(row["工具"] in ("search_messages", "history_stats", "summarize_person") for row in outputs):
+        chosen = ()
+        if not outputs and not decision.get("需要确认") and decision.get("判断") not in (
+                "取材调用次数已用完", "等待取材计划超时", "取材模型请求失败"):
+            decision["判断"] = "取材计划无法执行"
     if queries:
         ids = {r["来源编号"] for r in chosen}
         queries = tuple({**q, "消息": [r for r in q["消息"] if r["来源编号"] in ids],
                          "资料": [r for r in q.get("资料", ()) if r["来源编号"] in ids]} for q in queries)
     coverage = [{k: r[k] for k in ("工具", "对象", "范围", "关键词", "状态", "匹配总数", "返回条数", "还有更多", "候选条数", "覆盖条数", "总条数", "新增阅读条数", "排序", "覆盖发言日数", "不同摘录数", "比较范围")
                  if k in r} for r in outputs]
-    metadata = {"范围": evidence.bounds, "人物": list(targets.values()), "来源": list(names), "概况": overview, "查询结果": coverage, "答复方式": form, "判断": str(decision.get("判断") or "")[:600],
+    metadata = {"范围": evidence.bounds, "原话委托": evidence.history_request, "人物": list(targets.values()), "来源": list(names), "概况": overview, "查询结果": coverage, "答复方式": form, "判断": str(decision.get("判断") or "")[:600],
                 "需要确认": str(decision.get("需要确认") or "")[:240]}
     roots = {mid for row in chosen for mid in row.get("原始消息", ())}
     metadata["可追溯的不同原始消息数"] = len(roots)
@@ -379,21 +443,27 @@ def gather_local_material(model, evidence, question, quote, request, *, previous
         raise
     except (LLMError, TimeoutError, ContextToolError) as exc:
         logger.info("取材范围未确定：%s", type(exc).__name__)
+        if evidence.history_request:
+            return AnswerMaterial((), (), (), (), {"判断": research_failure(exc)})
         if request:
             # 无法解释额外限制时，不扩大用户此前准许的来源和时段。
             return AnswerMaterial((), (), (), ({"对象": "本次提问", "状态": "请确认要查的来源和时段", "消息": []},))
         return AnswerMaterial((), (), (), (), {"判断": "取材范围未确认，请澄清"})
     if plan is None:
+        if evidence.history_request:
+            return AnswerMaterial((), (), (), (), {"判断": "取材计划无法执行"})
         if callable(getattr(model, "complete_json", None)):
             return AnswerMaterial((), (), ())
         if request:
             return gather_person_material(None, evidence, request, specified or ("search_messages",), guard=guard, logger=logger)
         return None
     labels, names, bounds, objective, form = plan
-    if route == "人物详析" and form != "简答":
+    if form == "人物详析" and evidence.history_request in ("topic", "bot"):
+        form = "常规"
+    elif route == "人物详析" and form != "简答" and evidence.history_request not in ("topic", "bot"):
         form = "人物详析"
     elif route and route != "人物详析" and form == "人物详析":
-        if route == "按需":
+        if route == "按需" and not evidence.history_request:
             return AnswerMaterial((), (), ())
         form = "常规"
     allowed = source_limit(task)
@@ -404,7 +474,7 @@ def gather_local_material(model, evidence, question, quote, request, *, previous
         context = [task]
         if previous and (not prior or prior["版本"] == evidence.snapshot.generation):
             context.append(previous.question)
-        if route in ("人物详析", "定向查找", "群内取材"):
+        if evidence.history_request or route in ("人物详析", "定向查找", "群内取材"):
             for row in recent_dialogue(evidence.snapshot):
                 context.extend((row["发言人"], row["内容"]))
         if prior and prior["版本"] == evidence.snapshot.generation:
@@ -421,7 +491,8 @@ def gather_local_material(model, evidence, question, quote, request, *, previous
                     return AnswerMaterial((), (), (), ({"对象": "", "状态": "未找到人物", "消息": []},))
             keys.append(key)
         request = PersonRequest(tuple(dict.fromkeys(keys)), task)
-    if route == "人物详析" and not request.targets:
+    if not request.targets and bounds.get("speaker") != "bot" and (evidence.history_request == "person" or
+            route == "人物详析" and evidence.history_request != "topic"):
         return AnswerMaterial((), (), (), ({"对象": "", "状态": "未找到人物", "消息": []},))
     if not names:
         return AnswerMaterial((), (), (), (), {"判断": "允许来源不足，请澄清资料范围"})
@@ -438,6 +509,7 @@ def gather_answer_material(model, members, knowledge, message, snapshot, questio
                                      previous=previous, guard=guard, logger=logger, route=route)
     task = {"当前问题": question, "明确引用": quote, "当前时间": format_local(members.now()),
             "需要核对近期公开情况": current, "近期收发对话": evidence.messages(snapshot.history[-12:])}
+    catalog = ContextTools()
     if current and search is not None:
         def find_public(query):
             if not isinstance(query, str) or not 2 <= len(query.strip()) <= 260:
@@ -446,12 +518,12 @@ def gather_answer_material(model, members, knowledge, message, snapshot, questio
             if not result.ok:
                 return {"状态": "公开查询失败", "原因": result.note}
             return {"状态": "收到搜索资料", "资料": evidence.record("公开搜索结果", result.text[:5200])}
-        evidence.tools.register(tool("search_public", "查询本轮涉及的近期公开事实，返回含出处的公开资料。",
+        catalog.register(tool("search_public", "查询本轮涉及的近期公开事实，返回含出处的公开资料。",
                                      {"query": {"type": "string", "description": "公开主体和待核实的变更，不含群友私话"}},
                                      find_public, required=("query",)))
     initial = set(evidence.records)
     try:
-        output = run_tools(model, SYSTEM, task, evidence.tools, guard=guard, logger=logger,
+        output = run_tools(model, SYSTEM, task, catalog, guard=guard, logger=logger,
                            max_tokens=None, rounds=2, repair=False)
         ids = output.get("依据")
         if not isinstance(ids, list):

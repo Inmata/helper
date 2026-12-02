@@ -69,6 +69,24 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(len(material.local), 12)
         self.assertEqual(material.coverage["本轮已读条数"], 12)
 
+    def test_retained_topic_history_shares_anchor_dates_and_context_with_search(self):
+        self.say("北门旧安排", daily.CAT)
+        self.now += timedelta(days=45)
+        self.say("北门有雨棚", daily.CAT)
+        self.store.record_bot_reply(daily.ROOM, "那就到雨棚下面集合")
+        self.store.reset_context(daily.ROOM)
+        ev = self.question("以前群里怎么商量集合地点的？")
+        self.say("北门后来改造了", daily.CAT)
+        self.assertEqual(ev.search_messages(keywords=["北门"], limit=5)["匹配总数"], 0)
+        archive = ConversationEvidence(self.store, self.knowledge, ev.snapshot, ev.message, history_request="topic")
+        archive.bounds = {"days": 30, "speaker": "any"}
+        hits = archive.tools.call("search_messages", keywords=["北门"], limit=5)
+        self.assertEqual([r["内容"] for r in hits["消息"]], ["北门有雨棚"])
+        self.assertEqual(archive.tools.call("history_stats", keywords=["北门"])["总条数"], 1)
+        source = hits["消息"][0]["来源编号"]
+        context = archive.tools.call("read_context", source=source, neighbors=2)
+        self.assertEqual([r["内容"] for r in context["前后文"]], ["那就到雨棚下面集合"])
+
     def test_unresolved_subject_or_writer_request_cannot_open_a_person_profile(self):
         ev = self.question("平常也会这样吗？")
         class Plan:

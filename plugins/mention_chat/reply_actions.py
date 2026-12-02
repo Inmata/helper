@@ -182,11 +182,11 @@ class ReplyActions:
                 self._started.popitem(last=False)
             return True
 
-    def lookup(self, ctx, message, snapshot, question, requirement, guard, previous):
+    def lookup(self, ctx, message, snapshot, question, requirement, guard, previous, intent):
         evidence = ConversationEvidence(ctx.members, ctx.knowledge, snapshot, message, profiles=True, model=ctx.llm,
-                                         guard=guard, display_timezone=ctx.display_timezone)
+                                         guard=guard, display_timezone=ctx.display_timezone, history_request=intent.history)
         prompt = f"完整委托：{question}\n本步骤只查明：{requirement}"
-        request = resolve_request(evidence, requirement)
+        request = resolve_request(evidence, requirement) if intent.history not in ("topic", "bot") else None
         material = gather_local_material(ctx.llm, evidence, prompt, message.data.get("quote"), replace(request, question=prompt) if request else None,
                                          previous=previous, guard=guard, logger=ctx.logger)
         if material and not material.local and material.person_queries:

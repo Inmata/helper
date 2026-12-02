@@ -35,7 +35,7 @@ class Judge:
 
     def choices(self, state, questions, **options):
         score = 0.95 if "你搞错了" in state["这轮要回答的问题"] else 0.02
-        return {"scope": {"other": 1.0}, "public": {"yes": score}, "correction": {"yes": score}}
+        return {"scope": {"other": 1.0}, "history": {"none": 1}, "public": {"yes": score}, "correction": {"yes": score}}
 
     def noul(self, state, questions, **options):
         if "拟记录事实" in state:

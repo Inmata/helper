@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from .._shared import idiom_state
 from .cold_reply import COMMAND as COLD_COMMAND, ColdReply
 from .reply_actions import FORMAT_SECONDS, ReplyActions
-from .song_request import Songbook, nickname_call
+from .song_request import Songbook, command_song, follow_song, nickname_call
 from .image_plan import ImageProfiles
 from .image_reply import EDIT_HINT, PROGRESS_WORDS, ImageReply
 from .portraits import MAX_REFERENCES, SELF_AVATAR_HINT, asks_portrait_list
@@ -418,9 +418,15 @@ class Plugin:
                 self.voice_reply.reply_command(message, ctx, args)
             elif parts[0] == COLD_COMMAND and self.cold is not None and not message.is_self:
                 self.cold.command(message, ctx, args)
-            if parts[0] != VOICE_READ_COMMAND or message.is_self:
+            if message.is_self:
                 return
-            resume = lambda: self._read_voice_command(message, ctx, args)
+            if parts[0] == "/点歌":
+                turns = getattr(self.members, "turns", None) if message.dispatch_sequence else None
+                resume = lambda: self._process_message(message, ctx, turns, song_command=command_song(args))
+            elif parts[0] == VOICE_READ_COMMAND:
+                resume = lambda: self._read_voice_command(message, ctx, args)
+            else:
+                return
         else:
             turns = getattr(self.members, "turns", None) if message.dispatch_sequence else None
             resume = lambda: self._process_message(message, ctx, turns)
@@ -484,7 +490,7 @@ class Plugin:
             if sent_parts:
                 self.voice_reply.review_read(message, ctx, " ".join(sent_parts))
 
-    def _process_message(self, message, ctx, turns):
+    def _process_message(self, message, ctx, turns, *, song_command=None):
         # 判断、模型生成和工具等待都在成员队列内，不占插件收消息的线程。
         self._ensure_running()
         if self.actions and self.actions.started_steps(message):
@@ -497,6 +503,17 @@ class Plugin:
             return
         source = self._source(message)
         clean_query = self._clean_query(message, source)
+        previous_song = turns.continuation(message) if turns is not None else None
+        if (song_command is None and previous_song and previous_song.voice_action == "点歌"
+                and not previous_song.other_recipient and not message.is_self and not message.data.get("quote")
+                and (source or not addressed_elsewhere(message)) and not turns.active(message)):
+            song_command = follow_song(clean_query, previous_song.text)
+        if song_command:
+            if turns is not None:
+                turns.claim(message)
+            snapshot = self.members.conversation_snapshot(message)
+            self._deliver_song(message, ctx, clean_query, song_command, snapshot, ctx.personality(message), turns, 0)
+            return
         game = self.room_game(message.chat_id, ctx, message=message)
         if game and self.is_move(clean_query, game):
             return
@@ -558,7 +575,6 @@ class Plugin:
                 source = "image_follow"
         if source and turns is not None and not turns.claimed(message):
             turns.claim(message)
-        previous_song = turns.continuation(message) if turns is not None else None
         if previous_song and previous_song.voice_action == "点歌" and not inventory and not answer:
             chat_answer = False
         if source and eligible and not chat_answer:
@@ -570,21 +586,7 @@ class Plugin:
                 yield from self._deliver_steps(message, ctx, clean_query, action, snapshot, personality, turns, source, depth, game)
                 return
             if action and action.mode in ("song", "song_any", "song_list"):
-                def guard():
-                    return self._delivery_guard(message, ctx.response_guard, snapshot, personality)
-
-                @contextmanager
-                def send_guard():
-                    with guard(), active_budget.delivery() if active_budget else nullcontext():
-                        yield
-                turn = turns.open(message, clean_query, depth) if turns is not None else None
-                try:
-                    delivered = self.songs.respond(message, ctx, action, guard, send_guard)
-                    if delivered and turn:
-                        turns.sent(turn, delivered, voice_action="点歌")
-                finally:
-                    if turn:
-                        turns.close(turn)
+                self._deliver_song(message, ctx, clean_query, action, snapshot, personality, turns, depth)
                 return
             if action is None:
                 retry = clean_query.strip(" ？?！!。") in ("重试", "再试一次")
@@ -634,6 +636,23 @@ class Plugin:
             return
         yield from self._reply_turn(message, ctx, clean_query, game, turns=turns, source=source, depth=depth)
 
+    def _deliver_song(self, message, ctx, question, action, snapshot, personality, turns, depth):
+        budget = CURRENT.get()
+        def guard():
+            return self._delivery_guard(message, ctx.response_guard, snapshot, personality)
+        @contextmanager
+        def send_guard():
+            with guard(), budget.delivery() if budget else nullcontext():
+                yield
+        turn = turns.open(message, question, depth) if turns is not None else None
+        try:
+            delivered = self.songs.respond(message, ctx, action, guard, send_guard)
+            if delivered and turn:
+                turns.sent(turn, delivered, voice_action="点歌")
+        finally:
+            if turn:
+                turns.close(turn)
+
     def _deliver_steps(self, message, ctx, question, action, snapshot, personality, turns, source, depth, game):
         from .song_request import resolve_song_request
         from wxbot_framework.conversation.tool_router import ActionDecision
@@ -678,10 +697,9 @@ class Plugin:
                 self.image_reply.request(message, ctx, prompt, mode=kind, cold=self.cold, previous_prompt=action.previous_prompt)
             else:
                 song = ActionDecision(kind)
-                if kind == "song":
-                    title, artist, version = resolve_song_request(ctx, [prompt], self.image_reply.stopped)
-                    song = replace(song, title=title, artist=artist, version=version)
-                self.songs.respond(message, ctx, song, guard, send_guard)
+                if kind in ("song", "song_any"):
+                    song = resolve_song_request(ctx, song, [requirement, "", verified], self.image_reply.stopped)
+                self._deliver_song(message, ctx, question, song, snapshot, personality, turns, depth)
         if missing and self.actions.claim_step(message, 0):
             note = next(iter(missing.values()))
             reply = (self._status.compose(message, ctx, {"本群资料核对": note},

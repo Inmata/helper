@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from plugins.mention_chat import Plugin
 from plugins.mention_chat.reply_actions import ReplyActions
-from plugins.mention_chat.song_request import Songbook
+from plugins.mention_chat.song_request import Songbook, follow_song
 from support.recyclable_tempdir import RecyclableTemporaryDirectory
 from wxbot_framework.conversation.members import MemberStore
 from wxbot_framework.integrations.voice_encode import TENCENT_HEADER, prepare_voice
@@ -61,13 +61,15 @@ class SongTests(unittest.TestCase):
         self.plugin.actions = ReplyActions()
         self.plugin.songs = Songbook(self.root)
         self.sequence = 0
-        with wave.open(str(self.root / "确认稿.wav"), "wb") as out:
-            out.setparams((2, 2, 44100, 0, "NONE", ""))
-            out.writeframes(b"\x01\x10\xff\x0f" * 22050)
+        for name, frames in [("确认稿.wav", 44100), ("人声.wav", 22050)]:
+            with wave.open(str(self.root / name), "wb") as out:
+                out.setparams((2, 2, 44100, 0, "NONE", ""))
+                out.writeframes(b"\x01\x10\xff\x0f" * frames)
         self.write_songs(["雨爱"])
 
     def write_songs(self, titles):
-        rows = [{"title": title, "artist": "杨丞琳" if title == "雨爱" else "孙燕姿", "audio": "确认稿.wav"}
+        rows = [{"title": title, "artist": "杨丞琳" if title == "雨爱" else "孙燕姿",
+                 "audio": "确认稿.wav", "vocalAudio": "人声.wav"}
                 for title in titles]
         (self.root / "曲库.json").write_text(json.dumps({"songs": rows}, ensure_ascii=False), "utf-8")
 
@@ -160,7 +162,7 @@ class SongTests(unittest.TestCase):
         self.post("A姐，唱《遇见》")
         self.assertIn("读不到曲库", self.backend.texts[-1])
         self.write_songs(["雨爱"])
-        (self.root / "确认稿.wav").write_bytes(b"damaged")
+        (self.root / "人声.wav").write_bytes(b"damaged")
         self.post("A姐，唱《雨爱》")
         self.assertIn("播不了", self.backend.texts[-1])
         self.assertEqual(self.members.connection().execute("SELECT count(*) FROM song_wishes").fetchone()[0], 0)
@@ -188,3 +190,49 @@ class SongTests(unittest.TestCase):
             self.post("A姐，雨爱是谁唱的？")
             chat.assert_called_once()
         self.assertFalse(self.backend.voices)
+
+    def test_command_and_same_requester_switch_with_new_request_default(self):
+        self.post("/点歌 雨爱")
+        self.post("这首加上伴奏", sender="wxid_other")
+        self.post("这首加上伴奏", room=OTHER)
+        self.post("这首加上伴奏")
+        self.post("换回清唱")
+        self.post("/点歌 伴奏 雨爱")
+        self.set_route([0.99, 0.01, 0.01])
+        self.post("A姐，唱《雨爱》")
+        self.post("A姐，唱《雨爱》的伴奏版")
+        self.assertEqual([prepare_voice(clip)[1] for _, clip in self.backend.voices],
+                         [500, 1000, 500, 1000, 500, 1000])
+        self.assertFalse(self.backend.texts)
+
+    def test_random_defaults_and_missing_vocal(self):
+        rows = [{"title": "遇见", "artist": "孙燕姿", "audio": "确认稿.wav"},
+                {"title": "雨爱", "artist": "杨丞琳", "audio": "确认稿.wav", "vocalAudio": "人声.wav"}]
+        (self.root / "曲库.json").write_text(json.dumps({"songs": rows}), "utf-8")
+        self.post("/点歌")
+        self.post("/点歌 遇见")
+        self.assertIn("清唱版还没录好", self.backend.texts[-1])
+        self.post("/点歌 伴奏 遇见")
+        self.assertEqual([prepare_voice(v)[1] for _, v in self.backend.voices], [500, 1000])
+        self.assertEqual(self.members.connection().execute("SELECT count(*) FROM song_wishes").fetchone()[0], 0)
+
+    def test_random_accompanied_request_when_router_initially_expects_a_title(self):
+        self.set_route([0.99, 0.01, 0.01])
+        class Model:
+            def complete_json(inner, system, user, **options):
+                self.assertIn("随便唱一首带伴奏的", json.loads(user)["当前点歌"])
+                return {"歌名": "", "歌手": "", "版本": "", "清唱": False, "任选": True}
+        self.ctx._llm = Model()
+        self.post("A姐，别清唱，随便唱一首带伴奏的")
+        self.assertEqual([prepare_voice(v)[1] for _, v in self.backend.voices], [1000])
+
+    def test_quoted_voice_has_priority_over_recent_song(self):
+        self.post("/点歌 雨爱")
+        rows = [{"title": "遇见", "artist": "孙燕姿", "audio": "确认稿.wav", "vocalAudio": "人声.wav"}]
+        (self.root / "曲库.json").write_text(json.dumps({"songs": rows}), "utf-8")
+        with patch.object(self.members, "context_text", return_value="唱了孙燕姿的《遇见》（清唱）") as get_text:
+            self.post("A姐，换成带伴奏的", data={"quote": {"ref_type": "34", "svrid": "123"}})
+        get_text.assert_called_with(ROOM, "123")
+        self.assertEqual([prepare_voice(v)[1] for _, v in self.backend.voices], [500, 1000])
+        song = follow_song("换回清唱", "[语音] 唱了孙燕姿的《遇见》（现场版）（带伴奏）")
+        self.assertEqual((song.title, song.version, song.a_cappella), ("遇见", "现场版", True))

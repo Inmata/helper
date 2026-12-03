@@ -85,7 +85,7 @@ class ActionDecision:
     title: str = ""
     artist: str = ""
     version: str = ""
-    steps: tuple = ()
+    review: bool = False  # 出图分数不够确定或同时像点歌：交给 Jev 生图复核再定
     a_cappella: bool = True
     song_evidence: tuple[str, ...] = ()
 
@@ -145,10 +145,10 @@ class JevToolRouter:
             state["补充语境"] = _summary(context)
         return self._decide(VISION, state, VISION_QUESTION, self.vision_threshold, timeout)
 
-    def reply_action(self, question, *, context=None, previous_prompt="", timeout=2, discover_steps=False):
-        """同一批次判断本轮交付动作、是否指定歌曲及图片参考关系。"""
+    def reply_action(self, question, *, context=None, previous_prompt="", timeout=2):
+        """同一批次判断本轮交付动作、是否指定歌曲及图片参考关系；判不出或 Jev 不可用时按普通回复。"""
         if self.jev is None:
-            return ActionDecision("undecided", error="not-configured")
+            return ActionDecision("text", error="not-configured")
         questions = [
             {"instructions": "结合当前艾特、引用和它实际承接的话题，判断用户是否要求机器人现在交付一张新生成或编辑后的图片。",
              "true": "要求绘制或拍出成图，包括让人入镜、安排用库里的照片拍合照、接受画图方案、明确补充正在画的图、编辑已有图片或重新出图。引用图片并说‘照这张再来一版’属于用引用图再生成。",
@@ -177,35 +177,24 @@ class JevToolRouter:
                  "true": "问曲库里有哪些歌、能点哪些、想看看歌单。",
                  "false": "要求现在唱歌、问某首是谁唱的，或谈别人的歌单。"},
             ))
-            if discover_steps:
-                questions.append({"instructions": "这次是否同时委托多个交付，或有一个执行动作必须先向群内查明事实？",
-                    "true": "要求交付文字及图片/歌曲，或成品所需事实须先查群聊、档案或总结。即使最后只交一张图也算。",
-                    "false": "普通文字问答（含统计后总结）、单独点歌、修改图片或用户已经直接提供全部制作要求。"})
             values = self.jev.noul(state, questions, timeout=timeout)
         except Exception as error:
-            return ActionDecision("undecided", error=type(error).__name__)
-        has_step_score = discover_steps and isinstance(values, (list, tuple)) and len(values) == len(questions)
-        if (not isinstance(values, (list, tuple)) or len(values) not in
-                ({len(questions), len(questions)-1} if discover_steps else {len(questions)})
+            return ActionDecision("text", error=type(error).__name__)
+        if (not isinstance(values, (list, tuple)) or len(values) != len(questions)
                 or any(type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1
                        for value in values)):
-            return ActionDecision("undecided", error="invalid-probability")
-        if has_step_score:
-            has_action = max(values[0], values[-4], values[-2])
-            if values[-1] >= 0.7 and has_action >= 0.45:
-                return ActionDecision("compound", probability=has_action)
-            if has_action <= 0.18:
-                return ActionDecision("text", probability=values[0])
-            values = values[:-1]
+            return ActionDecision("text", error="invalid-probability")
+        image = values[0]
         sing, any_song, list_songs = values[-3:]
-        if max(sing, list_songs) >= 0.8 and values[0] < 0.5:
+        if max(sing, list_songs) >= 0.8 and image < 0.5:
             if list_songs > sing:
                 return ActionDecision("song_list", probability=list_songs)
             return ActionDecision("song_any" if any_song >= 0.8 else "song", probability=sing)
-        if values[0] < 0.8 or max(sing, list_songs) >= 0.5:
-            return ActionDecision("undecided", probability=values[0])
+        if image < 0.5:
+            return ActionDecision("text", probability=image)
         return ActionDecision("edit" if values[1] >= 0.7 else "create",
-                             previous_prompt if previous_prompt and values[2] >= 0.8 else "", values[0])
+                             previous_prompt if previous_prompt and values[2] >= 0.8 else "", image,
+                             review=image < 0.8 or max(sing, list_songs) >= 0.5)
 
     def decide_search(self, *, question, vision_text=None, context="", group_context=None, timeout=None):
         question = _question(question)

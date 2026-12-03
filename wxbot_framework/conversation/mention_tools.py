@@ -9,7 +9,9 @@
   没有实质内容（如“现在呢”）、候选图又是提问人自己刚发的，也直接看图（隐式看图）；其余交给 Jev（``ToolTurn``），
   先判断看图，识图结果再参与搜索判断。Jev 不可用时含糊提问不调用工具。
 * 重试：明确要求重试搜索时沿用同一发言者上次搜索词；没有可沿用的目标时请对方补充。
-* 预算：普通看图最多一次，明确要求都看时最多三张；初次流程最多搜索一次，共用同一截止时间；答案证据不足时可独立补查一次。
+* 预算：普通看图最多一次，明确要求都看时最多三张；初次流程最多搜索一次；答案证据不足时可独立补查一次。
+  Jev 判断和搜索受准备时限约束；决定看图后识图用调用方给的看图时限。单次识图最多等 15 秒，超时或服务连不上时
+  剩余时间够就重试一次。同一群同一张图（md5）看成功后，后续追问直接沿用结果。
   客户端的超时只约束单次 socket 操作，所以每次判断 / 调用都在单独线程里执行、最多等到
   剩余时间，迟到的结果丢弃。艾特没有正文时，提问人 90 秒内的上一条发言当作问题来判断。搜索失败和澄清状态交给聊天模型生成回复。回复里不带网址（见 ``strip_links``）。
 """
@@ -18,6 +20,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
@@ -60,6 +63,8 @@ BUDGET_SECONDS = 60
 MIN_CALL_SECONDS = 8  # 剩余时间不够一次工具调用时不再发起
 JEV_MAX_SECONDS = 10  # 单次 Jev 判断的上限（实测 p50 约 0.3 秒）
 MIN_JEV_SECONDS = 1
+VISION_ATTEMPT_SECONDS = 15  # 单次识图最多等这么久（实测成功 p90 约 9.4 秒），留出重试一次的时间
+VISION_CACHE_SIZE = 64
 VISION_RESULT_CHARS = 800
 SEARCH_RESULT_CHARS = 3000
 SEARCH_VISION_CONTEXT_CHARS = 300
@@ -79,6 +84,10 @@ _STATUS_NOTE = {FAILED: "图片没下载成功", SKIPPED: "图片没有下载", 
 _ERROR_NOTE = {"MagpieToolsUnavailableError": "工具服务连不上或超时", "MagpieToolsAuthError": "工具服务鉴权失败",
                "MagpieToolsFormatError": "工具返回的格式不对", "MagpieToolsToolError": "工具执行出错",
                "TimeoutError": "工具服务连不上或超时"}
+_RETRYABLE = ("MagpieToolsUnavailableError", "TimeoutError")
+# 同一群同一张图（按 md5）看成功的结果，供后续追问直接复用。
+_VISION_CACHE = OrderedDict()
+_VISION_CACHE_LOCK = threading.Lock()
 _MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\(\s*(?:https?://|www\.)[^)]*\)")
 _DOMAIN_TEXT = re.compile(r"[\w-]+(?:\.[\w-]+)+")  # 链接文字本身就是域名时一并去掉
 _BARE_URL = re.compile(r"(?:https?://|www\.)[^\s)\]>\"'，。、；）】]*")
@@ -174,8 +183,9 @@ def previous_question(rows, *, now=None, within=PREVIOUS_QUESTION_SECONDS, is_me
 
 def _vision_prompt(question):
     ask = f"群友的提问是：{question}\n" if question else ""
-    return (ask + "请客观描述这张图里和提问相关的内容，图中有文字时照录关键文字；看不清的地方直接说看不清，"
-            "不要猜测或编造，控制在 200 字以内。")
+    # 结果会被同一张图的后续追问复用，所以先交代整体内容，再展开与本次提问相关的部分。
+    return (ask + "请客观描述这张图：先概括人物、动作、场景，图中有文字时照录关键文字，再重点说明和提问相关的内容；"
+            "看不清的地方直接说看不清，不要猜测或编造，控制在 250 字以内。")
 
 
 def public_search_topic(question, *, previous, history, now):
@@ -300,12 +310,17 @@ class MentionTools:
 
     def steps(self, *, question, room, sender, received_at, quote=None, context_question="", image_choices=(),
               previous_search="", followup_topic=None, previous_subject="", focus=None, search_date="",
-              group_context=None, stop_at=None):
-        """``context_question``：艾特没有正文时提问人上一条发言（见 ``previous_question``），只用来判断和调用工具。"""
+              group_context=None, stop_at=None, vision_until=None):
+        """``context_question``：艾特没有正文时提问人上一条发言（见 ``previous_question``），只用来判断和调用工具。
+
+        ``stop_at`` 约束 Jev 判断和搜索；决定看图后识图可用到 ``vision_until``（不早于 ``stop_at``），
+        前面的判断占用了准备时间也不会挤掉识图。
+        """
         started = self.clock()
         deadline = started + self.budget
         if stop_at is not None:
             deadline = min(deadline, stop_at)
+        vision_deadline = deadline if vision_until is None else max(deadline, min(started + self.budget, vision_until))
         quote = quote or {}
         has_quote = any(quote.get(key) for key in ("name", "text", "ref_type"))  # 引用了任意一条消息
         asked = question  # 艾特自己的正文；回填上一句话后仍用它判断这次艾特有没有实质问题
@@ -390,7 +405,7 @@ class MentionTools:
             yield
             for index, candidate in enumerate(selection):
                 now = self.clock()
-                image_deadline = now + (deadline - now) / (len(selection) - index)
+                image_deadline = now + (vision_deadline - now) / (len(selection) - index)
                 result = self._vision(candidate, question, image_deadline)
                 if len(selection) > 1:
                     result = replace(result, image_number=index + 1)
@@ -464,24 +479,48 @@ class MentionTools:
         if image.status != READY:
             note = _STATUS_NOTE.get(image.status, "图片不可用")
             return ToolResult(VISION, False, note=f"{note}：{image.error}" if image.error else note)
-        return self._call(VISION, deadline, lambda client, timeout: client.analyze_image(
+        key = (image.room, image.md5.lower()) if image.md5 else None
+        with _VISION_CACHE_LOCK:
+            cached = _VISION_CACHE.get(key) if key else None
+            if cached is not None:
+                _VISION_CACHE.move_to_end(key)
+        if cached is not None:
+            self.logger.info("艾特工具：同一张图沿用上次看图结果")
+            return ToolResult(VISION, True, text=cached)
+        result = self._call(VISION, deadline, lambda client, timeout: client.analyze_image(
             image.path, _vision_prompt(question), max_chars=min(VISION_RESULT_CHARS, client.max_result_chars),
-            timeout=timeout))
+            timeout=timeout), attempt_seconds=VISION_ATTEMPT_SECONDS, retries=1)
+        if result.ok and key:
+            with _VISION_CACHE_LOCK:
+                _VISION_CACHE[key] = result.text
+                _VISION_CACHE.move_to_end(key)
+                while len(_VISION_CACHE) > VISION_CACHE_SIZE:
+                    _VISION_CACHE.popitem(last=False)
+        return result
 
-    def _call(self, tool, deadline, invoke):
-        if deadline is not None and deadline - self.clock() < MIN_CALL_SECONDS:
-            return ToolResult(tool, False, note="这轮时间不够，没来得及调用")
-        client = self._client()
-        if client is None:
-            return ToolResult(tool, False, note="工具服务不可用")
-        try:
-            timeout = None if deadline is None else max(0.1, deadline - self.clock())
-            text = _within(lambda: invoke(client, timeout), timeout, self.stopped).text.strip()
-        except SnapshotExpired:
-            raise
-        except Exception as error:  # 原始错误可能带路径或服务端细节，只转述类别
-            self.logger.warning("艾特工具 %s 失败：%s", tool, type(error).__name__)
-            return ToolResult(tool, False, note=_error_note(error, tool))
-        if not text:
-            return ToolResult(tool, False, note="工具没有返回内容")
-        return ToolResult(tool, True, text=text)
+    def _call(self, tool, deadline, invoke, *, attempt_seconds=None, retries=0):
+        """调用一次工具；``retries`` 次内遇到超时或服务连不上，且剩余时间够一次调用时再试。"""
+        failed = ToolResult(tool, False, note="这轮时间不够，没来得及调用")
+        for attempt in range(retries + 1):
+            if deadline is not None and deadline - self.clock() < MIN_CALL_SECONDS:
+                return failed
+            client = self._client()
+            if client is None:
+                return ToolResult(tool, False, note="工具服务不可用")
+            try:
+                timeout = None if deadline is None else max(0.1, deadline - self.clock())
+                if timeout is not None and attempt_seconds is not None and attempt < retries:
+                    timeout = min(timeout, attempt_seconds)
+                text = _within(lambda: invoke(client, timeout), timeout, self.stopped).text.strip()
+            except SnapshotExpired:
+                raise
+            except Exception as error:  # 原始错误可能带路径或服务端细节，只转述类别
+                self.logger.warning("艾特工具 %s 失败：%s（第 %d 次）", tool, type(error).__name__, attempt + 1)
+                failed = ToolResult(tool, False, note=_error_note(error, tool))
+                if not any(base.__name__ in _RETRYABLE for base in type(error).__mro__):
+                    return failed
+                continue
+            if not text:
+                return ToolResult(tool, False, note="工具没有返回内容")
+            return ToolResult(tool, True, text=text)
+        return failed

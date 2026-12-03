@@ -591,15 +591,16 @@ class ImageGenerationTests(unittest.TestCase):
         self.assertEqual(self.backend.images, [(ROOM, PNG)])
 
     def test_disputed_drawing_checks_this_message_before_routing(self):
+        # 出图分低于 0.5 直接普通回复；0.5–0.8 交 Jev 生图复核；复核失败也普通回复。全程不调用主模型。
         cases = (
-            ("伺服颅骨！", "1", False, 0.16, "create", "text"),
-            ("机械神教大贤者——老张", "1", False, 0.41, "create", "text"),
-            ("后续图 结果一个没杀", "3", False, 0.34, "edit", "text"),
-            ("@a姐", "3", True, 0.44, "edit", "text"),
-            ("生成", "1", False, 0.56, "create", "clarify"),
-            ("帮我画张猫", "1", False, 0.49, "create", "unavailable"),
+            ("伺服颅骨！", "1", False, 0.16, "text"),
+            ("机械神教大贤者——老张", "1", False, 0.41, "text"),
+            ("后续图 结果一个没杀", "3", False, 0.62, "text"),
+            ("@a姐", "3", True, 0.44, "text"),
+            ("生成", "1", False, 0.56, "clarify"),
+            ("帮我画张猫", "1", False, 0.66, "unavailable"),
         )
-        for text, quote_type, at, score, candidate, outcome in cases:
+        for text, quote_type, at, score, outcome in cases:
             with self.subTest(text=text):
                 data = {"quote": {"ref_type": quote_type, "text": "上一句", "chatusr": self.members.account},
                         "is_at_self": at, "at_members": [self.members.account] if at else []}
@@ -610,13 +611,13 @@ class ImageGenerationTests(unittest.TestCase):
                       patch.object(self.ctx._jev, "noul", return_value=[score, 0.01, 0.01, 0.01, 0.01, 0.01]),
                       patch.object(self.ctx._jev, "choice", create=True, return_value=scores,
                                    side_effect=JevError("本机测试复核不可用") if outcome == "unavailable" else None) as review,
-                      patch.object(self.ctx._llm, "complete_json", return_value={"动作": candidate}) as model,
+                      patch.object(self.ctx._llm, "complete_json") as model,
                       patch.object(self.plugin.image_reply, "request") as draw,
                       patch.object(self.plugin, "_reply_turn", return_value=iter(())) as chat):
                     self.plugin.on_message(message, self.ctx)
                     self.wait_done()
-                if at:
-                    model.assert_not_called()
+                model.assert_not_called()
+                if at or score < 0.5:
                     review.assert_not_called()
                 else:
                     review.assert_called_once()
@@ -637,20 +638,16 @@ class ImageGenerationTests(unittest.TestCase):
         mention = {"is_at_self": True, "at_members": ["wxid_robot"]}
         msg = self.message("@机器人\u2005做个四格悬置漫画，侦探调查失踪的泡面", data=mention,
                            dispatch_epoch="epoch", dispatch_sequence=2)
-        plan = self.ctx._llm.complete_json
         choices = []
 
-        def model(system, user, **options):
-            payload = json.loads(user)
-            if "当前发言" in payload:
-                choices.append(payload)
-                return {"动作": "create"}
-            return plan(system, user, **options)
+        def judge(state, questions, **options):
+            if "当前艾特正文" in state:
+                choices.append(state["前文与引用"])
+            return [0.60, 0.05, 0.01, 0.01, 0.01]
 
-        with (patch.object(self.ctx._jev, "noul", return_value=[0.60, 0.05, 0.01, 0.01, 0.01]),
+        with (patch.object(self.ctx._jev, "noul", side_effect=judge),
               patch.object(self.ctx._jev, "choice", create=True,
                            return_value={"image": 0.97, "text": 0.02, "clarify": 0.01}),
-              patch.object(self.ctx._llm, "complete_json", side_effect=model),
               self.assertLogs(self.ctx.logger, level="INFO") as log):
             turns = self.members.turns
             turn = turns.open(prior, prior.text, 0)
@@ -663,7 +660,7 @@ class ImageGenerationTests(unittest.TestCase):
         self.assertEqual(self.backend.images, [(ROOM, PNG)])
         source = self.members.message_id(msg)
         self.assertTrue(any(f"消息={source} Jev=0.6" in row for row in log.output))
-        self.assertTrue(any(f"消息={source} 来源=主模型＋Jev复核 动作=create" in row for row in log.output))
+        self.assertTrue(any(f"消息={source} 来源=Jev＋生图复核 动作=create" in row for row in log.output))
         receipt = self.members.connection().execute("SELECT source_id,status FROM reply_receipts WHERE kind='image'").fetchone()
         self.assertEqual(tuple(receipt), (source, "submitted"))
 
@@ -671,9 +668,10 @@ class ImageGenerationTests(unittest.TestCase):
         reference, _ = self.reference_fixture("source-picture")
         mention = {"is_at_self": True, "at_members": ["wxid_robot"], "quote": {"ref_type": "3", "svrid": "source-picture"}}
         original = self.message("@机器人\u2005生成这个故事", data=mention)
-        with (patch.object(self.ctx._jev, "noul", side_effect=JevError("timeout")),
-              patch.object(self.ctx._llm, "complete_text", return_value="这个故事想看图片，还是想读文字？"),
-              patch.object(self.ctx._llm, "complete_json", return_value={"动作": "clarify"})):
+        with (patch.object(self.ctx._jev, "noul", return_value=[0.6, 0.9, 0.01, 0.01, 0.01]),
+              patch.object(self.ctx._jev, "choice", create=True,
+                           return_value={"image": 0.1, "text": 0.02, "clarify": 0.88}),
+              patch.object(self.ctx._llm, "complete_text", return_value="这个故事想看图片，还是想读文字？")):
             self.plugin.on_message(original, self.ctx)
         question = strip_at_labels(self.backend.texts[-1][1])
         self.assertIn("图片", question)
@@ -690,9 +688,10 @@ class ImageGenerationTests(unittest.TestCase):
 
     def test_answer_text_to_format_question_uses_chat_with_original_prompt(self):
         original = self.message("@机器人\u2005生成这段冒险", data={"is_at_self": True, "at_members": ["wxid_robot"]})
-        with (patch.object(self.ctx._jev, "noul", return_value=[0.27, 0.05, 0.01, 0.01, 0.01]),
-              patch.object(self.ctx._llm, "complete_text", return_value="这段冒险要写成文字，还是画成图？"),
-              patch.object(self.ctx._llm, "complete_json", return_value={"动作": "clarify"})):
+        with (patch.object(self.ctx._jev, "noul", return_value=[0.6, 0.05, 0.01, 0.01, 0.01]),
+              patch.object(self.ctx._jev, "choice", create=True,
+                           return_value={"image": 0.1, "text": 0.02, "clarify": 0.88}),
+              patch.object(self.ctx._llm, "complete_text", return_value="这段冒险要写成文字，还是画成图？")):
             self.plugin.on_message(original, self.ctx)
         reply = self.message("我想要文字版")
         answer = "旅人终于找到了公主"
@@ -704,29 +703,18 @@ class ImageGenerationTests(unittest.TestCase):
         self.assertIn(answer, self.backend.texts[-1][1])
         self.assertEqual(self.server.calls, [])
 
-    def test_likely_image_asks_instead_of_chat_when_second_opinion_times_out(self):
+    def test_low_score_and_unavailable_jev_leave_drawing_idle(self):
         mention = {"is_at_self": True, "at_members": ["wxid_robot"]}
-        with (patch.object(self.ctx._jev, "noul", return_value=[0.60, 0.05, 0.01, 0.01, 0.01]),
-              patch.object(self.ctx._llm, "complete_text", return_value="四格想要图片还是文字？"),
-              patch.object(self.ctx._llm, "complete_json", side_effect=TimeoutError)):
-            self.plugin.on_message(self.message("@机器人\u2005做个四格漫画", data=mention), self.ctx)
-        self.assertIn("图片", self.backend.texts[-1][1])
-        self.assertEqual(self.server.calls, [])
-
-    def test_rejected_and_unavailable_format_choices_leave_drawing_idle(self):
-        mention = {"is_at_self": True, "at_members": ["wxid_robot"]}
-        with patch.object(self.ctx._jev, "noul", return_value=[0.05, 0.04, 0.01, 0.01, 0.01]):
-            for query, result in (("怎么画漫画？", {"动作": "text"}), ("别生成", {"动作": "text"}),
-                                  ("生成这个", {"动作": "未知"})):
-                msg = self.message("@机器人\u2005" + query, data=mention)
-                with (patch.object(self.ctx._llm, "complete_json", return_value=result),
-                      patch.object(self.plugin, "_reply_turn", return_value=iter(())) as chat):
-                    self.plugin.on_message(msg, self.ctx)
-                    chat.assert_called_once()
-            with (patch.object(self.ctx._llm, "complete_json", side_effect=LLMError("timeout")),
+        cases = (("怎么画漫画？", {"return_value": [0.05, 0.04, 0.01, 0.01, 0.01]}),
+                 ("生成这个", {"return_value": [0.45, 0.04, 0.01, 0.01, 0.01]}),
+                 ("聊会儿", {"side_effect": JevError("timeout")}))
+        for query, judge in cases:
+            with (patch.object(self.ctx._jev, "noul", **judge),
+                  patch.object(self.ctx._llm, "complete_json") as model,
                   patch.object(self.plugin, "_reply_turn", return_value=iter(())) as chat):
-                self.plugin.on_message(self.message("@机器人\u2005聊会儿", data=mention), self.ctx)
+                self.plugin.on_message(self.message("@机器人\u2005" + query, data=mention), self.ctx)
                 chat.assert_called_once()
+                model.assert_not_called()
         self.assertEqual(self.server.calls, [])
 
     def test_quoted_image_is_forwarded_as_exact_local_reference(self):
@@ -749,11 +737,10 @@ class ImageGenerationTests(unittest.TestCase):
             {"画面参考": {"whole": 1}, "任务范围": {"direct": 1, "plan": 0}},
             {"画面参考": {"previous": 0.47, "quote": 0.32, "planning": 0.11}},
         ]
-        with (patch.object(self.ctx._jev, "noul", return_value=[0.34, 0.69, 0.03, 0.17, 0.05]),
+        with (patch.object(self.ctx._jev, "noul", return_value=[0.64, 0.9, 0.03, 0.17, 0.05]),
               patch.object(self.ctx._jev, "choice", create=True,
                            return_value={"image": 0.98, "text": 0.01, "clarify": 0.01}),
               patch.object(self.ctx._jev, "choices", side_effect=decisions),
-              patch.object(self.ctx._llm, "complete_json", return_value={"动作": "edit"}),
               patch.object(self.ctx.magpie, "analyze_image") as inspect):
             self.plugin.on_message(message, self.ctx)
             self.wait_done()

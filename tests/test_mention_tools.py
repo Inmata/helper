@@ -19,6 +19,7 @@ from tests.support.recyclable_tempdir import RecyclableTemporaryDirectory
 from tests.test_mention_chat import ROOM, FakeCtx, FakeMembers, mention
 from wxbot_framework.conversation.dialogue import SYSTEM, Dialogue
 from wxbot_framework.conversation.members import ConversationSnapshot
+from wxbot_framework.conversation import mention_tools as mention_tools_module
 from wxbot_framework.conversation.mention_tools import (ASK_FOR_IMAGE, ASK_WHICH_IMAGE, ASK_WHICH_OTHER_IMAGE,
                                                         NO_IMAGE_SUPPORT, QUOTED_IMAGE_MISSING, MentionTools, previous_question,
                                                         read_tool_options, strip_links)
@@ -273,10 +274,16 @@ class NativeIndexTests(unittest.TestCase):
 
 
 class MentionToolsTests(unittest.TestCase):
-    def run_tools(self, question, *, index=None, jev=None, magpie=None, quote=None, supported=True, **options):
+    def setUp(self):
+        mention_tools_module._VISION_CACHE.clear()
+        self.addCleanup(mention_tools_module._VISION_CACHE.clear)
+
+    def run_tools(self, question, *, index=None, jev=None, magpie=None, quote=None, supported=True,
+                  stop_at=None, vision_until=None, **options):
         index = index if index is not None else RecentImages(clock=Clock())
         runner, magpie = tools(index, jev, magpie, supported=supported, **options)
-        return runner.run(question=question, room=ROOM, sender=SENDER, received_at=1000, quote=quote), magpie
+        return runner.run(question=question, room=ROOM, sender=SENDER, received_at=1000, quote=quote,
+                          stop_at=stop_at, vision_until=vision_until), magpie
 
     def test_plain_question_uses_no_tool(self):
         jev = FakeJev(search=0.2)
@@ -453,9 +460,52 @@ class MentionToolsTests(unittest.TestCase):
         self.assertEqual(magpie.images[0][0], "C:/images/2.png")
         # 都看过后不再有候选，引用旧图仍能再看。
         self.assertEqual(self.run_tools("看看图里是啥", index=index)[0].ask, ASK_FOR_IMAGE)
+        # 引用已看过的图：同一张图（md5 相同）直接沿用上次结果，不再调用识图。
         quote = {"ref_type": "3", "svrid": "1", "image_md5": MD5}
         outcome, magpie = self.run_tools("这是啥", index=index, quote=quote)
-        self.assertEqual(magpie.images[0][0], "C:/images/1.png")
+        self.assertEqual((outcome.results[0].ok, outcome.results[0].text), (True, "图里是一只橘猫，牌子上写着 199 元"))
+        self.assertEqual(magpie.images, [])
+
+    def test_quoted_vision_has_its_own_window_after_preparation_runs_out(self):
+        index = RecentImages(clock=Clock(990))
+        image(index, message_id=1, md5=MD5, path="C:/images/1.png")
+        quote = {"ref_type": "3", "svrid": "1", "image_md5": MD5}
+        outcome, magpie = self.run_tools("这张图怎么样", index=index, quote=quote, stop_at=1001)
+        self.assertEqual(outcome.results[0].note, "这轮时间不够，没来得及调用")
+        self.assertEqual(magpie.images, [])
+        outcome, magpie = self.run_tools("这张图怎么样", index=index, quote=quote, stop_at=1001, vision_until=1040)
+        self.assertTrue(outcome.results[0].ok)
+        self.assertEqual(len(magpie.images), 1)
+        self.assertLessEqual(magpie.timeouts[0], 15)
+
+    def test_vision_timeout_retries_once_then_reports_failure(self):
+        class Flaky(FakeMagpie):
+            def __init__(self, errors):
+                super().__init__()
+                self.errors = list(errors)
+
+            def analyze_image(self, path, prompt="", *, max_chars=None, timeout=None):
+                if self.errors:
+                    self.images.append((path, prompt))
+                    self.timeouts.append(timeout)
+                    raise self.errors.pop(0)
+                return super().analyze_image(path, prompt, max_chars=max_chars, timeout=timeout)
+
+        index = RecentImages(clock=Clock(990))
+        image(index, message_id=1, md5=MD5, path="C:/images/1.png")
+        quote = {"ref_type": "3", "svrid": "1", "image_md5": MD5}
+        outcome, magpie = self.run_tools("这是啥", index=index, quote=quote, magpie=Flaky([TimeoutError()]))
+        self.assertTrue(outcome.results[0].ok)
+        self.assertEqual(len(magpie.images), 2)
+        self.assertEqual(magpie.timeouts[0], 15)
+        mention_tools_module._VISION_CACHE.clear()
+        outcome, magpie = self.run_tools("这是啥", index=index, quote=quote,
+                                         magpie=Flaky([TimeoutError(), MagpieToolsUnavailableError("down")]))
+        self.assertEqual((outcome.results[0].ok, outcome.results[0].note), (False, "工具服务连不上或超时"))
+        self.assertEqual(len(magpie.images), 2)
+        # 失败结果不进缓存，下一次追问会重新看图；格式类错误不重试。
+        outcome, magpie = self.run_tools("这是啥", index=index, quote=quote, magpie=Flaky([ValueError("bad")]))
+        self.assertEqual((outcome.results[0].note, len(magpie.images)), ("图片格式或大小不受支持", 1))
 
     def test_failed_vision_keeps_image_available_for_retry(self):
         index = RecentImages(clock=Clock(990))
@@ -711,6 +761,8 @@ class MentionChatToolTests(unittest.TestCase):
         self.enterContext(patch("plugins.mention_chat.reply_actions.choose_format",
                                 return_value=(ActionDecision("text"), "普通回复", "")))
         RECENT_IMAGES.clear()
+        mention_tools_module._VISION_CACHE.clear()
+        self.addCleanup(mention_tools_module._VISION_CACHE.clear)
         self.addCleanup(RECENT_IMAGES.clear)
 
     def build(self, reply, *, jev=None, magpie=None):

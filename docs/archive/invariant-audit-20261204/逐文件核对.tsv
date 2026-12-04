@@ -1,0 +1,352 @@
+﻿冻结路径	负责工作包	相对基线	首批关联或作用	后续定向复核
+.gitattributes	交付	基线	无直接关联，Git 属性或忽略配置，未参与业务执行。	
+.gitignore	交付	基线	无直接关联，Git 属性或忽略配置，未参与业务执行。	
+.spec/announcements/spec.md	交付	基线	公告-01	
+.spec/architecture/spec.md	交付	基线	插件-02	
+.spec/delivery/spec.md	交付	基线	交付-01	
+.spec/idiom-chain/spec.md	交付	基线	接龙-01	
+.spec/learning/spec.md	学习	基线	学01、学02、学03、学04、学12、学16、学17	
+.spec/lifecycle/spec.md	交付	基线	生命周期-01	
+.spec/mention-reply/spec.md	交付	基线	接收-03	
+.spec/messages/spec.md	交付	基线	接收-02	
+.spec/proactive-chat/spec.md	额度	基线	额11、额12、额13	
+.spec/profiles/spec.md	学习	基线	学14	
+AGENTS.md	交付	基线	无直接关联，工程操作说明和文件导航，发布流程约束本次离线任务的边界。	
+README.md	交付	基线	生命周期-03	
+THIRD_PARTY_NOTICES.md	交付	基线	无直接关联，许可证或第三方声明提供使用条件，未参与运行时转换。	
+bot.cmd	交付	基线	生命周期-02	
+bot_config.example.json	交付	基线	生命周期-03	
+docs/2026-11-17-生图功能外部调研.md	额度	基线	额14	
+docs/RAG接入计划.md	学习	基线	暂缓的腾讯文档接入方案，列出预想身份和资料通路，冻结库未从该文档装配取材。	
+docs/WORKFLOW-ALIGNMENT.md	交付	基线	无直接关联，《WORKFLOW-ALIGNMENT》描述既往设计、评测或模型侧流程，当前交界按正式调用方及规范取证。	
+docs/archive/Jev中文相关性评测.md	交付	基线	无直接关联，历史模型评测或对话回放材料，当前消息接收和交付的正式证据取自冻结实现。	
+docs/archive/艾特回复质量改进计划.md	交付	基线	无直接关联，历史模型评测或对话回放材料，当前消息接收和交付的正式证据取自冻结实现。	
+docs/archive/艾特回复质量评测记录.md	交付	基线	无直接关联，历史模型评测或对话回放材料，当前消息接收和交付的正式证据取自冻结实现。	
+docs/archive/艾特演示与排程实测-基线.jsonl	交付	基线	无直接关联，历史模型评测或对话回放材料，当前消息接收和交付的正式证据取自冻结实现。	
+docs/archive/艾特演示与排程实测-最终.jsonl	交付	基线	无直接关联，历史模型评测或对话回放材料，当前消息接收和交付的正式证据取自冻结实现。	
+docs/archive/艾特演示与排程模型复验.md	交付	基线	无直接关联，历史模型评测或对话回放材料，当前消息接收和交付的正式证据取自冻结实现。	
+docs/diagrams/layers.mmd	交付	基线	插件-02	
+docs/diagrams/mention-reply-flow.mmd	交付	基线	交付-03	
+docs/diagrams/mention-reply-overview.svg	交付	基线	交付-03	
+docs/diagrams/message-flow.mmd	交付	基线	接收-02	
+docs/diagrams/shutdown-threads.mmd	交付	基线	生命周期-01	
+docs/emoji支持调研.md	交付	基线	无直接关联，调研的是文字表情符号与产品表现，未定义发送回执或群水位。	
+docs/images/architecture-layers.png	额度	基线	架构分层展示图；发送、存储和调度均不读取该渲染资源	
+docs/images/message-flow-3.png	额度	基线	消息分发流程配图；只用于查阅，插件从消息对象获取入口字段	
+docs/images/shutdown-threads.png	额度	基线	关闭时序配图；由生命周期规范与运行入口定责，进程不读取渲染图片	
+docs/俏皮人格验收.md	交付	基线	无直接关联，《俏皮人格验收》描述既往设计、评测或模型侧流程，当前交界按正式调用方及规范取证。	
+docs/冷处理命令设计.md	交付	基线	接收-04	
+docs/微信语音发送调研.md	额度	基线	额15、额17	
+docs/拟人化计划.md	交付	基线	无直接关联，《拟人化计划》描述既往设计、评测或模型侧流程，当前交界按正式调用方及规范取证。	
+docs/生图功能调研与设计.md	额度	基线	额14、额20	
+docs/生图选材与接单流程设计.md	额度	基线	额14	
+docs/群聊回复改进实测-20261117.md	交付	基线	无直接关联，《群聊回复改进实测-20261117》描述既往设计、评测或模型侧流程，当前交界按正式调用方及规范取证。	
+docs/群聊回复改进设计-20261117.md	交付	基线	无直接关联，《群聊回复改进设计-20261117》描述既往设计、评测或模型侧流程，当前交界按正式调用方及规范取证。	
+docs/群聊回复改进调研-20261117.md	交付	基线	无直接关联，《群聊回复改进调研-20261117》描述既往设计、评测或模型侧流程，当前交界按正式调用方及规范取证。	
+docs/群聊审计修复计划.md	交付	基线	接收-04	
+docs/群聊接话设计.md	交付	基线	无直接关联，《群聊接话设计》描述既往设计、评测或模型侧流程，当前交界按正式调用方及规范取证。	
+docs/群聊纠错与发送设计-20261120.md	交付	基线	交付-03	
+docs/艾特回复质量待办.md	交付	基线	无直接关联，《艾特回复质量待办》描述既往设计、评测或模型侧流程，当前交界按正式调用方及规范取证。	
+docs/艾特自主取材设计.md	交付	基线	无直接关联，《艾特自主取材设计》描述既往设计、评测或模型侧流程，当前交界按正式调用方及规范取证。	
+knowledge_seed.example.json	学习	基线	学10、学15、学16	
+llm_config.example.json	交付	基线	无直接关联，模型接入示例，模型结果在本次重放使用离线输入。	
+main.py	交付	基线	生命周期-03	
+members_config.example.json	学习	基线	学05、学07、学15	
+native/README.md	交付	基线	交付-05	
+native/UPSTREAM-LICENSE.txt	交付	基线	无直接关联，许可证或第三方声明提供使用条件，未参与运行时转换。	
+native/build/selftest_bridge.dll	交付	基线	无直接关联，已读 PE 制品字节，业务边界按 Python 可见的原生返回和轮询事件处理。	
+native/build_bridges.ps1	交付	基线	无直接关联，原生桥接内部或编译脚本，送达与失败只按公开返回码、报告和事件接口取证。	
+native/build_text/text_bridge.dll	交付	基线	无直接关联，已读 PE 制品字节，业务边界按 Python 可见的原生返回和轮询事件处理。	
+native/compatibility.json	交付	基线	生命周期-02	补查-九、十：清单版本用于连接元数据；拒用不在清单的 4.1.9.0。
+native/core_version.h	交付	基线	生命周期-02	
+native/filehelper_service.py	交付	基线	接收-02	补查-九、十：真实 V2/V4 ctypes 结构、连接元数据赋值、轮询消息映射与发布交接。
+native/image_download.h	额度	基线	额15、额18	
+native/image_send.h	额度	基线	额14、额15	
+native/run_selftest.py	交付	基线	交付-05	补查-九：核心文件按大小和 SHA-256 确认版本；只作源码前提，复跑替换操作系统边界。
+native/selftest_bridge.cpp	交付	基线	无直接关联，原生桥接内部或编译脚本，送达与失败只按公开返回码、报告和事件接口取证。	
+native/text_bridge.cpp	交付	基线	无直接关联，原生桥接内部或编译脚本，送达与失败只按公开返回码、报告和事件接口取证。	
+native/text_service.py	交付	基线	交付-01	补查-九、十：导出选择、连接新建回执账、收到同会话自身回显后的正文与艾特匹配。
+native/vendor/minhook-1.3.4/AUTHORS.txt	交付	基线	无直接关联，第三方原生 Hook 库的许可、声明或内部实现，交付规则只依赖公开业务接口。	
+native/vendor/minhook-1.3.4/LICENSE.txt	交付	基线	无直接关联，第三方原生 Hook 库的许可、声明或内部实现，交付规则只依赖公开业务接口。	
+native/vendor/minhook-1.3.4/include/MinHook.h	交付	基线	无直接关联，第三方原生 Hook 库的许可、声明或内部实现，交付规则只依赖公开业务接口。	
+native/vendor/minhook-1.3.4/src/buffer.c	交付	基线	无直接关联，第三方原生 Hook 库的许可、声明或内部实现，交付规则只依赖公开业务接口。	
+native/vendor/minhook-1.3.4/src/buffer.h	交付	基线	无直接关联，第三方原生 Hook 库的许可、声明或内部实现，交付规则只依赖公开业务接口。	
+native/vendor/minhook-1.3.4/src/hde/hde32.c	交付	基线	无直接关联，第三方原生 Hook 库的许可、声明或内部实现，交付规则只依赖公开业务接口。	
+native/vendor/minhook-1.3.4/src/hde/hde32.h	交付	基线	无直接关联，第三方原生 Hook 库的许可、声明或内部实现，交付规则只依赖公开业务接口。	
+native/vendor/minhook-1.3.4/src/hde/hde64.c	交付	基线	无直接关联，第三方原生 Hook 库的许可、声明或内部实现，交付规则只依赖公开业务接口。	
+native/vendor/minhook-1.3.4/src/hde/hde64.h	交付	基线	无直接关联，第三方原生 Hook 库的许可、声明或内部实现，交付规则只依赖公开业务接口。	
+native/vendor/minhook-1.3.4/src/hde/pstdint.h	交付	基线	无直接关联，第三方原生 Hook 库的许可、声明或内部实现，交付规则只依赖公开业务接口。	
+native/vendor/minhook-1.3.4/src/hde/table32.h	交付	基线	无直接关联，第三方原生 Hook 库的许可、声明或内部实现，交付规则只依赖公开业务接口。	
+native/vendor/minhook-1.3.4/src/hde/table64.h	交付	基线	无直接关联，第三方原生 Hook 库的许可、声明或内部实现，交付规则只依赖公开业务接口。	
+native/vendor/minhook-1.3.4/src/hook.c	交付	基线	无直接关联，第三方原生 Hook 库的许可、声明或内部实现，交付规则只依赖公开业务接口。	
+native/vendor/minhook-1.3.4/src/trampoline.c	交付	基线	无直接关联，第三方原生 Hook 库的许可、声明或内部实现，交付规则只依赖公开业务接口。	
+native/vendor/minhook-1.3.4/src/trampoline.h	交付	基线	无直接关联，第三方原生 Hook 库的许可、声明或内部实现，交付规则只依赖公开业务接口。	
+native/voice_download.h	额度	基线	额15	
+native/voice_send.h	额度	基线	额15、额17	
+plugin_contributors.json	交付	基线	公告-03	
+plugins/_shared/__init__.py	交付	基线	无直接关联，包标记或导出入口，业务状态转换由同目录的实现文件持有。	
+plugins/_shared/idiom_state.py	交付	基线	接收-03	
+plugins/_shared/stickers.py	额度	基线	额19	
+plugins/_shared/stickers/一句都不想说.png	额度	基线	额19	
+plugins/_shared/stickers/你继续.png	额度	基线	额19	
+plugins/_shared/stickers/吃瓜.png	额度	基线	额19	
+plugins/_shared/stickers/小丑竟是我.png	额度	基线	额19	
+plugins/_shared/stickers/就这.png	额度	基线	额19	
+plugins/_shared/stickers/当场去世.png	额度	基线	额19	
+plugins/_shared/stickers/懂了.png	额度	基线	额19	
+plugins/_shared/stickers/我先化了.png	额度	基线	额19	
+plugins/_shared/stickers/我看看怎么个事.png	额度	基线	额19	
+plugins/_shared/stickers/我裂开了.png	额度	基线	额19	
+plugins/_shared/stickers/猫猫震惊.png	额度	基线	额19	
+plugins/_shared/stickers/笑不活了.png	额度	基线	额19	
+plugins/_shared/stickers/笑死.png	额度	基线	额19	
+plugins/_shared/stickers/给您鼓掌.png	额度	基线	额19	
+plugins/_shared/stickers/这对吗.png	额度	基线	额19	
+plugins/_template/__init__.py	交付	基线	插件-02	
+plugins/_template/plugin.json	交付	基线	插件-02	
+plugins/chat_records/__init__.py	交付	基线	接收-04	
+plugins/chat_records/plugin.json	交付	基线	接收-04	
+plugins/chat_summary/README.md	交付	基线	接收-04	
+plugins/chat_summary/__init__.py	交付	基线	接收-04	
+plugins/chat_summary/plugin.json	交付	基线	接收-04	
+plugins/echo/__init__.py	交付	基线	插件-01	
+plugins/echo/plugin.json	交付	基线	插件-01	
+plugins/id_responder/__init__.py	交付	基线	接收-04	
+plugins/id_responder/plugin.json	交付	基线	接收-04	
+plugins/idiom_chain/README.md	交付	基线	接龙-02	补查-八：第 26 行整局不重复与第 28 行当前段约束冲突，按续接细则验收。
+plugins/idiom_chain/__init__.py	交付	基线	接龙-03	补查-八：开局建集合、普通轮加两个词、换题加一个词、续接替换集合及保存恢复。
+plugins/idiom_chain/data/LICENSE.chinese-xinhua.txt	交付	基线	无直接关联，许可证或第三方声明提供使用条件，未参与运行时转换。	
+plugins/idiom_chain/data/README.md	交付	基线	接龙-04	
+plugins/idiom_chain/data/idioms.txt	交付	基线	接龙-04	
+plugins/idiom_chain/judge.py	交付	基线	接龙-04	补查-八：四字及首字通过才检查当前段已用词，已用词命中时直接拒绝。
+plugins/idiom_chain/lexicon.py	交付	基线	接龙-04	补查-八：建议、机器人接词和换题都滤去当前段已用词；普通轮还排除刚答的词。
+plugins/idiom_chain/plugin.json	交付	基线	接龙-02	
+plugins/knowledge/__init__.py	学习	基线	学14、学15、学16	
+plugins/knowledge/plugin.json	学习	基线	插件发现清单，声明插件身份和启用参数，业务查询与维护在同目录入口实现。	
+plugins/member_identity/README.md	学习	基线	学05、学07、学15	
+plugins/member_identity/__init__.py	学习	基线	学05、学07、学15	
+plugins/member_identity/plugin.json	学习	基线	插件发现清单，群名和成员归属由目录入口及成员库处理。	
+plugins/mention_chat/README.md	额度	基线	额14、额16、额17	
+plugins/mention_chat/__init__.py	额度	基线	额06、额08、额09、额10、额14、额16、额17	补查-四、五：取材使用快照和人格守卫、取消向外层传播、发送阶段再校验。
+plugins/mention_chat/cold_reply.py	额度	基线	额14、额17	补查-二：设置与撤销、回话节流、模型完成后与发送时两次核对冷处理项。
+plugins/mention_chat/image_plan.py	额度	基线	额14、额18	
+plugins/mention_chat/image_reply.py	额度	基线	额14、额15、额20	
+plugins/mention_chat/picture_selection.py	额度	基线	额14、额18	
+plugins/mention_chat/plugin.json	额度	基线	额14、额16、额17	
+plugins/mention_chat/portraits.py	额度	基线	额14、额18	
+plugins/mention_chat/reply_actions.py	额度	基线	额14、额16	
+plugins/mention_chat/song_request.py	额度	基线	额16	
+plugins/mention_chat/voice_reply.py	额度	基线	额17	
+plugins/personality/README.md	学习	基线	学14	
+plugins/personality/__init__.py	学习	基线	学14	
+plugins/personality/plugin.json	学习	基线	插件发现清单，群人格持久状态由 MemberStore 写入。	
+plugins/proactive_chat/__init__.py	额度	基线	额13、额19	补查-一：主动发言模型入口实际调用去重重试逻辑；冷却占位仍归额13。
+plugins/proactive_chat/plugin.json	额度	基线	额13	
+plugins/stickers/__init__.py	额度	基线	额19	
+plugins/stickers/plugin.json	额度	基线	额19	
+requirements-voice.txt	额度	基线	额16、额17	
+requirements.txt	交付	基线	无直接关联，Python 依赖版本声明，业务行为由上层调用及外部接口契约决定。	
+start_bot.ps1	交付	基线	生命周期-02	
+tests/fixtures/mention_planning_quality_cases.json	交付	基线	无直接关联，艾特规划或文案评分的模型侧样本，当前规则的断言使用自有合成输入。	
+tests/fixtures/mention_quality_cases.json	交付	基线	无直接关联，艾特规划或文案评分的模型侧样本，当前规则的断言使用自有合成输入。	
+tests/fixtures/personality_cases.json	学习	基线	学14	
+tests/support/__init__.py	交付	基线	无直接关联，测试包标记或可回收临时目录工具，当前规则的断言使用自有合成输入。	
+tests/support/recyclable_tempdir.py	交付	基线	无直接关联，测试包标记或可回收临时目录工具，当前规则的断言使用自有合成输入。	
+tests/test_account.py	交付	基线	接收-04	
+tests/test_answer_material.py	交付	基线	交付-03	
+tests/test_architecture.py	交付	工作树修改	插件-02	
+tests/test_bridge_recovery.py	交付	基线	生命周期-02	
+tests/test_chat_summary.py	交付	基线	接收-04	
+tests/test_contacts.py	交付	基线	接收-04	
+tests/test_context_tools.py	额度	基线	额02、额03	
+tests/test_deadline_http.py	交付	基线	无直接关联，验证通用 HTTP 传输的墙钟截止，微信文本派发使用独立的本地报告轮询。	
+tests/test_framework.py	交付	基线	插件-01	
+tests/test_history_chat_failure_properties.py	学习	基线	测试 HTTP 请求断开与超时错误分类，未写学习、成员或历史持久状态。	
+tests/test_history_chat_identity_properties.py	学习	基线	学05、学06、学07、学14	
+tests/test_history_chat_learning_properties.py	学习	基线	学01、学02、学03	
+tests/test_history_chat_material_properties.py	学习	基线	学05、学06、学07、学14	
+tests/test_history_chat_properties.py	学习	基线	测试模型传输、生成期限和回复可交付条件，未定义学习表与历史查询的持久状态转换。	
+tests/test_history_chat_public_properties.py	学习	基线	测试公共网络事实的时效及选路，与群内原话 SQL 和人物维护独立。	
+tests/test_history_chat_review_delivery_properties.py	学习	基线	学14、学15	
+tests/test_history_chat_review_properties.py	学习	基线	学14、学15	
+tests/test_history_chat_turn_properties.py	学习	基线	学14	
+tests/test_history_media_properties.py	学习	基线	测试视觉缓存、语音片段和朗读的媒体交付，媒体适配由公开业务接口提供。	
+tests/test_history_media_quote_properties.py	学习	基线	测试语音和卡片引用的媒体缺失与文本回退，媒体端的回读另属交付工作包。	
+tests/test_history_media_song_properties.py	学习	基线	测试曲库与媒体提交，未参与历史查询及学习事务。	
+tests/test_history_personality_properties.py	学习	基线	学14	
+tests/test_history_proactive_properties.py	额度	基线	额13	
+tests/test_history_reply_delivery_properties.py	学习	基线	测试文本回执、连接版本与发送后续，接收入口的交付约束由该工作包独立核对。	
+tests/test_history_research_timing.py	学习	基线	学14、学15	
+tests/test_history_tool_properties.py	学习	基线	测试本地模拟 HTTP、工具超时、慢队列与端点调用，未负责持久数据的写入或读取口径。	
+tests/test_idiom_chain.py	交付	基线	接龙-01	
+tests/test_idiom_lexicon.py	交付	基线	接龙-04	
+tests/test_idiom_ordering.py	交付	基线	接收-01	
+tests/test_image_generation.py	额度	基线	额14、额15、额20	
+tests/test_image_metadata.py	额度	基线	额18	
+tests/test_image_native.py	额度	基线	额15、额18	
+tests/test_image_receiver.py	额度	基线	额18	
+tests/test_learning_batch.py	学习	基线	学01、学02、学03	
+tests/test_lifecycle.py	交付	基线	生命周期-01	
+tests/test_llm.py	交付	基线	无直接关联，验证模型客户端和配置路由，其外部结果由本轮的合成依赖替代。	
+tests/test_magpie_tools.py	额度	基线	额04、额05、额14、额18	
+tests/test_maintenance.py	交付	基线	接收-04	
+tests/test_members.py	学习	基线	学05、学07、学15	
+tests/test_mention_chat.py	额度	基线	额06、额08、额09、额10、额14、额16、额17	
+tests/test_mention_dedupe.py	交付	基线	插件-02	
+tests/test_mention_evidence_strategy.py	交付	基线	无直接关联，test_mention_evidence_strategy 的模型、超时或文案专项场景（读到 15 个测试函数），当前规则的断言使用自有合成输入。	
+tests/test_mention_planning.py	交付	基线	无直接关联，test_mention_planning 的模型、超时或文案专项场景（读到 2 个测试函数），当前规则的断言使用自有合成输入。	
+tests/test_mention_tools.py	额度	基线	额04、额05、额14、额18	
+tests/test_mentions.py	交付	基线	交付-04	
+tests/test_persistent_memory.py	交付	基线	交付-03	
+tests/test_person_research.py	学习	基线	学05、学06、学07、学14	
+tests/test_person_search.py	学习	基线	学05、学07、学15	
+tests/test_persona.py	学习	基线	学14	
+tests/test_personality.py	学习	基线	学14	
+tests/test_personality_generation.py	学习	基线	学14	
+tests/test_proactive_chat.py	额度	基线	额13、额19	
+tests/test_profiles.py	学习	基线	学14	
+tests/test_repetition.py	交付	基线	无直接关联，比较生成话术是否重复，与同提交键的回显归因无关。	补查-一：话术去重重试是独立义务，既有测试提供线索；本次证据来自冻结生产函数复跑。
+tests/test_reply_improvements.py	交付	基线	接收-04	
+tests/test_reply_review.py	交付	基线	无直接关联，test_reply_review 的模型、超时或文案专项场景（读到 16 个测试函数），当前规则的断言使用自有合成输入。	
+tests/test_song_request.py	额度	工作树修改	额16	
+tests/test_text_pacing.py	交付	基线	交付-02	
+tests/test_text_routing.py	交付	基线	交付-04	
+tests/test_tool_router.py	额度	基线	额14、额16	
+tests/test_utterance.py	交付	基线	交付-02	
+tests/test_verified_corrections.py	学习	基线	学08、学09、学15	
+tests/test_voice_reply.py	额度	基线	额17	
+tools/bot_ctl.ps1	交付	基线	生命周期-02	
+tools/bot_daemon.py	交付	基线	生命周期-02	
+tools/check_publication.py	额度	基线	发布文件泄漏检查；输入文件标记不进入运行时额度、队列或媒体状态	
+tools/cleanup_memory.py	额度	基线	离线记忆污染扫描与显式数据库清理，写知识库；不写主动候选或回复预算。资料版本有效性仍由快照接口决定	
+tools/derive_persona.py	学习	基线	学14	
+tools/evaluate_jev_rag.mjs	学习	基线	Jev 离线评估脚本使用独立评估语料与网络评分边界，生产 SQLite 未调用。	
+tools/evaluate_mention_planning.py	额度	基线	合成及抽样评测入口，输出规划、工具或回复质量样本，不装配生产请求状态	
+tools/evaluate_mention_quality.py	额度	基线	合成及抽样评测入口，输出规划、工具或回复质量样本，不装配生产请求状态	
+tools/evaluate_personality.py	学习	基线	学14	
+tools/evaluate_proactive_jev.py	额度	基线	主动发言标签和预测评测，统计结果不写当前运行的占位或候选计数	
+tools/evaluate_tool_router.py	额度	基线	合成及抽样评测入口，输出规划、工具或回复质量样本，不装配生产请求状态	
+tools/humanlike_metrics.py	额度	基线	历史文本只读统计及词组频率报告，既不产生候选也不回写冷却账本	
+tools/init_config.py	额度	基线	从示例初始化本地配置，缺配置时影响启动参数；运行时状态由配置加载后的各业务对象维护	
+tools/manage_bot.py	额度	基线	人工管理命令分支；影响进程生命周期，队列和候选恢复由关闭及启动入口持有	
+tools/migrate_memory.py	学习	基线	学11、学13	
+tools/persona_blind_eval.py	学习	基线	学14	
+tools/persona_common.py	学习	基线	学14	
+tools/recover_bridge.py	额度	基线	人工清理原生桥接，与业务接收或发送通过连接状态交接；原生进程内细节在本工作包边界之外	
+tools/replay_mention_length.py	额度	基线	合成及抽样评测入口，输出规划、工具或回复质量样本，不装配生产请求状态	
+tools/replay_verified_correction.py	学习	基线	学08、学09、学15	
+wxbot_framework/__init__.py	交付	基线	插件-02	
+wxbot_framework/account.py	交付	基线	接收-04	
+wxbot_framework/app/__init__.py	交付	基线	无直接关联，包标记或导出入口，业务状态转换由同目录的实现文件持有。	
+wxbot_framework/app/announcements.py	交付	基线	公告-01	
+wxbot_framework/app/bootstrap.py	交付	基线	生命周期-01	
+wxbot_framework/app/checks.py	交付	基线	生命周期-03	补查-六：只汇总启用插件的必需服务并检查 LLM 配置，区别后端能力集合。
+wxbot_framework/app/console.py	交付	基线	生命周期-02	
+wxbot_framework/app/control.py	交付	基线	生命周期-02	
+wxbot_framework/app/ingress.py	交付	基线	接收-02	补查-二、九、十：冷处理入口标记；匹配回显不分发，消息经真实入库。
+wxbot_framework/app/maintenance.py	交付	基线	接收-04	
+wxbot_framework/app/runtime.py	交付	基线	公告-02	
+wxbot_framework/app/upgrades.py	学习	工作树修改	学10、学11、学13、学15	
+wxbot_framework/authorization.py	交付	基线	接收-04	
+wxbot_framework/commands.py	交付	基线	接收-04	
+wxbot_framework/config.py	交付	基线	生命周期-03	补查-六、七：启停决定持久化；输入校验、同目录替换和实例重读拥有独立契约。
+wxbot_framework/contacts.py	交付	基线	接收-04	
+wxbot_framework/conversation/__init__.py	学习	基线	包说明，无执行入口和状态转换。	
+wxbot_framework/conversation/answer_material.py	学习	基线	学05、学06、学07、学14	补查-四、五：局部材料回收与阻断、取消传播；历史身份口径仍归学05至学07。
+wxbot_framework/conversation/cold_state.py	学习	基线	学14	补查-二：缺项、群、发件人、自己与到期严格边界。
+wxbot_framework/conversation/context_tools.py	学习	基线	学05、学06、学07、学14	补查-三：工具注册表、已知工具和必要参数校验；由循环转换为可恢复工具结果。
+wxbot_framework/conversation/controls.py	学习	基线	学14	
+wxbot_framework/conversation/correction_capture.py	学习	工作树修改	学08、学09、学15	
+wxbot_framework/conversation/correction_lookup.py	学习	工作树修改	学08、学09、学15	
+wxbot_framework/conversation/dialogue.py	学习	基线	学14	
+wxbot_framework/conversation/evidence_answer.py	学习	基线	学05、学06、学14	
+wxbot_framework/conversation/evidence_tools.py	学习	基线	学05、学06、学07、学09、学14	
+wxbot_framework/conversation/history.py	学习	基线	学03、学05、学06、学12	补查-四、九、十：快照失效阻断发送；回显及真实回复入库与去重。
+wxbot_framework/conversation/history_query.py	学习	基线	学05、学06	
+wxbot_framework/conversation/members.py	学习	基线	学03、学05、学07、学12、学14、学15	补查-二、四、九、十：群状态与聊天清空的边界、快照和回执写入。
+wxbot_framework/conversation/mention_tools.py	学习	基线	学14、学15	
+wxbot_framework/conversation/person_context.py	学习	基线	学05、学06、学07、学14	
+wxbot_framework/conversation/person_search.py	学习	基线	学05、学07、学15	
+wxbot_framework/conversation/personality.py	学习	基线	学14	
+wxbot_framework/conversation/planner.py	额度	基线	额13	补查-一：首次有效且相似才重试一次，复读时跳过主动发言。
+wxbot_framework/conversation/profile_queries.py	学习	基线	学14	
+wxbot_framework/conversation/profiles.py	学习	基线	学14	
+wxbot_framework/conversation/repetition.py	学习	基线	学14	补查-一：末五条、倒序最近命中、前缀及字二元组相似度。
+wxbot_framework/conversation/reply_review.py	学习	基线	学14、学15	
+wxbot_framework/conversation/reply_wait.py	额度	基线	额06、额07、额08、额09、额10、额14	
+wxbot_framework/conversation/room_state.py	学习	基线	学14、学18、学19	补查-二、八：冷态和当前接龙段的 SQLite 读写；键隔离、共用事务仍归学18、学19。
+wxbot_framework/conversation/slow_replies.py	额度	基线	额06、额07	
+wxbot_framework/conversation/status_replies.py	额度	基线	额06、额07、额14	
+wxbot_framework/conversation/summary.py	学习	基线	学14	
+wxbot_framework/conversation/tool_loop.py	学习	基线	学05、学06、学14	补查-三、四、五：单轮缓存、回合上限、外层失败恢复与最终返回的取消交界。
+wxbot_framework/conversation/tool_router.py	学习	基线	学14、学15	
+wxbot_framework/conversation/turns.py	额度	基线	额08、额09、额10	
+wxbot_framework/conversation/utterance.py	学习	基线	学14、学15	
+wxbot_framework/feature_config.py	交付	基线	公告-03	
+wxbot_framework/image_metadata.py	额度	基线	额18	
+wxbot_framework/image_receiver.py	额度	基线	额15、额18	
+wxbot_framework/images.py	额度	基线	额18	
+wxbot_framework/integrations/__init__.py	额度	基线	只标记集成包，无导入装配或业务状态	
+wxbot_framework/integrations/deadline_http.py	额度	基线	额04、额05、额14	
+wxbot_framework/integrations/jev.py	额度	基线	额04、额05、额13、额14	
+wxbot_framework/integrations/llm.py	额度	基线	额04、额05、额14	
+wxbot_framework/integrations/magpie_images.py	额度	基线	额14	
+wxbot_framework/integrations/magpie_tools.py	额度	基线	额04、额05、额14、额18	
+wxbot_framework/integrations/reply_budget.py	额度	基线	额01、额02、额03、额04、额05	
+wxbot_framework/integrations/voice_asr.py	额度	基线	额15	
+wxbot_framework/integrations/voice_encode.py	额度	基线	额16、额17	
+wxbot_framework/integrations/voice_local.py	额度	基线	额17	
+wxbot_framework/integrations/voice_synth.py	额度	基线	额17	
+wxbot_framework/integrations/wechat.py	额度	基线	额14、额15、额17	补查-六、九、十：能力从导出组合推导，后端公开构造与 start 把原生结构映射成框架消息。
+wxbot_framework/locking.py	交付	基线	生命周期-02	
+wxbot_framework/lore.py	交付	基线	无直接关联，模型背景素材的加载与默认文案，未参与接收、队列或提交状态变更。	
+wxbot_framework/memory/__init__.py	学习	基线	包说明，无执行入口和状态转换。	
+wxbot_framework/memory/admin.py	学习	基线	学14、学15、学16	
+wxbot_framework/memory/corrections.py	学习	工作树修改	学08、学09、学15	
+wxbot_framework/memory/hourly.py	额度	基线	额11、额12、额13	
+wxbot_framework/memory/knowledge.py	学习	工作树修改	学02、学07、学08、学10、学11、学14、学15、学16、学21	
+wxbot_framework/memory/learning.py	学习	基线	学01、学02、学03、学04、学12、学16、学17	
+wxbot_framework/memory/persona.py	学习	基线	学14	
+wxbot_framework/memory/proactive.py	额度	基线	额11、额12	
+wxbot_framework/memory/worker.py	学习	基线	学01、学02、学03、学04、学12、学16、学17	
+wxbot_framework/messaging/__init__.py	交付	基线	无直接关联，包标记或导出入口，业务状态转换由同目录的实现文件持有。	
+wxbot_framework/messaging/delivery.py	交付	基线	交付-02	补查-四、九、十：发送前守卫、节奏与回执交接；发送锁与忙碌重试沿用交付-02。
+wxbot_framework/messaging/forwarded.py	交付	基线	接收-04	
+wxbot_framework/messaging/mentions.py	交付	基线	交付-04	
+wxbot_framework/messaging/message.py	交付	基线	接收-02	
+wxbot_framework/messaging/ordering.py	交付	基线	接收-01	
+wxbot_framework/messaging/pacing.py	交付	基线	交付-02	
+wxbot_framework/messaging/text.py	交付	基线	交付-04	
+wxbot_framework/messaging/text_receipts.py	交付	基线	交付-01	补查-九、十：64 槽、120 秒、艾特完全匹配及确认一次。
+wxbot_framework/native_profiles.py	学习	基线	由微信版本选择公开适配入口的偏移参数和映射，学习与历史层只依赖框架消息。	
+wxbot_framework/plugin_engine/__init__.py	交付	基线	无直接关联，包标记或导出入口，业务状态转换由同目录的实现文件持有。	
+wxbot_framework/plugin_engine/context.py	交付	基线	交付-03	补查-四、九、十：快照守卫、入站消息与回复回执绑定。
+wxbot_framework/plugin_engine/manager.py	交付	基线	插件-01	补查-二、六：冷处理快照分支的源码交界、实际发现及能力门禁、失败装配后的配置状态。
+wxbot_framework/plugin_engine/manifest.py	交付	基线	公告-03	补查-六：三类声明分开解释，兼容缺清单，旧清单默认 text.receive，畸形清单不进入装配。
+wxbot_framework/recent_images.py	额度	基线	额14、额18	
+wxbot_framework/sdk.py	交付	基线	插件-02	
+wxbot_framework/sticker_download.py	额度	基线	额18	
+wxbot_framework/storage/__init__.py	学习	基线	包说明，无执行入口和状态转换。	
+wxbot_framework/storage/database.py	学习	基线	学01、学08、学11、学13、学18、学19、学20	
+wxbot_framework/storage/migrations.py	学习	基线	学03、学11、学12、学13、学21	
+wxbot_framework/timeutil.py	交付	基线	公告-01	
+使用手册.md	交付	基线	公告-01	
+.github/workflows/offline-tests.yml	交付	新增	生命周期-03	
+docs/diagrams/song-request-flow.png	额度	新增	点歌现状流程配图，给额16提供命令和交付分支索引	
+docs/diagrams/song-routing-current.png	额度	新增	点歌现状流程配图，给额16提供命令和交付分支索引	
+docs/diagrams/song-routing-current.svg	额度	新增	点歌现状流程配图，给额16提供命令和交付分支索引	
+docs/diagrams/song-routing-proposed.png	额度	新增	点歌拟议流程配图；运行时入口读取插件和正式曲库，不加载该图	
+docs/diagrams/song-routing-proposed.svg	额度	新增	点歌拟议流程配图；运行时入口读取插件和正式曲库，不加载该图	
+docs/diagrams/wishlist-comparison.png	额度	新增	想听清单设计对照或放大配图；入库条件取自点歌代码，运行时不加载该图	
+docs/diagrams/wishlist-comparison.svg	额度	新增	想听清单设计对照或放大配图；入库条件取自点歌代码，运行时不加载该图	
+docs/diagrams/wishlist-detail.png	额度	新增	想听清单设计对照或放大配图；入库条件取自点歌代码，运行时不加载该图	
+docs/diagrams/wishlist-detail.svg	额度	新增	想听清单设计对照或放大配图；入库条件取自点歌代码，运行时不加载该图	
+docs/diagrams/wishlist-overview.png	额度	新增	想听清单设计对照或放大配图；入库条件取自点歌代码，运行时不加载该图	
+docs/diagrams/wishlist-overview.svg	额度	新增	想听清单设计对照或放大配图；入库条件取自点歌代码，运行时不加载该图	
+docs/星瞳歌声模型使用研究.md	额度	新增	星瞳声线及模型素材使用研究；不定义运行时选曲、音频回复或状态转换	
+docs/星瞳点歌候选清单.md	额度	新增	试听与候选歌单；正式曲库入口不读取该候选文档	
+docs/机器人原生表情包调研与设计.md	额度	新增	额18	
+docs/机器人情绪表达调研.md	额度	新增	情绪设计研究与候选方案；目前回复账本、冷处理和主动额度均由各自实现维护	
+docs/系统架构图册-20261120.md	交付	新增	插件-02	
+docs/群聊情绪状态设计-20261120.md	额度	新增	情绪设计研究与候选方案；目前回复账本、冷处理和主动额度均由各自实现维护	
+docs/记忆与会话编排架构评审-20261120.md	学习	新增	学01、学05、学14、学16	

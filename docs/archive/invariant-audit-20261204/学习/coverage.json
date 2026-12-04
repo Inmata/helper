@@ -1,0 +1,342 @@
+{
+  "docs/RAG接入计划.md": "暂缓的腾讯文档接入方案，列出预想身份和资料通路，冻结库未从该文档装配取材。",
+  "plugins/knowledge/plugin.json": "插件发现清单，声明插件身份和启用参数，业务查询与维护在同目录入口实现。",
+  "plugins/member_identity/plugin.json": "插件发现清单，群名和成员归属由目录入口及成员库处理。",
+  "plugins/personality/plugin.json": "插件发现清单，群人格持久状态由 MemberStore 写入。",
+  "tests/test_history_chat_failure_properties.py": "测试 HTTP 请求断开与超时错误分类，未写学习、成员或历史持久状态。",
+  "tests/test_history_chat_properties.py": "测试模型传输、生成期限和回复可交付条件，未定义学习表与历史查询的持久状态转换。",
+  "tests/test_history_chat_public_properties.py": "测试公共网络事实的时效及选路，与群内原话 SQL 和人物维护独立。",
+  "tests/test_history_media_properties.py": "测试视觉缓存、语音片段和朗读的媒体交付，媒体适配由公开业务接口提供。",
+  "tests/test_history_media_quote_properties.py": "测试语音和卡片引用的媒体缺失与文本回退，媒体端的回读另属交付工作包。",
+  "tests/test_history_media_song_properties.py": "测试曲库与媒体提交，未参与历史查询及学习事务。",
+  "tests/test_history_reply_delivery_properties.py": "测试文本回执、连接版本与发送后续，接收入口的交付约束由该工作包独立核对。",
+  "tests/test_history_tool_properties.py": "测试本地模拟 HTTP、工具超时、慢队列与端点调用，未负责持久数据的写入或读取口径。",
+  "tools/evaluate_jev_rag.mjs": "Jev 离线评估脚本使用独立评估语料与网络评分边界，生产 SQLite 未调用。",
+  "wxbot_framework/native_profiles.py": "由微信版本选择公开适配入口的偏移参数和映射，学习与历史层只依赖框架消息。",
+  "wxbot_framework/conversation/__init__.py": "包说明，无执行入口和状态转换。",
+  "wxbot_framework/memory/__init__.py": "包说明，无执行入口和状态转换。",
+  "wxbot_framework/storage/__init__.py": "包说明，无执行入口和状态转换。",
+  ".spec/learning/spec.md": [
+    "学01",
+    "学02",
+    "学03",
+    "学04",
+    "学12",
+    "学16",
+    "学17"
+  ],
+  "wxbot_framework/memory/learning.py": [
+    "学01",
+    "学02",
+    "学03",
+    "学04",
+    "学12",
+    "学16",
+    "学17"
+  ],
+  "wxbot_framework/memory/worker.py": [
+    "学01",
+    "学02",
+    "学03",
+    "学04",
+    "学12",
+    "学16",
+    "学17"
+  ],
+  ".spec/profiles/spec.md": [
+    "学14"
+  ],
+  "plugins/personality/README.md": [
+    "学14"
+  ],
+  "plugins/personality/__init__.py": [
+    "学14"
+  ],
+  "tests/fixtures/personality_cases.json": [
+    "学14"
+  ],
+  "tests/test_history_personality_properties.py": [
+    "学14"
+  ],
+  "tests/test_history_chat_turn_properties.py": [
+    "学14"
+  ],
+  "tests/test_persona.py": [
+    "学14"
+  ],
+  "tests/test_personality.py": [
+    "学14"
+  ],
+  "tests/test_personality_generation.py": [
+    "学14"
+  ],
+  "tests/test_profiles.py": [
+    "学14"
+  ],
+  "tools/derive_persona.py": [
+    "学14"
+  ],
+  "tools/evaluate_personality.py": [
+    "学14"
+  ],
+  "tools/persona_blind_eval.py": [
+    "学14"
+  ],
+  "tools/persona_common.py": [
+    "学14"
+  ],
+  "wxbot_framework/conversation/cold_state.py": [
+    "学14"
+  ],
+  "wxbot_framework/conversation/controls.py": [
+    "学14"
+  ],
+  "wxbot_framework/conversation/dialogue.py": [
+    "学14"
+  ],
+  "wxbot_framework/conversation/personality.py": [
+    "学14"
+  ],
+  "wxbot_framework/conversation/profile_queries.py": [
+    "学14"
+  ],
+  "wxbot_framework/conversation/profiles.py": [
+    "学14"
+  ],
+  "wxbot_framework/conversation/repetition.py": [
+    "学14"
+  ],
+  "wxbot_framework/conversation/room_state.py": [
+    "学14",
+    "学18",
+    "学19"
+  ],
+  "wxbot_framework/conversation/summary.py": [
+    "学14"
+  ],
+  "wxbot_framework/memory/persona.py": [
+    "学14"
+  ],
+  "tests/test_history_chat_identity_properties.py": [
+    "学05",
+    "学06",
+    "学07",
+    "学14"
+  ],
+  "tests/test_history_chat_material_properties.py": [
+    "学05",
+    "学06",
+    "学07",
+    "学14"
+  ],
+  "tests/test_person_research.py": [
+    "学05",
+    "学06",
+    "学07",
+    "学14"
+  ],
+  "wxbot_framework/conversation/answer_material.py": [
+    "学05",
+    "学06",
+    "学07",
+    "学14"
+  ],
+  "wxbot_framework/conversation/context_tools.py": [
+    "学05",
+    "学06",
+    "学07",
+    "学14"
+  ],
+  "wxbot_framework/conversation/person_context.py": [
+    "学05",
+    "学06",
+    "学07",
+    "学14"
+  ],
+  "members_config.example.json": [
+    "学05",
+    "学07",
+    "学15"
+  ],
+  "plugins/member_identity/README.md": [
+    "学05",
+    "学07",
+    "学15"
+  ],
+  "plugins/member_identity/__init__.py": [
+    "学05",
+    "学07",
+    "学15"
+  ],
+  "tests/test_members.py": [
+    "学05",
+    "学07",
+    "学15"
+  ],
+  "tests/test_person_search.py": [
+    "学05",
+    "学07",
+    "学15"
+  ],
+  "wxbot_framework/conversation/person_search.py": [
+    "学05",
+    "学07",
+    "学15"
+  ],
+  "wxbot_framework/conversation/evidence_tools.py": [
+    "学05",
+    "学06",
+    "学07",
+    "学09",
+    "学14"
+  ],
+  "wxbot_framework/conversation/history.py": [
+    "学03",
+    "学05",
+    "学06",
+    "学12"
+  ],
+  "wxbot_framework/conversation/history_query.py": [
+    "学05",
+    "学06"
+  ],
+  "wxbot_framework/conversation/members.py": [
+    "学03",
+    "学05",
+    "学07",
+    "学12",
+    "学14",
+    "学15"
+  ],
+  "tests/test_verified_corrections.py": [
+    "学08",
+    "学09",
+    "学15"
+  ],
+  "tools/replay_verified_correction.py": [
+    "学08",
+    "学09",
+    "学15"
+  ],
+  "wxbot_framework/memory/corrections.py": [
+    "学08",
+    "学09",
+    "学15"
+  ],
+  "wxbot_framework/conversation/correction_capture.py": [
+    "学08",
+    "学09",
+    "学15"
+  ],
+  "wxbot_framework/conversation/correction_lookup.py": [
+    "学08",
+    "学09",
+    "学15"
+  ],
+  "tests/test_history_chat_learning_properties.py": [
+    "学01",
+    "学02",
+    "学03"
+  ],
+  "tests/test_learning_batch.py": [
+    "学01",
+    "学02",
+    "学03"
+  ],
+  "wxbot_framework/app/upgrades.py": [
+    "学10",
+    "学11",
+    "学13",
+    "学15"
+  ],
+  "tools/migrate_memory.py": [
+    "学11",
+    "学13"
+  ],
+  "wxbot_framework/storage/database.py": [
+    "学01",
+    "学08",
+    "学11",
+    "学13",
+    "学18",
+    "学19",
+    "学20"
+  ],
+  "wxbot_framework/storage/migrations.py": [
+    "学03",
+    "学11",
+    "学12",
+    "学13",
+    "学21"
+  ],
+  "plugins/knowledge/__init__.py": [
+    "学14",
+    "学15",
+    "学16"
+  ],
+  "wxbot_framework/memory/admin.py": [
+    "学14",
+    "学15",
+    "学16"
+  ],
+  "wxbot_framework/memory/knowledge.py": [
+    "学02",
+    "学07",
+    "学08",
+    "学10",
+    "学11",
+    "学14",
+    "学15",
+    "学16",
+    "学21"
+  ],
+  "knowledge_seed.example.json": [
+    "学10",
+    "学15",
+    "学16"
+  ],
+  "wxbot_framework/conversation/evidence_answer.py": [
+    "学05",
+    "学06",
+    "学14"
+  ],
+  "wxbot_framework/conversation/tool_loop.py": [
+    "学05",
+    "学06",
+    "学14"
+  ],
+  "wxbot_framework/conversation/tool_router.py": [
+    "学14",
+    "学15"
+  ],
+  "wxbot_framework/conversation/mention_tools.py": [
+    "学14",
+    "学15"
+  ],
+  "wxbot_framework/conversation/utterance.py": [
+    "学14",
+    "学15"
+  ],
+  "wxbot_framework/conversation/reply_review.py": [
+    "学14",
+    "学15"
+  ],
+  "tests/test_history_chat_review_properties.py": [
+    "学14",
+    "学15"
+  ],
+  "tests/test_history_chat_review_delivery_properties.py": [
+    "学14",
+    "学15"
+  ],
+  "tests/test_history_research_timing.py": [
+    "学14",
+    "学15"
+  ],
+  "docs/记忆与会话编排架构评审-20261120.md": [
+    "学01",
+    "学05",
+    "学14",
+    "学16"
+  ]
+}

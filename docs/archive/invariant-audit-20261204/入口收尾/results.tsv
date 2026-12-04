@@ -1,0 +1,10 @@
+id	status	rule	evidence
+终核05	实现反例	归因要求结构艾特完全匹配的候选命题被反驳，真实发送人归属未决	report.md#终核05；replay.py::echo
+终核09	已证明	正常入口先编号再尝试写库，写库异常不改变后续分流资格	report.md#终核09；replay.py::ingress
+终核11	已证明	正常清醒群入口的维护根在插件前消费，原全组合未决	report.md#终核11；replay.py::commands
+终核13	已证明	普通图片按候选推进且与群文本历史分离，提交与投递有独立检查	report.md#终核13；replay.py::images
+终核15	已证明	未过期活动局的失败回复保留进度，合法成功存盘可续局	report.md#终核15；replay.py::delivery.idioms
+终核21	实现反例	全部用库方停妥才关库，热重载移出的旧卸载线程可反驳	report.md#终核21；replay.py::lifecycle
+终核25	实现反例	启停异常后运行与持久标志仍一致，停用保存失败可反驳	report.md#终核25；replay.py::plugins
+终核74	已证明	显式预检的必需 LLM 与插件准备的后端能力分别门禁	report.md#终核74；replay.py::capability
+终核75	已证明	受校验的单实例串行写入及同节浅更新保留未指定键	report.md#终核75；replay.py::config

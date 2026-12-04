@@ -249,6 +249,22 @@ class ImageGenerationTests(unittest.TestCase):
             self.client.result("img_contract", filename="failed")
         self.assertFalse((self.root / "output" / "failed.png").exists())
 
+    def test_explicit_self_contained_request_can_reach_image_service_verbatim(self):
+        prompt = "画白底蓝色方块，居中，无字。"
+        self.ctx._jev.choice = lambda *args, **options: {"direct": 0.99, "prepare": 0.01}
+        self.plugin.on_message(self.message("/生图 " + prompt), self.ctx)
+        self.wait_done()
+        submissions = [call["arguments"] for call in self.server.calls if call["name"] == "generate_image"]
+        self.assertEqual(submissions, [{"prompt": prompt, "n": 1}])
+        self.assertEqual(self.backend.images, [(ROOM, PNG)])
+        self.assertEqual(self.ctx._llm.plans, [])
+
+    def test_explicit_request_to_use_old_material_still_visits_the_planner(self):
+        self.ctx._jev.choice = lambda *args, **options: {"direct": 0.01, "prepare": 0.99}
+        self.plugin.on_message(self.message("/生图 把上次讨论的内容画出来"), self.ctx)
+        self.wait_done()
+        self.assertTrue(self.ctx._llm.plans)
+
     def test_safety_rejection_explains_reason_without_retry_or_raw_error(self):
         rejection = ("no image: api.openai.com: 400 Bad Request: Your request was rejected by the safety system. "
                      "If you believe this is an error, contact us at help.openai.com and include the request ID req_test.")

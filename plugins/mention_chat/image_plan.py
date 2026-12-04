@@ -151,6 +151,27 @@ def image_sources(job, profiles, references):
             "参考图总数上限": MAX_REFERENCES}
 
 
+def explicit_image_plan(ctx, message, job, sources, references, profiles, *,
+                        missing_reference, required_references, edit):
+    prompt = sources["本次请求"]
+    command = command_text(message.text).split(maxsplit=1)[:1]
+    if (job is None or command != [IMAGE_COMMAND] or not 1 <= len(prompt) <= 2000
+            or message.data.get("quote") or job.previous_prompt or job.revisions or job.material_sources
+            or sources["指定群聊图片"] or profiles.mentioned or job.recent_pictures or references
+            or missing_reference or required_references or edit):
+        return None
+    try:
+        choose = getattr(ctx.jev, "choice", None)
+        if not callable(choose):
+            return None
+        scores = choose({"绘图说明": prompt}, "判断把这段话原样交给绘图服务是否足够。",
+            {"direct": "绘图要求自身完整。是全新的一张图，主体和要求来自本条描述。不依赖人物档案、其他图、群历史、联网、之前的上下文或待回答的问题。",
+             "prepare": "涉及修改旧图、指定人物或档案、参考素材、上下文、外部查证，或需求不完整。"}, timeout=2)
+    except (JevError, OSError, TimeoutError, ValueError):
+        return None
+    return ImagePlan(prompt, ()) if scores["direct"] >= .9 else None
+
+
 def prepare_image(ctx, message, snapshot, sources, references, guard, profiles, *,
                   missing_reference, required_references, edit, job=None):
     if job is not None and job.portrait_question:
@@ -193,6 +214,10 @@ def prepare_image(ctx, message, snapshot, sources, references, guard, profiles, 
     if sources["正文指定上图"] and not additions and not sources["本轮承接的上次绘图要求"]:
         if not references:
             return None, "我没找到你说的上图，能引用那张图再发一次吗？"
+    direct = explicit_image_plan(ctx, message, job, sources, references, profiles,
+                                 missing_reference=missing_reference, required_references=required_references, edit=edit)
+    if direct is not None:
+        return direct, ""
     profiles.prefetch()
     needs_history = sources["当前引用"] or re.search(r"前文|上次|之前|以前|商量|讨论|刚才说", request)
     editing_previous = edit and (sources["本轮承接的上次绘图要求"]

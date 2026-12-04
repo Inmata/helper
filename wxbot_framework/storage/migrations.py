@@ -38,6 +38,7 @@ BASE_SCHEMA = """
         text TEXT NOT NULL, received_at TEXT NOT NULL, session_id TEXT NOT NULL,
         sequence INTEGER NOT NULL, is_self INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS messages_by_member ON messages(account, room, sender_id, id);
+    CREATE INDEX IF NOT EXISTS messages_by_room ON messages(account, room, id);
     CREATE UNIQUE INDEX IF NOT EXISTS messages_by_sequence
         ON messages(account, session_id, sequence) WHERE sequence > 0;
     CREATE TABLE IF NOT EXISTS chat_buffers (
@@ -169,6 +170,8 @@ def initialize_base_schema(db):
     columns = {row["name"] for row in db.execute("PRAGMA table_info(messages)")}
     if "bot_generated" not in columns:
         db.execute("ALTER TABLE messages ADD COLUMN bot_generated INTEGER NOT NULL DEFAULT 0")
+    db.execute("""CREATE INDEX IF NOT EXISTS messages_by_bot_time
+        ON messages(account, room, replace(received_at,'+00:00','Z')) WHERE bot_generated=1""")
     if "context_message_id" not in columns:
         if "voice_message_id" in columns:
             db.execute("ALTER TABLE messages RENAME COLUMN voice_message_id TO context_message_id")

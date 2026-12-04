@@ -302,6 +302,46 @@ class MemberTests(unittest.TestCase):
         finally:
             service.close()
 
+    def test_text_reply_deduplication_skips_old_room_history_in_both_orders(self):
+        self.store.rollover()
+        with self.store.transaction() as db:
+            db.executemany("""INSERT INTO messages
+                (account,room,sender_id,text,received_at,session_id,sequence,is_self,bot_generated)
+                VALUES(?,?,?,'历史消息','2020-01-01T00:00:00+00:00','archive',0,1,?)""",
+                ((ROBOT, ROOM, ROBOT, i % 2) for i in range(4096)))
+
+        def echo(text, sequence):
+            return self.message(text, sender=ROBOT, is_self=True, sequence=sequence, data={"bot_generated": True})
+
+        self.assertTrue(self.store.record(echo("先收到回显", 1)))
+        with self.store.transaction() as db:
+            db.execute("UPDATE messages SET received_at=replace(received_at,'Z','+00:00') WHERE session_id='first'")
+        # 单条 SQL 执行到 6000 条指令就中断，翻遍旧记录会超过这个预算。
+        db.set_progress_handler(lambda: 1, 6000)
+        try:
+            self.assertFalse(self.store.record_bot_reply(ROOM, "先收到回显"))
+            self.assertTrue(self.store.record_bot_reply(ROOM, "历史消息"))
+            self.assertFalse(self.store.record(echo("历史消息", 2)))
+        finally:
+            db.set_progress_handler(None, 0)
+
+    def test_mention_snapshot_reads_recent_room_messages_in_order_without_scanning_history(self):
+        self.store.rollover()
+        with self.store.transaction() as db:
+            db.executemany("""INSERT INTO messages
+                (account,room,sender_id,text,received_at,session_id,sequence,is_self)
+                VALUES(?,?,?,?,'2020-01-01T00:00:00Z','archive',0,0)""",
+                ((ROBOT, ROOM, SMALL, f"群消息{i}") for i in range(4096)))
+        question = self.message("刚才说了什么？")
+        self.assertTrue(self.store.record(question))
+        db.set_progress_handler(lambda: 1, 6000)
+        try:
+            snapshot = self.store.conversation_snapshot(question)
+        finally:
+            db.set_progress_handler(None, 0)
+        self.assertEqual([row["text"] for row in snapshot.group_messages],
+                         [f"群消息{i}" for i in range(4096 - 25, 4096)])
+
     def test_runtime_archives_before_plugin_dispatch(self):
         (self.root / "plugins").mkdir()
         path = self.root / "bot_config.json"

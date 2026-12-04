@@ -142,7 +142,7 @@ def lookup(tool_name, **arguments):
 class ImageGenerationTests(unittest.TestCase):
     def setUp(self):
         self.directory = RecyclableTemporaryDirectory()
-        self.root = Path(self.directory.name)
+        self.root = Path(self.directory.name).resolve()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.calls, self.server.image, self.server.fail = [], PNG, False
         self.server.errors = {}

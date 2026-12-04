@@ -14,6 +14,7 @@ COLLECT_SECONDS = 5
 FOLLOW_SECONDS = 30
 FOLLOW_LIMIT = 2
 CLARIFICATION_SECONDS = 90
+OBSERVED_MESSAGES = 128
 _QUESTION = re.compile(r"[?？]|你(?:问|指|说)的是|哪个|哪(?:一)?[场款天年]")
 _REFERS_BACK = re.compile(r"不是|刚才|你(?:说|讲)|我说的是|到底|不对吧|(?:^|[，。])那|这(?:个|事|说法)|他们")
 _SELF_REFERENCE = re.compile(r"你|刚才|刚刚|之前|上次|前面|前几天|以前|不对|说错|搞错|念|朗读|语音|重说|记错|谁(?:说|讲)的|我(?:哪|啥|什么)时候")
@@ -147,6 +148,7 @@ class Turn:
     other_recipient: str = ""
     anchor_native_id: str = ""
     research_scope: dict | None = None
+    pending_additions: deque = field(default_factory=lambda: deque(maxlen=OBSERVED_MESSAGES), repr=False)
 
 
 @dataclass(frozen=True)
@@ -165,7 +167,7 @@ class LastReply:
 class ConversationTurns:
     def __init__(self):
         self._condition = Condition()
-        self._seen = deque(maxlen=128)
+        self._seen = deque(maxlen=OBSERVED_MESSAGES)
         self._claimed = deque(maxlen=128)
         self._merged = deque(maxlen=128)
         self._active = {}
@@ -177,6 +179,9 @@ class ConversationTurns:
             return
         with self._condition:
             self._seen.append(message)
+            turn = self._active.get(turn_key(message))
+            if turn is not None and message.dispatch_sequence > turn.cursor:
+                turn.pending_additions.append(message)
             self._condition.notify_all()
 
     def claim(self, message):
@@ -201,6 +206,8 @@ class ConversationTurns:
         turn = Turn(message, question, depth, message.dispatch_sequence,
                     anchor_native_id=message.data.get("native_message_id", ""))
         with self._condition:
+            # 活跃轮次单独保留补话，群内其他成员的消息不会挤掉它。
+            turn.pending_additions.extend(self._after(turn))
             self._active[turn_key(message)] = turn
         return turn
 
@@ -214,14 +221,20 @@ class ConversationTurns:
 
     def has_addition(self, turn):
         with self._condition:
-            return not turn.sent and next(self._after(turn), None) is not None
+            if turn.sent:
+                return False
+            if self._active.get(turn_key(turn.message)) is turn:
+                return bool(turn.pending_additions)
+            # 到期草稿可能在轮次关闭后仍等待发送守卫。
+            return bool(turn.pending_additions) or next(self._after(turn), None) is not None
 
     def additions(self, turn, *, deadline=None):
         """只返回同一发言者这轮尚未看的消息；等待期间收到第一条就唤醒。"""
         with self._condition:
             while self._active.get(turn_key(turn.message)) is turn:
-                pending = list(self._after(turn))
-                if pending:
+                if turn.pending_additions:
+                    pending = list(turn.pending_additions)
+                    turn.pending_additions.clear()
                     turn.cursor = pending[-1].dispatch_sequence
                     return pending
                 left = deadline - monotonic() if deadline is not None else 0

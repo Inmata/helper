@@ -4,7 +4,7 @@ import json
 import threading
 import time
 import unittest
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import Mock, patch
@@ -156,6 +156,33 @@ class ReplyImprovements(unittest.TestCase):
         finally:
             wait.close()
             status.close()
+
+    def test_other_members_cannot_displace_a_pending_followup(self):
+        turns = self.store.turns
+        self.backend.send_at_text = lambda room, body, _members: self.backend.send_text(room, body)
+        for case, (count, addition) in enumerate(((127, True), (128, True), (128, False)), 1):
+            with self.subTest(count=count, addition=addition), closing(ReplyWait(None)) as waiter:
+                sequence = case * 1000
+                request = self.message("旧问", sequence=sequence, dispatch_sequence=sequence)
+                self.assertTrue(self.store.record(request))
+                turn = turns.open(request, request.text, 0)
+                budget = waiter.accept(request, self.ctx, 3600)
+                budget.ready = ReplyDraft(0, "只回答旧问的草稿", lambda: turns.has_addition(turn), None)
+                if addition:
+                    followup = self.message("补充一个条件", sequence=sequence + 1, dispatch_sequence=sequence + 1)
+                    self.assertTrue(self.store.record(followup))
+                    self.assertTrue(turns.has_addition(turn))
+                for index in range(count):
+                    number = sequence + 2 + index
+                    other = self.message(f"其他人第 {index + 1} 条", sender=daily.OTHER,
+                                         sequence=number, dispatch_sequence=number)
+                    self.assertTrue(self.store.record(other))
+                before = len(self.backend.sent)
+                waiter.finish(budget, "离线触发到期", quiet=True)
+                sent = [text.partition("\n")[2] for _, text in self.backend.sent[before:]]
+                self.assertEqual(sent, [] if addition else ["只回答旧问的草稿"])
+                self.assertEqual(list(turns.additions(turn)), [followup] if addition else [])
+                turns.close(turn)
 
     def test_self_correction_reads_own_scoped_records_and_revises_the_denial(self):
         original_time = self.now

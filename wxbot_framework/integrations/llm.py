@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request
 
 from .deadline_http import build_deadline_opener
+from .reply_measure import model_call, usage_metadata
 
 
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -124,6 +125,11 @@ class LLMClient:
             payload["reasoning_effort"] = reasoning_effort
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
+        with model_call(urlsplit(self.base_url).hostname, self.model, format="json" if json_mode else "text",
+                        timeout_ms=round(timeout * 1000)) as evidence:
+            return self._request(payload, timeout, evidence)
+
+    def _request(self, payload, timeout, evidence):
         request = Request(self.base_url + "/chat/completions",
                           data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                           headers={"Authorization": "Bearer " + self._api_key,
@@ -147,6 +153,7 @@ class LLMClient:
             result = json.loads(raw)
         except ValueError:
             raise LLMFormatError("大模型响应不是合法 JSON，请重试") from None
+        evidence.update(usage_metadata(result))
         try:
             choice = result["choices"][0]
             finish_reason = choice.get("finish_reason")

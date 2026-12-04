@@ -166,6 +166,9 @@ class ReplyBudget:
 
     @contextmanager
     def work(self, stage, until, *, reserve_llm=0):
+        from .reply_measure import emit
+
+        started = time.monotonic_ns()
         with self.lock:
             self.stage = stage
         token = _WORK.set((self, until, reserve_llm))
@@ -173,6 +176,7 @@ class ReplyBudget:
             yield
         finally:
             _WORK.reset(token)
+            emit("stage", source_id=self.source_id, stage=stage, start_ns=started)
 
     def remaining(self, cap, *, kind=None, until=None, reserve_llm=0):
         with self.lock:

@@ -6,6 +6,7 @@ import time
 from ..integrations.jev import JevError
 from ..integrations.llm import LLMError
 from ..integrations.reply_budget import CURRENT, ReplyBudget
+from ..integrations.reply_measure import DELIVERY_PURPOSE
 from .members import SnapshotExpired
 from .mention_tools import strip_links
 from .slow_replies import SlowReplies
@@ -133,6 +134,7 @@ class StatusReplies:
                                 question=question, receipt_deadline=receipt_deadline)
             if text:
                 send = send_status or (ctx.reply_at if at else ctx.reply)
+                purpose = DELIVERY_PURPOSE.set("progress" if receipt_deadline is not None else "status")
                 try:
                     sent = send(message, text, delivery_guard=delivery_guard)
                     if receipt_deadline is not None and sent:
@@ -140,6 +142,8 @@ class StatusReplies:
                                         ctx.members.message_id(message), time.monotonic() - message.received_at)
                 except (SnapshotExpired, RuntimeError):
                     ctx.logger.info("状态回复已失效")
+                finally:
+                    DELIVERY_PURPOSE.reset(purpose)
 
         self.queue.handoff(object(), run())
 

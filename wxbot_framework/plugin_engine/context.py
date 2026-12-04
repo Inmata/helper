@@ -4,11 +4,13 @@ from __future__ import annotations
 import copy
 import logging
 from contextlib import contextmanager, nullcontext
+from time import monotonic_ns
 from types import MappingProxyType
 
 from ..messaging.message import CapabilityError
 from ..messaging.text_receipts import PendingText, TextNotSubmitted
 from ..integrations.reply_budget import CURRENT
+from ..integrations.reply_measure import DELIVERY_PURPOSE, emit
 
 
 class PluginContext:
@@ -155,7 +157,10 @@ class PluginContext:
         return sum(self._service.text_delay.maximum_for(prefix + part) + 0.3 for part in plan.parts)
 
     def _receipt(self, message, kind, *, text="", path=None, source_id=0, revision=0):
+        purpose = DELIVERY_PURPOSE.get()
+
         def record(result):
+            boundary = monotonic_ns()
             budget = CURRENT.get()
             if result and budget is not None:
                 budget.submitted()
@@ -186,8 +191,14 @@ class PluginContext:
                         VALUES(?,?,?,?,?,?,?,?,?)""", (members.account, room, source, generation,
                         budget.revision if budget is not None else revision, kind, status,
                         output, members.now().isoformat())).lastrowid
+                delivery = dict(source_id=source, receipt_id=row, generation=generation, medium=kind, purpose=purpose,
+                                revision=budget.revision if budget is not None else revision)
+                native_id = getattr(result, "client_message_id", None)
+                emit("backend_receipt", **delivery, status=status, boundary_ns=boundary,
+                     client_message_id=native_id if isinstance(native_id, str) else None)
                 if isinstance(result, PendingText):
                     def confirmed():
+                        confirmation = monotonic_ns()
                         try:
                             with members.transaction() as db:
                                 updated = db.execute("""UPDATE reply_receipts SET status='submitted',output=?
@@ -197,6 +208,9 @@ class PluginContext:
                                     (text, row, members.account, room, generation, source, source))
                                 if updated.rowcount:
                                     members.record_bot_reply(room, text, source_id=target)
+                            if updated.rowcount:
+                                emit("backend_receipt", **delivery, status="submitted", late=True,
+                                     boundary_ns=confirmation)
                         except Exception:
                             self.logger.exception("迟到的微信文字回执未能登记")
                     result.on_confirmation(confirmed)

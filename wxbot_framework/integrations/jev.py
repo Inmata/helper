@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request
 
 from .deadline_http import build_deadline_opener
+from .reply_measure import model_call, usage_metadata
 
 DEFAULT_MODEL = "typesafe/jev-latest"
 MAX_QUESTIONS = 64
@@ -176,6 +177,11 @@ class JevClient:
         timeout = self.timeout if timeout is None else timeout
         from .reply_budget import remaining
         timeout = remaining(timeout, kind="jev")
+        with model_call(urlsplit(self.base_url).hostname, payload.get("model", DEFAULT_MODEL),
+                        format="jev", timeout_ms=round(timeout * 1000)) as evidence:
+            return self._request(payload, timeout, evidence)
+
+    def _request(self, payload, timeout, evidence):
         deadline = time.monotonic() + timeout
         request = Request(self.base_url + "/systemone",
                           data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -194,7 +200,9 @@ class JevClient:
         if len(raw) > MAX_RESPONSE_BYTES:
             raise JevError("Jev 响应过大")
         try:
-            answers = json.loads(raw)["answers"]
+            result = json.loads(raw)
+            evidence.update(usage_metadata(result))
+            answers = result["answers"]
         except (ValueError, KeyError, TypeError):
             raise JevFormatError("Jev 响应不是约定的 JSON") from None
         if not isinstance(answers, dict):

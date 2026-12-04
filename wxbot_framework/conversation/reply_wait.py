@@ -8,6 +8,7 @@ import threading
 import time
 
 from ..integrations.reply_budget import CURRENT, ReplyBudget, ReplyCallLimit, ReplyExpired
+from ..integrations.reply_measure import emit
 from ..messaging.text_receipts import PendingText, TEXT_RECEIPT_SECONDS, TextNotSubmitted
 from .members import SnapshotExpired
 from .turns import CLARIFICATION_SECONDS, FOLLOW_SECONDS, judge_turn, turn_key
@@ -56,6 +57,8 @@ class ReplyWait:
         personality = ctx.personality(message)
         snapshot = ctx.members.conversation_snapshot(message)
         budget.source_id = snapshot.anchor_id
+        emit("ingress", source_id=budget.source_id, start_ns=int(message.received_at * 1_000_000_000),
+             dispatch_sequence=message.dispatch_sequence)
         logging.getLogger(__name__).info("艾特受理：消息=%s 到受理入口=%.1f秒 受理耗时=%.1f秒",
                                         budget.source_id, started - message.received_at, budget.clock() - started)
         with self.lock:
@@ -117,6 +120,7 @@ class ReplyWait:
         return True
 
     def wrap(self, turn, budget):
+        emit("begin", source_id=budget.source_id, stage="插件开始执行")
         logging.getLogger(__name__).info("艾特开始执行：消息=%s 收到后=%.1f秒", budget.source_id, budget.clock() - budget.arrived)
         try:
             while True:
@@ -156,12 +160,16 @@ class ReplyWait:
                     budget.closed = True
                     if job is not None and budget.sent:
                         self.outcomes.pop(turn_key(job[1]), None)
+            if job is not None:
+                emit("turn_closed", source_id=budget.source_id, submitted=budget.sent, stage=budget.stage)
 
     def finish(self, budget, reason, *, blocked=False, quiet=False):
         with self.lock:
             job = self.jobs.pop(id(budget), None)
             if job is None:
                 return
+            emit("turn_closed", source_id=budget.source_id, submitted=budget.sent, stage=budget.stage,
+                 interrupted=True, blocked=blocked)
             _, message, ctx, _, personality = job
             key = turn_key(message)
             with budget.lock:

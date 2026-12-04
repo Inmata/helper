@@ -36,6 +36,7 @@ class ConversationEvidence:
         self.bounds = {}
         self.history_request = history_request
         self.first_history_call = None
+        self.finish_on_first_total = False
         self.targets = ()
         self.person_queries = []
         self.include_profiles = profiles

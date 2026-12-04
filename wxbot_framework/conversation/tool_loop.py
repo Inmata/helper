@@ -15,7 +15,7 @@ PROTOCOL = """
 
 
 def run_tools(model, system, task, tools, *, guard, logger, rounds=2, max_tokens=1800, repair=True, allow_plan=False,
-              allocate=None, first_call=None):
+              allocate=None, first_call=None, finish_first=None):
     results, cache = [], {}
     schemas = tools.schemas()
     options = {} if max_tokens is None else {"max_tokens": max_tokens}
@@ -60,6 +60,8 @@ def run_tools(model, system, task, tools, *, guard, logger, rounds=2, max_tokens
                             value.get("状态", "完成") if isinstance(value, dict) else "完成")
             batch.append({**call, "结果": cache[key]})
         results.append(batch)
+        if index == 0 and first_call is not None and finish_first and finish_first(batch[0]["结果"]):
+            return {"完成": True}
         if allow_plan and result.get("取完直接作答") is True and all(
                 item["结果"].get("消息") or item["结果"].get("资料") or item["结果"].get("焦点") for item in batch):
             return {"完成": True}

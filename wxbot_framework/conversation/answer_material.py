@@ -1,5 +1,6 @@
 """按当前话题收集群聊证据，并为会变动的公开事实提供查证路径。"""
 import json
+import re
 import unicodedata
 from dataclasses import dataclass
 from decimal import Decimal
@@ -153,6 +154,14 @@ class AnswerMaterial:
     sources: tuple = ()
     person_queries: tuple = ()
     coverage: dict | None = None
+    completed_count: tuple[int, str] | None = None
+
+    def requested_number(self, question):
+        if self.completed_count is None or not re.search(
+                r"(?:只答|只回答|只给|直接告诉我)(?:阿拉伯)?数字[。！.!？?\s]*$", question):
+            return None
+        value, source = self.completed_count
+        return str(value), [(str(value), [source])]
 
     @property
     def public_text(self):
@@ -212,7 +221,10 @@ def interpret_scope(model, question, evidence, quote=None, previous=None, *, rou
                    "若是单一原话查找或字面计数，且首查无需先看资料概况，另给"
                    "“首查”:{“工具”:“search_messages 或 history_stats”,“关键词”:“要匹配的一个简短原词”}。"
                    "查某件事用 search_messages；数含某个词的全部消息用 history_stats。"
-                   "人物和时段由前述范围限定。多目标、比较、指代不清、没有合适原词或需要先看资料概况时省略首查。")
+                   "人物和时段由前述范围限定。多目标、比较、指代不清、没有合适原词或需要先看资料概况时省略首查。"
+                   "\n若用户要的唯一结果是一个消息总数，首查 history_stats 一旦查全即可交付，"
+                   "另给布尔字段“首查总数即可交付”true。有多个目标、排名、比较、按日分布、"
+                   "需要举例解释、人物或限定条件不清时省略这个字段。")
     raw = model.complete_json(system, json.dumps(task, ensure_ascii=False), repair=False)
     if not isinstance(raw, dict):
         raise LLMFormatError("取材范围格式无效")
@@ -273,6 +285,7 @@ def interpret_scope(model, question, evidence, quote=None, previous=None, *, rou
         name, word = first.get("工具"), first.get("关键词")
         if name in ("search_messages", "history_stats") and isinstance(word, str) and 0 < len(word.strip()) <= 80:
             evidence.first_history_call = {"名称": name, "参数": {"keywords": [word.strip()]}}
+            evidence.finish_on_first_total = name == "history_stats" and raw.get("首查总数即可交付") is True
     return people, sources, bounds, str(raw.get("目标") or question)[:800], form if form in ("人物详析", "简答") else "常规"
 
 
@@ -402,6 +415,18 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
                 required.remove("person")
         catalog.register(tool(name, entry.description, props, lambda _name=name, /, **args: fetch(_name, **args), required=required))
     decision = {}
+    completed_count = None
+
+    def accept_total(value):
+        nonlocal completed_count
+        sources = value.get("资料", ())
+        if value.get("状态") != "已查全" or type(value.get("总条数")) is not int or len(sources) != 1:
+            return False
+        source = sources[0]["来源编号"]
+        if evidence.records[source].get("类别") != "群聊统计":
+            return False
+        completed_count = value["总条数"], source
+        return True
     single_command = len(names) == 1 and names[0] in ("read_profile", "summarize_person") and targets and objective is None
     if not single_command and callable(getattr(model, "complete_json", None)):
         try:
@@ -410,7 +435,8 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
                 "可再阅读条数": available()}, catalog, guard=guard,
                 logger=logger, rounds=2 if focused else 4, max_tokens=None, repair=False, allow_plan=True,
                 allocate=lambda calls: reading_windows(evidence.reading, calls, available()),
-                first_call=evidence.first_history_call if len(targets) <= 1 and names == ("search_messages",) else None)
+                first_call=evidence.first_history_call if len(targets) <= 1 and names == ("search_messages",) else None,
+                finish_first=accept_total if evidence.finish_on_first_total else None)
         except LLMContentBlocked:
             raise
         except (LLMError, TimeoutError) as exc:
@@ -468,7 +494,9 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
     logger.info("本群取材结束：锚点=%s 工具=%s 入选来源=%d 已读条数=%d 正文字节=%d 需确认=%s",
                 evidence.snapshot.anchor_id, [r["工具"] for r in outputs], len(chosen), len(evidence.reading.sources),
                 evidence.reading.used_bytes, bool(metadata["需要确认"]))
-    return AnswerMaterial(chosen, (), chosen, queries, metadata)
+    if completed_count and (len(chosen) != 1 or chosen[0]["来源编号"] != completed_count[1]):
+        completed_count = None
+    return AnswerMaterial(chosen, (), chosen, queries, metadata, completed_count)
 
 
 def gather_local_material(model, evidence, question, quote, request, *, previous=None, guard, logger, route=None, plan=None):

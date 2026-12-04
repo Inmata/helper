@@ -69,6 +69,30 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(len(material.local), 12)
         self.assertEqual(material.coverage["本轮已读条数"], 12)
 
+    def test_full_count_can_answer_digits_with_its_own_evidence(self):
+        self.say("橙帽在六号柜", daily.CAT)
+        self.say("橙帽在五号柜", daily.OTHER)
+        for word, expected in (("橙帽", 1), ("玻璃风铃", 0)):
+            with self.subTest(word=word):
+                question = f"查测试成员说过多少条含{word}的消息，只答数字。"
+                ev = self.question(question)
+                ev.history_request = "person"
+
+                class Scope:
+                    def complete_json(self, system, user, **options):
+                        if "取材记录" in json.loads(user):
+                            raise AssertionError("已有完整总数后仍请求工具计划")
+                        return {"来源":["原话"], "人物":["测试成员"], "首查总数即可交付":True,
+                                "首查":{"工具":"history_stats", "关键词":word}}
+
+                result = gather_local_material(Scope(), ev, question, None, None, guard=nullcontext,
+                                               logger=logging.getLogger(), route="定向查找")
+                source, = result.local
+                self.assertEqual((source["总条数"], source["计数对象"]), (expected, "测试成员"))
+                self.assertEqual(result.requested_number(question),
+                                 (str(expected), [(str(expected), [source["来源编号"]])]))
+                self.assertIsNone(result.requested_number("解释一下这个数字怎么算的"))
+
     def test_first_history_call_keeps_author_scope_and_can_recover_empty_search(self):
         self.say("橙帽在六号柜", daily.CAT)
         self.say("橙帽在五号柜", daily.OTHER)

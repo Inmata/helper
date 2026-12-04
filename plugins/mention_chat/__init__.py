@@ -1377,6 +1377,12 @@ class Plugin:
             def generate(*, guidance="", revision=None):
                 nonlocal claims
                 self._ensure_running()
+                if cited_local and not (guidance or revision or correction_material or fixed_voice):
+                    number = investigation.requested_number(answer_question)
+                    if number:
+                        with ctx.response_guard(snapshot, personality):
+                            text, claims = number
+                            return text, None
                 prompt_options = options if not guidance else {
                     **options, "system": options.get("system", SYSTEM) + "\n" + guidance,
                 }

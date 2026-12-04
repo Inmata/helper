@@ -9,6 +9,7 @@ from wxbot_framework.conversation.personality import DEFAULT_VOICE, VOICE_FEATUR
 from wxbot_framework.conversation.members import MemberError
 from wxbot_framework.integrations.voice_synth import synthesize_voice
 from wxbot_framework.integrations.voice_local import LocalVoice
+from wxbot_framework.integrations.voice_trace import parent_trace, trace_context, voice_event, voice_phase
 from wxbot_framework.integrations.jev import JevError
 from wxbot_framework.integrations.reply_budget import CURRENT, ReplyExpired
 
@@ -249,45 +250,66 @@ class VoiceReply:
         """合成失败返回 None；已提交则返回微信发送结果。"""
         now = monotonic()
         budget = CURRENT.get()
-        if automatic and budget is not None:
-            with budget.work("合成语音", budget.deadline - 2):
-                wav, voice = self._synthesize(ctx, reply, voice, automatic=True)
-        else:
-            wav, voice = self._synthesize(ctx, reply, voice, automatic=automatic)
-        if wav is None:
-            return None
-        ready = monotonic()
-        submit = lambda: ctx.reply_voice(message, wav, transcript=reply, delivery_guard=guard)
-        sent = dispatch(submit) if dispatch is not None else submit()
-        finished = monotonic()
-        ctx.logger.info("群聊语音回复：%s，音色=%s，合成到回执 %.2f 秒，合成 %.2f 秒，进入发送到返回 %.2f 秒",
-                        "已提交" if sent else "未确认", voice, finished - now, ready - now, finished - ready)
-        return sent
+        trace = parent_trace(ctx.logger)
+        source_id = budget.source_id if budget is not None else None
+        arrived = message.received_at
+        with trace_context(trace), trace.phase("语音回复", source_id=source_id, sequence=message.sequence,
+                                               dispatch_sequence=message.dispatch_sequence,
+                                               dispatch_epoch=message.dispatch_epoch, session=message.session_id,
+                                               automatic=automatic, chars=len(reply), voice=voice,
+                                               before_voice_ms=int((now - arrived) * 1000)):
+            if automatic and budget is not None:
+                with budget.work("合成语音", budget.deadline - 2):
+                    wav, voice = self._synthesize(ctx, reply, voice, automatic=True)
+            else:
+                wav, voice = self._synthesize(ctx, reply, voice, automatic=automatic)
+            if wav is None:
+                trace.event("交回文字发送", source_id=source_id)
+                return None
+            ready = monotonic()
+            with trace.phase("语音发送"):
+                submit = lambda: ctx.reply_voice(message, wav, transcript=reply, delivery_guard=guard)
+                sent = dispatch(submit) if dispatch is not None else submit()
+            finished = monotonic()
+            trace.event("语音发送结果", submitted=bool(sent), source_id=source_id,
+                        end_to_end_ms=int((finished - arrived) * 1000))
+            ctx.logger.info("群聊语音回复：%s，音色=%s，合成到回执 %.2f 秒，合成 %.2f 秒，进入发送到返回 %.2f 秒",
+                            "已提交" if sent else "未确认", voice, finished - now, ready - now, finished - ready)
+            return sent
 
     def _synthesize(self, ctx, reply, voice, *, automatic):
-        if not self._synthesis_lock.acquire(blocking=not automatic):
+        with voice_phase("语音合成锁", automatic=automatic):
+            acquired = self._synthesis_lock.acquire(blocking=not automatic)
+        if not acquired:
+            voice_event("跳过语音", reason="已有合成")
             return None, voice
         try:
             if self._stopped:
+                voice_event("跳过语音", reason="服务已停止")
                 return None, voice
             if self._voices:
                 if voice not in self._voices:
+                    voice_event("跳过语音", reason="音色未安装")
                     return None, voice
                 try:
                     if self._local is None:
                         ctx.logger.info("本地音色进程重新启动：%s", voice)
                         self._local = LocalVoice(voice)
                     if automatic and self._local.warming_up:
+                        voice_event("跳过语音", reason="子进程正在预热")
                         return None, voice
                     wav = self._local.synthesize(voice, reply)
                 except ReplyExpired as error:
+                    voice_event("合成回退", reason="回复预算届满")
                     ctx.logger.info("%s语音改发文字：%s", voice, error)
                     return None, voice
                 except (OSError, ValueError) as error:
+                    voice_event("合成回退", reason=type(error).__name__)
                     ctx.logger.warning("%s语音合成失败，改发文字：%s（%s）", voice, type(error).__name__, error)
                     self._close_local()
                     return None, voice
                 if wav is None:
+                    voice_event("合成回退", reason="没有完整音频")
                     ctx.logger.info("%s语音重试后仍超长，改发文字", voice)
                     return None, voice
             else:

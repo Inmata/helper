@@ -456,15 +456,20 @@ class NativeTextService(NativeFileHelperService):
 
     def send_voice(self, to_wxid, path):
         from wxbot_framework.integrations.voice_encode import prepare_voice
+        from wxbot_framework.integrations.voice_trace import voice_phase
+
         validate_target(to_wxid)
-        audio, duration_ms = prepare_voice(path)
+        with voice_phase("编码 SILK"):
+            audio, duration_ms = prepare_voice(path)
         with self._calls:
             if not self._owns_bridge or self._stop.is_set():
                 raise RuntimeError("原生语音服务没有运行")
-            self._check_account(force=True)
-            self.last_result = self._run("--dispatch", pid=self.pid, target=to_wxid, keep_loaded=True,
-                                         preserve_report=self.preserve_reports,
-                                         voice=(audio, duration_ms, self.self_wxid))
+            with voice_phase("核对微信发送进程"):
+                self._check_account(force=True)
+            with voice_phase("原生语音提交", audio_ms=duration_ms):
+                self.last_result = self._run("--dispatch", pid=self.pid, target=to_wxid, keep_loaded=True,
+                                             preserve_report=self.preserve_reports,
+                                             voice=(audio, duration_ms, self.self_wxid))
             report = self.last_result.get("report", {})
             if not self.last_result["success"]:
                 logger.warning("语音发送未确认：入口=%s 阶段=%s 状态=%s",

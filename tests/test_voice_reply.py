@@ -15,12 +15,13 @@ from plugins.mention_chat import Plugin
 from wxbot_framework.conversation.slow_replies import SlowReplies
 from plugins.mention_chat.voice_reply import VoiceReply, voice_parts
 from wxbot_framework.integrations import voice_local
+from wxbot_framework.integrations.voice_trace import VoiceTrace
 from wxbot_framework.integrations.reply_budget import CURRENT, ReplyBudget
 from wxbot_framework.messaging.message import Message, VoiceSubmission
 
 
 WORKER = """
-import struct, sys, time
+import json, struct, sys, time
 time.sleep(float(sys.argv[1]))
 if sys.argv[2] == 'exit':
     sys.exit(1)
@@ -31,6 +32,11 @@ for line in sys.stdin.buffer:
     if sys.argv[2] == 'exit_on_request':
         sys.exit(2)
     if sys.argv[2] == 'hang':
+        time.sleep(10)
+    if sys.argv[2] == 'diagnostic_hang':
+        request = line.decode().split('\\t', 1)[0].split('|')[1]
+        print('VOICE_TRACE\\t' + json.dumps(dict(event='start', stage='decoder', request=request)),
+              file=sys.stderr, flush=True)
         time.sleep(10)
     audio = b'' if sys.argv[2] == 'long' else b'audio'
     if sys.argv[2] == 'echo':
@@ -168,6 +174,58 @@ class VoiceTests(unittest.TestCase):
         self.assertLess(len(samples), 3000)
         self.assertAlmostEqual(float(samples[-1]), 0.2)
         model.predict.assert_called_once()
+
+    def test_xingtong_retries_only_the_passage_without_end_marker(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('音频数组检查需要 NumPy')
+        chinese = np.full(300, 0.1, dtype=np.float32)
+        english = np.full(400, 0.2, dtype=np.float32)
+        model = SimpleNamespace(sampling_rate=1000, predict=Mock(
+            side_effect=[chinese, voice_local._DecodeLimitReached(), english]))
+        records = []
+        seed = Mock()
+        with patch.dict(sys.modules, {'torch': SimpleNamespace(manual_seed=seed)}):
+            samples = voice_local._xingtong_samples(model, '晚上好，Hello world!', VoiceTrace('run', records.append))
+        np.testing.assert_array_equal(samples, np.concatenate([chinese, english]))
+        self.assertEqual([call.args[0] for call in seed.call_args_list], [7, 11, 42])
+        self.assertEqual([record['segment'] for record in records if record['event'] == '重试片段'], [2])
+
+    def test_xingtong_recovers_a_long_leading_pause_after_the_normal_limits(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('音频数组检查需要 NumPy')
+        recording = np.concatenate((np.zeros(9700), np.full(2700, 0.2)))
+        budgets = []
+        model = SimpleNamespace(sampling_rate=1000)
+
+        def predict(*args, **kwargs):
+            budgets.append(model.t2s_max_sec * 2)
+            if len(budgets) < 3:
+                raise voice_local._DecodeLimitReached
+            return recording
+
+        model.predict = predict
+        with patch.dict(sys.modules, {'torch': SimpleNamespace(manual_seed=Mock())}):
+            samples = voice_local._xingtong_samples(model, '这是包含长停顿的句子。', VoiceTrace('run', lambda _: None))
+        self.assertEqual(budgets[:2], [budgets[0]] * 2)
+        self.assertEqual(budgets[2], budgets[0] + 10)
+        self.assertLess(len(samples), 3000)
+        self.assertAlmostEqual(float(samples[-1]), 0.2)
+
+    def test_timeout_logs_the_matching_workers_last_phase_without_the_transcript(self):
+        with patch.object(voice_local, '_SYNTHESIS_TIMEOUT', 0.4):
+            local = self.worker(mode='diagnostic_hang')
+            with self.assertLogs(voice_local.__name__, level='INFO') as capture:
+                with self.assertRaisesRegex(TimeoutError, '合成'):
+                    local.synthesize('星瞳', '用于回放的正文')
+        output = '\n'.join(capture.output)
+        self.assertIn('合成等待届满', output)
+        self.assertIn('"stage":"decoder"', output)
+        self.assertIn('"worker_last":{"event":"start"', output)
+        self.assertNotIn('用于回放的正文', output)
 
     def test_next_request_recreates_worker_after_failure(self):
         for error in (TimeoutError('合成超时'), BrokenPipeError('进程退出')):

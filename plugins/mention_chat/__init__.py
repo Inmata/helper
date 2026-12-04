@@ -960,10 +960,12 @@ class Plugin:
                     corrections.record_use(snapshot.room, snapshot.anchor_id, matches.facts)
 
             def send_part(part, send_guard=guard, *, use_at=False):
+                started = time.monotonic()
                 if use_at and not plain:
                     delivered = dispatch(lambda: ctx.reply_at(message, part, display_name=display, delivery_guard=send_guard))
                 else:
                     delivered = dispatch(lambda: ctx.reply(message, part, delivery_guard=send_guard))
+                ctx.logger.info("艾特文字提交：消息=%s 进入发送到返回=%.2f秒", snapshot.anchor_id, time.monotonic() - started)
                 if delivered and sent is not None:
                     sent(part, voice_action=voice_action)
                 if delivered and active_budget is not None:

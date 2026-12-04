@@ -256,10 +256,12 @@ class VoiceReply:
             wav, voice = self._synthesize(ctx, reply, voice, automatic=automatic)
         if wav is None:
             return None
+        ready = monotonic()
         submit = lambda: ctx.reply_voice(message, wav, transcript=reply, delivery_guard=guard)
         sent = dispatch(submit) if dispatch is not None else submit()
-        ctx.logger.info("群聊语音回复：%s，音色=%s，合成到回执 %.2f 秒",
-                        "已提交" if sent else "未确认", voice, monotonic() - now)
+        finished = monotonic()
+        ctx.logger.info("群聊语音回复：%s，音色=%s，合成到回执 %.2f 秒，合成 %.2f 秒，进入发送到返回 %.2f 秒",
+                        "已提交" if sent else "未确认", voice, finished - now, ready - now, finished - ready)
         return sent
 
     def _synthesize(self, ctx, reply, voice, *, automatic):

@@ -129,6 +129,24 @@ class MemoryTests(unittest.TestCase):
         with self.assertRaises(MemberError):
             other.edit(ROOM, item, ROBOT, forget=True)
 
+    def test_search_reads_sources_only_for_items_that_fit(self):
+        kb = self.kb()
+        self.put(kb, "较早记录", slot="较早")
+        chosen = self.put(kb, "入选记录", slot="入选")
+        self.put(kb, "字" * 150, slot="超长")
+        with kb.connection() as db:
+            db.execute("INSERT INTO knowledge_sources(item_id,origin,source_time) VALUES(?,?,?)",
+                       (chosen, "验收来源", "2026-12-04T00:00:00Z"))
+        queries = []
+        db.set_trace_callback(queries.append)
+        try:
+            rows = kb.search(ROOM, "", limit=1, char_limit=140)
+        finally:
+            db.set_trace_callback(None)
+        self.assertEqual([row["id"] for row in rows], [chosen])
+        self.assertIn("验收来源", [source["origin"] for source in rows[0]["sources"]])
+        self.assertEqual(sum("FROM knowledge_sources" in query for query in queries), 1)
+
     def test_search_skips_missing_entities_without_losing_valid_items(self):
         kb = self.kb()
         valid = self.put(kb)

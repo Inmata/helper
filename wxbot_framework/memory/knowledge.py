@@ -766,7 +766,7 @@ class KnowledgeStore(KnowledgeAdminMixin):
                 entity = entities.get(row["entity_id"])
                 if entity is None or entity["status"] != "active" or row["epoch"] != entity["epoch"]:
                     continue
-                if not self.visible(entity) or (entity_id is not None and entity["id"] != entity_id):
+                if (entity_id is not None and entity["id"] != entity_id) or not self.visible(entity):
                     continue
                 aliases = [name_key(entity["name"]), *parse_aliases(entity["aliases"])]
                 score = 100 if entity_id == entity["id"] else 0
@@ -778,21 +778,22 @@ class KnowledgeStore(KnowledgeAdminMixin):
                 if not query:
                     score += 1
                 if score:
+                    ranked.append((score, row))
+            ranked.sort(key=lambda pair: (pair[0], pair[1]["manual"], pair[1]["updated_at"], pair[1]["id"]), reverse=True)
+            result, size = [], 0
+            for _, row in ranked:
+                entity = entities[row["entity_id"]]
+                name = entity["name"]
+                if entity["wxid"] and not entity["entity_key"].startswith(("person:", "group:")):
+                    name = self.members.display_name(entity["wxid"], room) or name
+                length = len(row["content"]) + len(name) + 80
+                if size + length <= char_limit:
                     item = dict(row)
-                    if entity["entity_key"].startswith(("person:", "group:")):
-                        item["name"] = entity["name"]
-                    else:
-                        item["name"] = (self.members.display_name(entity["wxid"], room) if entity["wxid"] else None) or entity["name"]
+                    item["name"] = name
                     item["scope"] = "group" if entity["entity_key"].startswith("group:") else "person"
                     item["sources"] = [dict(source) for source in self.connection().execute(
                         "SELECT origin,message_id,source_time FROM knowledge_sources WHERE item_id=? ORDER BY source_time DESC LIMIT 3",
                         (row["id"],))]
-                    ranked.append((score, item))
-            ranked.sort(key=lambda pair: (pair[0], pair[1]["manual"], pair[1]["updated_at"], pair[1]["id"]), reverse=True)
-            result, size = [], 0
-            for _, item in ranked:
-                length = len(item["content"]) + len(item["name"]) + 80
-                if size + length <= char_limit:
                     result.append(item)
                     size += length
                 if len(result) >= limit:

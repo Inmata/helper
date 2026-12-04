@@ -185,7 +185,11 @@ def interpret_scope(model, question, evidence, quote=None, previous=None, *, rou
         system += ("\n已确认要查聊天原话，解释查询条件及最终交付，来源含原话。只在用户明确限定时收窄日期或发言范围。"
                    "全群话题可同时包含群友与机器人。引用用于说明讨论对象；只在指定群友原话查询中按用户限定的发言人填写人物，全群话题与机器人原话查询的人物填空数组。"
                    "若用户还明确要求结合档案、单人聊天总结或已核实更正，在“额外委托来源”列出这些来源。"
-                   "只要求根据旧讨论分析、总结话题，额外委托来源填空数组。")
+                   "只要求根据旧讨论分析、总结话题，额外委托来源填空数组。"
+                   "若是单一原话查找或字面计数，且首查无需先看资料概况，另给"
+                   "“首查”:{“工具”:“search_messages 或 history_stats”,“关键词”:“要匹配的一个简短原词”}。"
+                   "查某件事用 search_messages；数含某个词的全部消息用 history_stats。"
+                   "人物和时段由前述范围限定。多目标、比较、指代不清、没有合适原词或需要先看资料概况时省略首查。")
     raw = model.complete_json(system, json.dumps(task, ensure_ascii=False), repair=False)
     if not isinstance(raw, dict):
         raise LLMFormatError("取材范围格式无效")
@@ -241,6 +245,11 @@ def interpret_scope(model, question, evidence, quote=None, previous=None, *, rou
     if evidence.history_request == "bot":
         bounds["speaker"] = "bot"
     form = raw.get("答复方式")
+    first = raw.get("首查")
+    if evidence.history_request and sources == ("search_messages",) and not prior and isinstance(first, dict):
+        name, word = first.get("工具"), first.get("关键词")
+        if name in ("search_messages", "history_stats") and isinstance(word, str) and 0 < len(word.strip()) <= 80:
+            evidence.first_history_call = {"名称": name, "参数": {"keywords": [word.strip()]}}
     return people, sources, bounds, str(raw.get("目标") or question)[:800], form if form in ("人物详析", "简答") else "常规"
 
 
@@ -377,7 +386,8 @@ def gather_person_material(model, evidence, request, names, *, guard, logger, bo
                 "已确认的人物": targets, "答复方式": form, "范围": evidence.bounds, "可用资料概况": overview,
                 "可再阅读条数": available()}, catalog, guard=guard,
                 logger=logger, rounds=2 if focused else 4, max_tokens=None, repair=False, allow_plan=True,
-                allocate=lambda calls: reading_windows(evidence.reading, calls, available()))
+                allocate=lambda calls: reading_windows(evidence.reading, calls, available()),
+                first_call=evidence.first_history_call if len(targets) <= 1 and names == ("search_messages",) else None)
         except LLMContentBlocked:
             raise
         except (LLMError, TimeoutError) as exc:

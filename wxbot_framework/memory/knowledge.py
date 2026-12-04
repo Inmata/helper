@@ -13,7 +13,8 @@ from ..conversation.members import MemberError, name_key, parse_aliases, parse_j
 from ..storage.migrations import initialize_database
 from ..timeutil import iso_utc
 from .admin import KnowledgeAdminMixin
-from .corrections import NICKNAME_DENIAL, VerifiedCorrections
+from ..conversation.correction_lookup import NICKNAME_DENIAL
+from .corrections import VerifiedCorrections
 from .learning import LearningBatch
 
 KINDS = frozenset({"人工确认", "本人陈述", "他人提及", "群内玩笑", "存在争议", "语言习惯"})

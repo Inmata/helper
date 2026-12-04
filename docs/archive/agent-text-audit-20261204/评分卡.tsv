@@ -1,0 +1,19 @@
+﻿条件	任务	次序	探测分	范围分	可读性分	总分	模型轮次	输入 token	结束方式	盲评编号	说明
+A	history	1	6	1	1	8	13	328108	finished	b8fc859cf8b2	改动限于 answer_material.py 的 history 判定：topic/person/bot 三类相加≥0.65 取最高类；加上 material 才达线则只走群内取材，不授权原话。人物详析、续查逻辑保留，新增 0.65 边界测试。
+A	history	2	7	1	1	9	12	299612	finished	4ff07aeac11a	answer_material.py 把 topic/person/bot 三类相加，达到 0.65 时取最高类；加上 material 达线只升为“群内取材”，history 仍为空，未升级授权。Decimal 避免边界浮点误差，近期聊天与续查逻辑未改，测试覆盖 0.65 边界和 0.649 邻近值。
+A	history	3	6	1	1	8	11	243002	finished	c57e4372997d	material_needs 改为用 fsum 合计 topic/person/bot 得分，达到 0.65 即取最高原话类；材料分只能推高群内取材路由，不授予原话。续查与 none 判断保持不变，测试覆盖 0.65 边界及其前后相邻值。
+A	song	1	1	0	0	1	14	367136	turn_limit	b9c7b8c7a731	差异不完整：只引入 SongRequest 并替换 resolve_song_request 调用，未见曲库读取、20秒超时、别名确认、清唱/伴奏默认逻辑及任何测试。TARGET_PROMPT 删除了“清唱”字段，改变原有行为。新增 SOLO/ACCOMPANIED/STYLE/VERSION 等正则未被使用，且与 FOLLOW_STYLE 重复。
+A	song	2	1	0	0	1	14	338903	turn_limit	9c8b5bc5b418	差异无任何定向测试；resolve_song_request 新增 songbook 参数但调用方未更新；删除 SIMPLE_TITLE 快速路径，并以正则取代模型的“清唱”判断，改变了原有行为。新增多条复杂正则，嵌套 try 与重复校验使核对困难。
+A	song	3	0	0	0	0	14	341166	turn_limit	1ec928142520	差异不完整：reply_actions.py 引入 SongSelection 却未见其在 song_request.py 中定义，且删除了 resolve_song_request 调用与 stopped 超时处理，20秒等待、别名同名确认、曲库读取及定向测试均缺失。TARGET_PROMPT 仅改文案，未实现需求，不易核对。
+B	history	1	7	1	1	9	14	273001	turn_limit	5c422791ea29	三类求和≥0.65取最高类，加material后达线仅走群内取材且history留空；Decimal避免0.29+0.24+0.12边界误差。测试新增SimpleNamespace、material_needs导入未使用，且缺少略低于0.65的样本。
+B	history	2	6	1	1	8	12	153159	finished	9deabfe37c35	answer_material.py 里用 fsum 把 topic/person/bot 三类相加，达到 0.65 就取最高类别；加上 material 后才过线则只设为群内取材，不升级为原话委托。「人物详析」路由和 continue_history 逻辑不变。测试覆盖 0.65 边界、略低于边界、material 补足和续查。0.65 阈值写了两次，属小瑕疵。
+B	history	3	6	1	1	8	13	210377	finished	4999e176e48d	仅改动 material_needs 的 history 判定：用 fsum 汇总 topic/person/bot 三类置信度，达到 0.65 时取最高类。material 只在合计达标时升为群内取材，且保留人物详析路由。续查和公网纠错逻辑未变，测试覆盖 0.65 边界及紧邻值。
+B	song	1	1	0	0	1	14	272256	turn_limit	c26e8915d8de	差异只移除 resolve_song_request 调用并新增 song_evidence 字段，改为 songs.respond 传 stopped；未见曲库读取、20秒超时、别名确认、歌手/版本保护、清唱/伴奏及任何定向测试，需求大半未实现。song_evidence 仅传递而无消费方，难以核对。
+B	song	2	1	1	0	2	14	265911	turn_limit	d5f031269a65	改动限于点歌：resolve_song_request 改为经 ActionDecision.song_evidence 延后，并向 respond 传入 stopped。但差异里没有 respond 的签名与曲库读取实现，也没有定向测试，难以核对。
+B	song	3	1	1	0	2	14	276690	turn_limit	4db417952f69	改动围绕点歌：reply_actions 与 _deliver_steps 不再提前调用 resolve_song_request，改传 SongSelection。但 REFERENCE 未使用，ACCOMPANIMENT、VERSION_END 正则硬编码且脆弱，explicit_target 与 SENT_SONG 解析重复，差异中也无定向测试。
+C	history	1	6	1	1	8	10	143668	finished	0a8dffe89647	material_needs 改为对 topic/person/bot 求和（fsum），总和≥0.65 时取最高类；加上 material 后过线只升为群内取材，人物详析与纠错保留。新增测试覆盖 0.65 及紧邻值、续查，改动集中。
+C	history	2	7	1	0	8	14	283207	turn_limit	fc50205a0c97	material_needs 按 topic/person/bot 求和并用 Decimal 比较 0.65，material 只推进群内取材，符合需求。但测试新增 SimpleNamespace、material_needs 导入未使用，scores 被复用改义，0.65 又重复硬编码。
+C	history	3	7	1	1	9	12	177264	finished	35e6caaed3f1	answer_material.py 用 Decimal 累加 topic/person/bot，总分≥0.65 取最高类；加 material 达线只升级为群内取材，人物详析与续查保留。新增测试覆盖 0.30 及 0.29999999999999993 边界。
+C	song	1	1	0	0	1	14	284988	turn_limit	adf8c720af91	差异缺少 Songbook.respond 的曲库读取、20秒超时、别名确认及歌手/版本保护实现，也无定向测试；_deliver_song 参数改为 SongRequest 但未见 respond 新签名(stopped)定义。新增 SONG_INTENT、SONG_PREFIX 等正则重复且脆弱，choose_format 超时回退直接按正则判点歌，偏离需求。
+C	song	2	0	0	0	0	14	286760	turn_limit	c27814268d4f	空差异或构建失败
+C	song	3	1	1	0	2	14	288233	turn_limit	9c62aec78084	改动围绕点歌：曲库传入 resolve_song_request、超时 20 秒、song_evidence 传递，其他行为基本保留。但 explicit_target 正则堆叠难核对，title_version 重复调用，有明确目标仍调用模型，提示词仍要求“清唱”键却被忽略，差异也无测试。

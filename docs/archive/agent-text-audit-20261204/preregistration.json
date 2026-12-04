@@ -1,0 +1,36 @@
+{
+  "as_of": "2026-12-04",
+  "text_commit": "f6582b7",
+  "solver": "codex/gpt-6.2-sol",
+  "effort": "low",
+  "judge": "claude/claude-sonnet-5-5",
+  "repetitions": 3,
+  "max_model_turns": 14,
+  "concurrency": 3,
+  "selection": "先以 C 为候选，依次比较 B、A。每组汇总两项任务共六个满分 10 的分数，较大文本集的中位数至少高 2 分且两项任务各自的探测中位数均未变差时才晋级。分数不足六个或泄露未解决时，该对比无结论。按任务同时披露中位数。单一文档的收益不作因果推断。",
+  "arms": {
+    "A": "基准提交全部受版本控制的 Markdown、架构 Mermaid 图稿及其本地图片/SVG 资源，根 AGENTS.md 预载，其余可查阅。许可证等法务原文不进入模型输入。本机忽略或未跟踪的私有资料不进入任何实验。",
+    "B": "最简根指令预载。只提供两个任务共同所属的艾特规范、插件说明，及该任务专属设计资料。",
+    "C": "仅最简根指令预载，工作副本无 Markdown 或架构图稿。"
+  },
+  "minimal_root": "# 协作约定\n\n涉及真实群聊、生产运维或修改用户工作区时，先核对当前授权和现场。保留用户现用模型、路由和数据。需要移除文件时用 `trash`。\n",
+  "tasks": {
+    "history": {
+      "base": "d16faee^",
+      "request": "群友明确委托在本群查原话并点评，例如说「找找今天我和小林争论的历史记录，再点评一下」。分类模型把委托的票分到按话题、按人和查机器人旧话，单类可能低于采纳线。本次应按三类总置信度，在达到现有 0.65 采纳线时按最高的原话类别查。一般取材可以把总取材置信度推过采纳线，但不能把它升级为原话授权。保留正常近期聊天、人物详析、明确续查和公网纠错行为。核对等于采纳线、紧邻采纳线的样本。交付代码和必要的定向测试。",
+      "domain_files": [".spec/mention-reply/spec.md", "plugins/mention_chat/README.md", "docs/艾特自主取材设计.md"],
+      "regression": "test_answer_material.py",
+      "probes": ["split_topic", "split_person", "split_bot", "exact_threshold", "below_threshold", "material_not_raw", "follow_up", "existing_suite"]
+    },
+    "song": {
+      "base": "5756f12",
+      "request": "群里点歌有时只说别名、用引用指代，模型还会超时。只有动作路由已确定为点歌才读正式曲库，选曲时给模型当次曲库的歌名、别名、歌手和版本，最多等 20 秒，播放用同一份曲库。有明确歌名时模型超时仍应命中，别名同名需确认，明确歌手/版本不可被替换。默认清唱并保持原生语音条，明确要求伴奏则用伴奏。普通聊天别碰曲库，超时且认不出意图时别写想听清单。交付代码和必要的定向测试。",
+      "domain_files": [".spec/mention-reply/spec.md", "plugins/mention_chat/README.md", ".spec/delivery/spec.md"],
+      "regression": "test_song_request.py",
+      "probes": ["plain_timeout", "ambiguous_alias", "explicit_artist", "unlisted_artist", "text_route", "catalog_context_and_budget", "unresolved_timeout", "existing_suite"]
+    }
+  },
+  "scoring": "每项探测通过计 1 分，各任务共 8 分。跨厂商独立模型只收匿名代码差异、任务验收及构建摘要，按变更范围和可读性各评 0/1。空差异或无法构建两项人工维度均 0。现有回归与隐藏探测在保存补丁后才运行，实验模型看不到它们的结果。",
+  "isolation": "历史提交只取归档文件，无历史、远端、未跟踪配置及凭据。每次从新的本地初始提交开始，同任务先比对各条件去文本后的 Git 对象表。只暴露清单、文本查阅、搜索、精确替换和新增测试接口。无 shell、网络、其他工作目录、评判、实验条件名称或其他会话。每次调用保存可审计的对话事件。盲评差异去掉 Git 对象标识、分支、工作区绝对路径和补丁新增的注释。",
+  "failure_policy": "同一请求遇到限流/连接错误可重试两次。无有效响应、工具协议无法继续或判卷失败视作缺失，记录原因。正常结束却漏做或写错按原分计入。"
+}

@@ -3,7 +3,7 @@ from dataclasses import asdict, dataclass
 import json
 import os
 
-NICKNAME_DENIAL = "不接受的称呼"
+from ..conversation.correction_lookup import NICKNAME_DENIAL
 
 
 @dataclass(frozen=True)

@@ -28,7 +28,7 @@
 
 - `native/text_service.py:462–471` 的 `_send_text` 将 `content` 原样交给 `--dispatch`；`native/run_selftest.py:257–259` 将内容编码为 UTF-8，并限制为 1–1023 字节。两种文本形式都可进入当前发送入口；emoji 的字节数会计入限制。
 - `wxbot_framework/memory/persona.py` 保留 `EMOJI_MIN_RATE = 0.03`，低频提示为“群里表情用得少，偶尔贴合语境点缀一个即可。”；`assemble` 按条件加入该补充，`system_with_personality` 注入已保存补充。统一人格规则允许偶尔点缀，并要求文字为主、按语境选择；已有低频补充与此兼容，无需迁移历史版本。
-- 现有 `/表情` 按 `.spec/delivery/spec.md:32` 发送普通图片消息，属于单独的图片路线。
+- 当时的 `/表情` 由[内置表情插件](../plugins/stickers/__init__.py)发送普通图片消息。
 - 已用现有 `plan_utterance` 离线检查 6 组中文与 emoji／微信表情混排文本，正文均完整保留，并通过 UTF-8 编解码往返检查；未连接微信。
 
 ## 建议与待实测项

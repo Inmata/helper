@@ -112,10 +112,9 @@ quit
 | `wxbot_framework/` | 框架：`app` 应用层、`conversation` 会话、`memory` 记忆、`messaging` 消息、`plugin_engine` 插件引擎、`storage` 存储、`integrations` 适配 |
 | `plugins/` | 各功能插件、共享只读契约（`_shared`）和开发模板（`_template`） |
 | `native/` | 原生桥接源码、两个必要 DLL、版本指纹和 MinHook |
-| `tests/` | 本地测试 |
+| `tests/` | 离线测试，包含[架构边界检查](tests/test_architecture.py) |
 | `tools/` | 本地配置、迁移、评测、发布检查与后台运维 |
-| `docs/` | 计划、评测与架构图源（`docs/diagrams/`，图表同步到各功能规范） |
-| `.spec/` | 架构与功能行为规范，每项一个 `.spec/<id>/spec.md` |
+| `docs/` | 设计记录、计划和评测 |
 
-目录职责、依赖方向与扩展落点见[架构规范](.spec/architecture/spec.md)。
+提交和拉取请求会运行[离线 CI](.github/workflows/offline-tests.yml)。本地可以运行 `python -B -m unittest discover -s tests`。
 

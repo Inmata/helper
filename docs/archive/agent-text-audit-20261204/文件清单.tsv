@@ -1,0 +1,63 @@
+﻿路径	范围	基线 Git 字节	工作区字节	分析用字节
+.spec/announcements/spec.md	版本化智能体规范	2832	2871	2832
+.spec/architecture/spec.md	版本化智能体规范	13502	13643	13502
+.spec/delivery/spec.md	版本化智能体规范	3645	3697	3645
+.spec/idiom-chain/spec.md	版本化智能体规范	2525	2525	2525
+.spec/learning/spec.md	版本化智能体规范	2096	2130	2096
+.spec/lifecycle/spec.md	版本化智能体规范	4720	4779	4720
+.spec/mention-reply/spec.md	版本化智能体规范	71598	72058	71598
+.spec/messages/spec.md	版本化智能体规范	10861	11015	10861
+.spec/proactive-chat/spec.md	版本化智能体规范	10369	10438	10369
+.spec/profiles/spec.md	版本化智能体规范	3542	3585	3542
+AGENTS.md	版本化智能体规范	2551	2578	2551
+README.md	用户手册	8031	8152	8031
+THIRD_PARTY_NOTICES.md	许可	3066	3091	3066
+docs/2026-11-17-生图功能外部调研.md	设计、调研或实测资料	8782	8782	8782
+docs/RAG接入计划.md	设计、调研或实测资料	20010	20216	20010
+docs/WORKFLOW-ALIGNMENT.md	版本化智能体规范	11626	11755	11626
+docs/archive/Jev中文相关性评测.md	历史档案	13875	14040	13875
+docs/archive/艾特回复质量改进计划.md	历史档案	16123	16269	16123
+docs/archive/艾特回复质量评测记录.md	历史档案	6630	6708	6630
+docs/archive/艾特演示与排程模型复验.md	历史档案	3967	3967	3967
+docs/diagrams/layers.mmd	版本化流程图源码	1088	1111	1088
+docs/diagrams/mention-reply-flow.mmd	版本化流程图源码	8715	8835	8715
+docs/diagrams/message-flow.mmd	版本化流程图源码	1787	1829	1787
+docs/diagrams/shutdown-threads.mmd	版本化流程图源码	680	690	680
+docs/emoji支持调研.md	设计、调研或实测资料	4537	4537	4537
+docs/俏皮人格验收.md	设计、调研或实测资料	4849	4849	4849
+docs/冷处理命令设计.md	设计、调研或实测资料	1786	1786	1786
+docs/微信语音发送调研.md	设计、调研或实测资料	5631	5631	5631
+docs/拟人化计划.md	设计、调研或实测资料	16004	16172	16004
+docs/生图功能调研与设计.md	设计、调研或实测资料	14889	14889	14889
+docs/生图选材与接单流程设计.md	设计、调研或实测资料	7789	7843	7789
+docs/群聊回复改进实测-20261117.md	设计、调研或实测资料	3776	3776	3776
+docs/群聊回复改进设计-20261117.md	设计、调研或实测资料	30124	30412	30124
+docs/群聊回复改进调研-20261117.md	设计、调研或实测资料	29296	29523	29296
+docs/群聊审计修复计划.md	设计、调研或实测资料	19486	19689	19486
+docs/群聊接话设计.md	设计、调研或实测资料	5492	5492	5492
+docs/群聊纠错与发送设计-20261120.md	设计、调研或实测资料	10789	10789	10789
+docs/艾特回复质量待办.md	设计、调研或实测资料	1292	1316	1292
+docs/艾特自主取材设计.md	设计、调研或实测资料	13922	13999	13922
+native/README.md	插件手册	3936	3976	3936
+plugins/chat_summary/README.md	插件手册	1157	1161	1157
+plugins/idiom_chain/README.md	插件手册	5753	5793	5753
+plugins/idiom_chain/data/README.md	插件手册	1603	1626	1603
+plugins/member_identity/README.md	插件手册	1413	1419	1413
+plugins/mention_chat/README.md	插件手册	5814	5851	5814
+plugins/personality/README.md	插件手册	1340	1356	1340
+使用手册.md	用户手册	97760	98914	97760
+docs/星瞳歌声模型使用研究.md	未跟踪设计资料		10919	10919
+docs/星瞳点歌候选清单.md	未跟踪设计资料		5007	5007
+docs/机器人原生表情包调研与设计.md	未跟踪设计资料		12181	12181
+docs/机器人情绪表达调研.md	未跟踪设计资料		25484	25484
+docs/系统架构图册-20261120.md	未跟踪设计资料		49530	49530
+docs/群聊情绪状态设计-20261120.md	未跟踪设计资料		17815	17815
+docs/记忆与会话编排架构评审-20261120.md	未跟踪设计资料		14954	14954
+.workflow/knowledge/K-helper-live-test-announce-sleep5.md	本机工作流知识		3360	3360
+.workflow/knowledge/K-helper-pref-workflow-spec-no-guide.md	本机工作流知识		2636	2636
+.workflow/knowledge/K-kc-codeg-bg-killed.md	本机工作流知识		3185	3185
+.workflow/knowledge/K-mention-dedupe-queue-clock-20261026.md	本机工作流知识		3440	3440
+.workflow/knowledge/K-obs-helper-delegate-hard-tasks.md	本机工作流知识		2814	2814
+.workflow/knowledge/K-obs-helper-magpie-cold-timeout.md	本机工作流知识		3072	3072
+.workflow/knowledge/K-obs-helper-no-links-in-replies.md	本机工作流知识		3051	3051
+.workflow/knowledge/K-obs-helper-wait-in-turn.md	本机工作流知识		2745	2745

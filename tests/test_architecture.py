@@ -25,17 +25,12 @@ PLUGINS = ROOT / "plugins"
 
 # 底层包与根级纯模块都不得反向依赖 app。
 LOWER_PACKAGES = ("conversation", "memory", "storage", "messaging", "plugin_engine", "integrations")
-PLAIN_MODULES = ("config", "feature_config", "commands", "authorization", "timeutil", "locking",
-                 "account", "contacts", "lore", "sdk", "__init__")
-# 这些插件名只应出现在插件目录、清单与配置里。
+# 非通用词进入装配层或引擎，通常意味着以具体插件名分支。
 CONCRETE_PLUGINS = ("idiom_chain", "chat_summary", "mention_chat", "chat_records", "member_identity")
 
 
 def module_package(path, root=ROOT):
-    parts = list(path.relative_to(root).with_suffix("").parts)
-    if parts[-1] == "__init__":
-        parts.pop()
-    return parts
+    return list(path.relative_to(root).parts[:-1])
 
 
 def imported_targets(path):
@@ -49,28 +44,41 @@ def imported_targets(path):
             module = node.module or ""
             if node.level:
                 base = package[:len(package) - (node.level - 1)]
-                targets.append(".".join(base + ([module] if module else [])))
-            else:
-                targets.append(module)
+                module = ".".join(base + ([module] if module else []))
+            targets.append(module)
+            targets.extend(f"{module}.{alias.name}" for alias in node.names)
     return targets
+
+
+def imports_package(target, package):
+    return target == package or target.startswith(f"{package}.")
 
 
 class DependencyTests(unittest.TestCase):
     def test_lower_layers_do_not_import_app(self):
         offenders = []
         paths = [path for name in LOWER_PACKAGES for path in (FRAMEWORK / name).rglob("*.py")]
-        paths += [FRAMEWORK / f"{name}.py" for name in PLAIN_MODULES]
+        paths += list(FRAMEWORK.glob("*.py"))
         for path in paths:
             for target in imported_targets(path):
-                if target.startswith("wxbot_framework.app"):
+                if imports_package(target, "wxbot_framework.app"):
                     offenders.append(f"{path.relative_to(ROOT)} -> {target}")
         self.assertEqual(offenders, [])
 
-    def test_plugin_engine_does_not_import_or_name_concrete_plugins(self):
+    def test_conversation_does_not_import_memory(self):
+        offenders = [f"{path.relative_to(ROOT)} -> {target}"
+                     for path in (FRAMEWORK / "conversation").rglob("*.py")
+                     for target in imported_targets(path)
+                     if imports_package(target, "wxbot_framework.memory")]
+        self.assertEqual(offenders, [])
+
+    def test_app_and_engine_do_not_import_or_name_concrete_plugins(self):
         offenders = []
-        for path in (FRAMEWORK / "plugin_engine").rglob("*.py"):
+        paths = [ROOT / "main.py", *(FRAMEWORK / "app").rglob("*.py"),
+                 *(FRAMEWORK / "plugin_engine").rglob("*.py")]
+        for path in paths:
             for target in imported_targets(path):
-                if target.startswith("plugins"):
+                if imports_package(target, "plugins"):
                     offenders.append(f"{path.relative_to(ROOT)} -> {target}")
             text = path.read_text(encoding="utf-8-sig")
             for name in CONCRETE_PLUGINS:
@@ -78,14 +86,22 @@ class DependencyTests(unittest.TestCase):
                     offenders.append(f"{path.relative_to(ROOT)} 提到插件名 {name}")
         self.assertEqual(offenders, [])
 
-    def test_entry_and_app_do_not_name_concrete_plugins(self):
+    def test_database_connections_belong_to_storage(self):
         offenders = []
-        paths = [ROOT / "main.py"] + list((FRAMEWORK / "app").rglob("*.py"))
+        paths = [ROOT / "main.py", *FRAMEWORK.rglob("*.py"), *PLUGINS.rglob("*.py")]
         for path in paths:
-            text = path.read_text(encoding="utf-8-sig")
-            for name in CONCRETE_PLUGINS:
-                if name in text:
-                    offenders.append(f"{path.relative_to(ROOT)} 提到插件名 {name}")
+            if path.is_relative_to(FRAMEWORK / "storage"):
+                continue
+            nodes = list(ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"))))
+            connections = {alias.asname or alias.name for node in nodes
+                           if isinstance(node, ast.ImportFrom) and node.module == "sqlite3" and not node.level
+                           for alias in node.names if alias.name == "connect"}
+            modules = {alias.asname or alias.name for node in nodes if isinstance(node, ast.Import)
+                       for alias in node.names if alias.name == "sqlite3"}
+            connections.update(f"{name}.connect" for name in modules)
+            for node in nodes:
+                if isinstance(node, ast.Call) and ast.unparse(node.func) in connections:
+                    offenders.append(f"{path.relative_to(ROOT)}:{node.lineno}")
         self.assertEqual(offenders, [])
 
     def test_plugins_depend_only_on_sdk_and_shared_contracts(self):
@@ -93,7 +109,7 @@ class DependencyTests(unittest.TestCase):
         for path in PLUGINS.rglob("*.py"):
             owner = path.relative_to(PLUGINS).parts[0]
             for target in imported_targets(path):
-                if target.startswith("wxbot_framework.app"):
+                if imports_package(target, "wxbot_framework.app"):
                     offenders.append(f"{path.relative_to(ROOT)} -> {target}")
                 if target.startswith("plugins."):
                     sibling = target.split(".")[1]

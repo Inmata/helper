@@ -7,6 +7,8 @@ import unicodedata
 from ..integrations.jev import JevError
 from .reply_review import _speech_terms
 
+NICKNAME_DENIAL = "不接受的称呼"
+
 
 def normalize(text):
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())

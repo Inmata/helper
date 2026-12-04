@@ -6,10 +6,9 @@ import re
 from ..integrations.jev import JevError
 from ..integrations.llm import LLMContentBlocked, LLMError
 from ..integrations.magpie_tools import MagpieToolsError
-from ..memory.corrections import NICKNAME_DENIAL
 from ..messaging.mentions import strip_at_labels
 from .members import MemberError, name_key
-from .correction_lookup import named, normalize
+from .correction_lookup import NICKNAME_DENIAL, named, normalize
 from .mention_tools import _within
 
 

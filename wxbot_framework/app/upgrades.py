@@ -8,7 +8,7 @@ from pathlib import Path
 
 from ..storage.database import backup_database
 from ..memory.knowledge import KINDS, sanitized
-from ..memory.corrections import NICKNAME_DENIAL
+from ..conversation.correction_lookup import NICKNAME_DENIAL
 from ..conversation.members import MemberError, name_key, parse_aliases
 
 logger = logging.getLogger("Upgrade")

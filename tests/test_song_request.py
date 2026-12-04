@@ -171,7 +171,7 @@ class SongTests(unittest.TestCase):
         self.post("/想听清单", sender="wxid_admin")
         self.assertEqual(self.backend.texts[-1], "待补录的歌\n甲的《遇见》（录音室版）\n乙的《遇见》")
 
-    def test_direct_nickname_with_another_members_quote(self):
+    def test_quoted_song_selection_and_playback_share_the_catalog_snapshot(self):
         self.set_route([0.99, 0.01, 0.01])
         class Model:
             def complete_json(inner, system, user, **options):
@@ -179,12 +179,14 @@ class SongTests(unittest.TestCase):
                 task = json.loads(user)
                 self.assertEqual(task["引用"], "我最近喜欢《雨爱》")
                 self.assertEqual(task["正式曲库"], [{"歌名": "雨爱", "别名": [], "歌手": "杨丞琳", "版本": ""}])
+                self.write_songs(["遇见"])
                 return {"歌名": "雨爱", "歌手": "", "版本": ""}
         self.ctx._llm = Model()
         with patch("plugins.mention_chat.song_request._within", wraps=_within) as timed:
             self.post("A姐，唱这首", data={"quote": {"fromusr": "wxid_other", "text": "我最近喜欢《雨爱》"}})
         self.assertEqual(timed.call_args.args[1], 20)
-        self.assertEqual(len(self.backend.voices), 1)
+        self.assertEqual([prepare_voice(clip)[1] for _, clip in self.backend.voices], [500])
+        self.assertEqual(self.backend.texts, [])
 
     def test_catalog_and_clip_failure_are_not_wishes(self):
         self.set_route([0.99, 0.01, 0.01])

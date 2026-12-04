@@ -147,6 +147,9 @@ def material_needs(judge, question, snapshot, quote, previous):
 
 
 
+_DIGITS_ONLY = re.compile(r"(?:只答|只回答|只给|直接告诉我)(?:阿拉伯)?数字[。！.!？?\s]*$")
+
+
 @dataclass(frozen=True)
 class AnswerMaterial:
     local: tuple
@@ -157,8 +160,7 @@ class AnswerMaterial:
     completed_count: tuple[int, str] | None = None
 
     def requested_number(self, question):
-        if self.completed_count is None or not re.search(
-                r"(?:只答|只回答|只给|直接告诉我)(?:阿拉伯)?数字[。！.!？?\s]*$", question):
+        if self.completed_count is None or not _DIGITS_ONLY.search(question):
             return None
         value, source = self.completed_count
         return str(value), [(str(value), [source])]
@@ -212,6 +214,7 @@ def interpret_scope(model, question, evidence, quote=None, previous=None, *, rou
             "本轮取材意图": route, "提问前的群聊（仅用于理解指代）": recent_dialogue(evidence.snapshot),
             "同一人的上轮": previous.question if previous else None, "上轮取材范围": prior}
     system = SCOPE_PROMPT
+    digits_only = _DIGITS_ONLY.search(question) is not None
     if evidence.history_request:
         task["本轮已明确要求查询的原文"] = {"topic": "全群话题", "bot": "机器人原话", "person": "指定群友原话"}[evidence.history_request]
         system += ("\n已确认要查聊天原话，解释查询条件及最终交付，来源含原话。只在用户明确限定时收窄日期或发言范围。"
@@ -221,10 +224,11 @@ def interpret_scope(model, question, evidence, quote=None, previous=None, *, rou
                    "若是单一原话查找或字面计数，且首查无需先看资料概况，另给"
                    "“首查”:{“工具”:“search_messages 或 history_stats”,“关键词”:“要匹配的一个简短原词”}。"
                    "查某件事用 search_messages；数含某个词的全部消息用 history_stats。"
-                   "人物和时段由前述范围限定。多目标、比较、指代不清、没有合适原词或需要先看资料概况时省略首查。"
-                   "\n若用户要的唯一结果是一个消息总数，首查 history_stats 一旦查全即可交付，"
-                   "另给布尔字段“首查总数即可交付”true。有多个目标、排名、比较、按日分布、"
-                   "需要举例解释、人物或限定条件不清时省略这个字段。")
+                   "人物和时段由前述范围限定。多目标、比较、指代不清、没有合适原词或需要先看资料概况时省略首查。")
+        if digits_only:
+            system += ("\n只要求一个消息总数且人物、时段、关键词都确定时，首查使用 history_stats，"
+                       "并给布尔字段“首查总数即可交付”true。即使限定的是可能没有发言的日期，也用这个工具查全。"
+                       "有多个目标、排名、对比、要求原话或仍需澄清范围时省略这个字段。")
     raw = model.complete_json(system, json.dumps(task, ensure_ascii=False), repair=False)
     if not isinstance(raw, dict):
         raise LLMFormatError("取材范围格式无效")
@@ -285,7 +289,8 @@ def interpret_scope(model, question, evidence, quote=None, previous=None, *, rou
         name, word = first.get("工具"), first.get("关键词")
         if name in ("search_messages", "history_stats") and isinstance(word, str) and 0 < len(word.strip()) <= 80:
             evidence.first_history_call = {"名称": name, "参数": {"keywords": [word.strip()]}}
-            evidence.finish_on_first_total = name == "history_stats" and raw.get("首查总数即可交付") is True
+            evidence.finish_on_first_total = (digits_only and name == "history_stats"
+                                              and raw.get("首查总数即可交付") is True)
     return people, sources, bounds, str(raw.get("目标") or question)[:800], form if form in ("人物详析", "简答") else "常规"
 
 

@@ -6,6 +6,7 @@ import json
 import re
 from datetime import timedelta, timezone
 from pathlib import Path
+from string import whitespace
 
 from ..authorization import editor_label
 from ..commands import effective_text
@@ -553,41 +554,47 @@ class KnowledgeStore(KnowledgeAdminMixin):
              entity["epoch"], status))
         item_id = db.execute("SELECT id FROM knowledge_items WHERE account=? AND room=? AND entity_id=? AND epoch=? AND slot=?",
                              (self.account, room, entity_id, entity["epoch"], slot)).fetchone()[0]
-        added_message = False
+        added_messages = set()
         for source in sources:
-            added_message = db.execute("INSERT OR IGNORE INTO knowledge_sources VALUES(?,?,?,?,?)",
-                                       (item_id, "message:" + str(source["id"]), source["id"], source["sender_id"],
-                                        source["received_at"])).rowcount > 0 or added_message
+            inserted = db.execute("INSERT OR IGNORE INTO knowledge_sources VALUES(?,?,?,?,?)",
+                                  (item_id, "message:" + str(source["id"]), source["id"], source["sender_id"],
+                                   source["received_at"]))
+            if inserted.rowcount:
+                added_messages.add(source["id"])
         if origin:
             db.execute("INSERT OR IGNORE INTO knowledge_sources VALUES(?,?,NULL,NULL,?)", (item_id, origin, now))
-        if entity["entity_key"].startswith("group:"):
-            if added_message:
-                # 新证据就是一次“活动”：刷新归档计时，并让已归档候选重新参与晋升。
-                db.execute("""UPDATE knowledge_items SET updated_at=?,revision=revision+1,
-                    status=CASE WHEN status='archived' THEN 'candidate' ELSE status END
-                    WHERE id=? AND status IN ('candidate','archived')""", (now, item_id))
-            self._refresh_group_item(db, item_id)
+        if added_messages and entity["entity_key"].startswith("group:"):
+            self._refresh_group_item(db, item_id, added_messages, now)
         return item_id
 
-    def _refresh_group_item(self, db, item_id):
+    def _refresh_group_item(self, db, item_id, added_messages, now):
         """群级自动记忆只有攒够跨成员证据才对外可见，否则留在候选中。"""
-        row = db.execute("SELECT manual,status FROM knowledge_items WHERE id=?", (item_id,)).fetchone()
-        if row is None or row["status"] != "candidate":
+        row = db.execute("SELECT status FROM knowledge_items WHERE id=?", (item_id,)).fetchone()
+        if row is None or row["status"] not in ("candidate", "archived"):
             return
-        messages, speakers = self.group_evidence(db, item_id)
-        if messages >= GROUP_EVIDENCE_MESSAGES and speakers >= GROUP_EVIDENCE_SPEAKERS:
+        evidence = self.group_evidence(db, item_id)
+        if added_messages.intersection(evidence):
+            db.execute("""UPDATE knowledge_items SET updated_at=?,revision=revision+1,status='candidate'
+                WHERE id=?""", (now, item_id))
+        elif row["status"] == "archived":
+            return
+        if len(evidence) >= GROUP_EVIDENCE_MESSAGES and len(set(evidence.values())) >= GROUP_EVIDENCE_SPEAKERS:
             db.execute("UPDATE knowledge_items SET status='active' WHERE id=?", (item_id,))
 
     @staticmethod
     def group_evidence(db, item_id):
-        """去重原始消息数与参与成员数；机器人回复与同一句复读都不计入。"""
-        rows = db.execute("""SELECT message_id,speaker_id FROM knowledge_sources
-            WHERE item_id=? AND message_id IS NOT NULL""", (item_id,)).fetchall()
-        messages, speakers = set(), set()
-        for row in rows:
-            messages.add(row["message_id"])
-            speakers.add(row["speaker_id"])
-        return len(messages), len(speakers)
+        """根据群聊原文排除复读，即使模型漏引首发消息。"""
+        rows = db.execute("""SELECT m.id,m.text,m.sender_id FROM knowledge_sources s
+            JOIN knowledge_items i ON i.id=s.item_id
+            JOIN messages m ON m.id=s.message_id AND m.account=i.account AND m.room=i.room
+            WHERE s.item_id=:item AND m.bot_generated=0 AND m.context_kind<>'forwarded'
+            AND NOT EXISTS (
+                SELECT 1 FROM messages earlier
+                WHERE earlier.account=m.account AND earlier.room=m.room AND earlier.id<m.id
+                AND earlier.bot_generated=0 AND earlier.context_kind<>'forwarded'
+                AND trim(earlier.text,:padding)=trim(m.text,:padding)
+            )""", {"item": item_id, "padding": whitespace + "\u3000"})
+        return {row["id"]: row["sender_id"] for row in rows if effective_text(row["text"])}
 
     def archive_stale_candidates(self, room, *, days=CANDIDATE_IDLE_DAYS):
         """候选公共记忆长期没有新增有效证据后归档，内容和来源保留。"""

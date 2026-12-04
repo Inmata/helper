@@ -323,6 +323,94 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(len(kb.search(ROOM, "摸鱼")), 1)
         self.assertEqual(kb.admin_item(ROOM, item)["status"], "active")
 
+    def test_repeating_same_group_message_does_not_promote_public_memory(self):
+        self.check_public_memory_evidence(
+            [("今天一起去公园", CAT), ("今天一起去公园", OTHER), ("今天一起去公园", CAT)],
+            [("公园门口有停车位", OTHER), ("下午走湖边的步道", CAT)],
+        )
+
+    def test_repetition_does_not_supply_second_group_speaker(self):
+        self.check_public_memory_evidence(
+            [("今天一起去公园", CAT), ("公园门口有停车位", CAT), ("下午走湖边的步道", CAT),
+             (" 今天一起去公园 ", OTHER)],
+            [("记得从公园西门集合", OTHER)],
+        )
+
+    def test_repetition_is_not_evidence_when_the_model_skips_the_first_original(self):
+        self.check_public_memory_evidence(
+            [("今天一起去公园", CAT), ("公园门口有停车位", CAT), ("下午走湖边的步道", CAT),
+             ("今天一起去公园", OTHER)],
+            [("记得从公园西门集合", OTHER)],
+            uncited_sequences=(1,),
+        )
+
+    def check_public_memory_evidence(self, initial, independent, *, uncited_sequences=()):
+        topic = "群内公园话题"
+        uncited_ids = set()
+
+        def extract(_system, user, **_options):
+            refs = [row["id"] for row in json.loads(user)["messages"] if row["id"] not in uncited_ids]
+            return {"entities": [], "memories": [{
+                "subject_type": "group", "subject": "本群", "key": topic, "kind": "群内玩笑",
+                "content": topic, "tags": [], "message_ids": refs,
+            }] if refs else []}
+
+        def state(kb):
+            item_id = kb.connection().execute("SELECT id FROM knowledge_items").fetchone()[0]
+            item = kb.admin_item(ROOM, item_id)
+            return item["status"], item["revision"], len(kb.item_sources(item["id"])), bool(kb.search(ROOM, topic))
+
+        kb = self.kb()
+        worker = MemoryWorker(kb, Mock(complete_json=extract))
+        for sequence, (text, sender) in enumerate(initial, 1):
+            message = self.record(text, sender=sender, sequence=sequence)
+            if sequence in uncited_sequences:
+                uncited_ids.add(self.store.message_id(message))
+            batch = kb.batch(ROOM)
+            worker.process(ROOM, batch)
+        before = state(kb)
+        worker.process(ROOM, batch)
+        retried = state(kb)
+        cursor = kb.cursor(ROOM)
+        self.store.close()
+        self.store = self.new_store()
+        kb = self.kb()
+        reopened = state(kb)
+        self.assertEqual((kb.cursor(ROOM), kb.batch(ROOM)), (cursor, []))
+
+        worker = MemoryWorker(kb, Mock(complete_json=extract))
+        for sequence, (text, sender) in enumerate(independent, len(initial) + 1):
+            self.record(text, sender=sender, sequence=sequence)
+        batch = kb.batch(ROOM)
+        worker.process(ROOM, batch)
+        promoted = state(kb)
+        worker.process(ROOM, batch)
+        self.store.close()
+        self.store = self.new_store()
+        self.assertEqual(state(self.kb()), promoted)
+        self.assertEqual((promoted[0], promoted[3]), ("active", True))
+        source_count = len(initial) - len(uncited_sequences)
+        self.assertEqual(promoted[2], source_count + len(independent))
+        self.assertEqual(retried, before)
+        self.assertEqual(reopened, before)
+        self.assertEqual((before[0], before[2], before[3]), ("candidate", source_count, False))
+
+    def test_group_repetition_does_not_refresh_or_revive_a_candidate(self):
+        kb = self.kb()
+        group = kb.group_entity(ROOM)
+        text = "今天一起去公园"
+        start = self.now
+        for day, sender, state in ((0, CAT, "candidate"), (29, OTHER, "candidate"), (31, OTHER, "archived")):
+            with self.subTest(day=day, sender=sender, state=state):
+                self.now = start + timedelta(days=day)
+                kb.archive_stale_candidates(ROOM)
+                message = self.record(text, sender=sender, sequence=day + 1)
+                with kb.lock, kb.connection():
+                    item_id = kb.put(ROOM, group["id"], "公园", "群内玩笑", text,
+                                     sources=[{"id": self.store.message_id(message), "sender_id": sender,
+                                               "received_at": kb.now()}])
+                self.assertEqual(kb.admin_item(ROOM, item_id)["status"], state)
+
     def test_stale_group_candidates_are_archived_but_kept(self):
         kb = self.kb()
         group = kb.group_entity(ROOM)

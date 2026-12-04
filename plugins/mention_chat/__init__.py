@@ -1294,7 +1294,9 @@ class Plugin:
                     "用对方刚说的具体内容解释理由。只评价这件事，别用‘我不了解他’代替看法。"
                     "用户已经点名、但眼前没有这个人的言行时，直接问想点评哪件事，还是想结合以往记录整体评价。"
                     "本轮没有查档或查历史，不声称此人没有记录、没有绑定或不在群里。只有分不清指谁时才问名字。")))
-            if inventory or personal or investigation and investigation.coverage or (recent_only and not fresh and not missing_quote and not quoted_image):
+            source_ready = routing and routing.source_ready and not intents.intersection({"correction", "photo_inventory"})
+            if (inventory or personal or investigation and investigation.coverage
+                    or (recent_only or source_ready) and not (fresh or missing_quote or quoted_image)):
                 outcome = ToolOutcome()
             elif fresh and investigation is not None:
                 outcome = ToolOutcome(results=[ToolResult("search", True, text=item["内容"])

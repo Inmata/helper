@@ -73,6 +73,7 @@ class MaterialIntent:
     correcting_public: bool = False
     history: str = ""
     previous_quote: dict | None = None
+    source_ready: bool = False
 
 
 def material_needs(judge, question, snapshot, quote, previous):
@@ -115,9 +116,9 @@ def material_needs(judge, question, snapshot, quote, previous):
     confirmed_continuation = continuing_history and choices["continue_history"]["yes"] >= 0.65
     if not confirmed_continuation:
         if previous_quote and prior_quote > given and given + prior_quote >= 0.85:
-            return MaterialIntent(route="按需", previous_quote=previous_quote)
+            return MaterialIntent(route="按需", previous_quote=previous_quote, source_ready=True)
         if given >= 0.85:
-            return MaterialIntent(route="按需")
+            return MaterialIntent(route="按需", source_ready=True)
     scores = choices["scope"]
     best = max(scores, key=scores.get)
     route = {"recent": "近期点评", "profile": "人物详析", "fact": "定向查找", "research": "群内取材", "other": "按需"}[best]

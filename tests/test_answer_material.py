@@ -983,7 +983,7 @@ class ChatEvidenceTests(unittest.TestCase):
         }
         judge.choices.return_value = dict(base, available_source={"given": .95, "lookup": .04, "other": .01})
         intent = material_needs(judge, "我们改到东门集合。现在去哪个门？", snapshot, None, None)
-        self.assertEqual(intent, MaterialIntent(route="按需"))
+        self.assertEqual(intent, MaterialIntent(route="按需", source_ready=True))
         judge.choices.return_value = dict(base, available_source={"given": .05, "lookup": .94, "other": .01})
         intent = material_needs(judge, "我记得是东门，再去群记录和官网核实。", snapshot, None, None)
         self.assertEqual((intent.history, intent.public), ("topic", True))

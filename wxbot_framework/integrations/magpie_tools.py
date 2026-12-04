@@ -19,6 +19,7 @@ URL 或 data URL；路径可再用 ``image_roots`` 限定在信任目录内。�
 from __future__ import annotations
 
 import codecs
+import hashlib
 import json
 import math
 import re
@@ -471,6 +472,11 @@ class MagpieTools:
         if resolved.stat().st_size > self.max_image_bytes:
             raise ValueError(f"图片超过 {self.max_image_bytes} 字节上限")
         return str(resolved)
+
+    def image_content_digest(self, image):
+        """无微信 MD5 时，只读取符合识图目录、格式和大小规则的文件。"""
+        with open(self._image_path(image), "rb") as source:
+            return hashlib.file_digest(source, "sha256").hexdigest()
 
     @staticmethod
     def _call_timeout(timeout):

@@ -274,6 +274,36 @@ class NativeIndexTests(unittest.TestCase):
 
 
 class MentionToolsTests(unittest.TestCase):
+    def test_missing_md5_reuses_only_same_room_file_content_and_question(self):
+        with RecyclableTemporaryDirectory(prefix="wxbot-cache-") as directory:
+            trusted = Path(directory) / "allowed"
+            trusted.mkdir()
+            gateway = MagpieTools({"image_roots": [str(trusted)]})
+            index = RecentImages(clock=Clock(990))
+            runner, _ = tools(index, magpie=gateway)
+
+            def ask(room, file, question):
+                image(index, room=room, message_id=1, path=str(file))
+                outcome = runner.run(question="看图，只说" + question, room=room, sender=SENDER,
+                                     received_at=1000, quote={"ref_type":"3", "svrid":"1"})
+                return outcome.results[0]
+
+            original, copy = trusted / "a.png", trusted / "b.png"
+            original.write_bytes(b"red")
+            copy.write_bytes(b"red")
+            outside = Path(directory) / "outside.png"
+            outside.write_bytes(b"red")
+            with patch.object(gateway, "analyze_image", side_effect=[
+                    MagpieResult("红"), MagpieResult("蓝"), MagpieResult("方"), MagpieResult("其他群")]) as remote:
+                self.assertEqual(ask(ROOM, original, "颜色").text, "红")
+                self.assertEqual(ask(ROOM, copy, "颜色").text, "红")
+                self.assertFalse(ask(ROOM, outside, "颜色").ok)
+                original.write_bytes(b"blue")
+                self.assertEqual(ask(ROOM, original, "颜色").text, "蓝")
+                self.assertEqual(ask(ROOM, original, "形状").text, "方")
+                self.assertEqual(ask("998877@chatroom", original, "颜色").text, "其他群")
+                self.assertEqual(remote.call_count, 4)
+
     def setUp(self):
         mention_tools_module._VISION_CACHE.clear()
         self.addCleanup(mention_tools_module._VISION_CACHE.clear)

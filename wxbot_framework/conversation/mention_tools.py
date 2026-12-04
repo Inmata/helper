@@ -11,7 +11,7 @@
 * 重试：明确要求重试搜索时沿用同一发言者上次搜索词；没有可沿用的目标时请对方补充。
 * 预算：普通看图最多一次，明确要求都看时最多三张；初次流程最多搜索一次；答案证据不足时可独立补查一次。
   Jev 判断和搜索受准备时限约束；决定看图后识图用调用方给的看图时限。单次识图最多等 15 秒，超时或服务连不上时
-  剩余时间够就重试一次。同一群同一张图（md5）看成功后，后续追问直接沿用结果。
+  剩余时间够就重试一次。同群图片有微信 MD5 时，追问可沿用识图结果。缺少 MD5 时按文件内容和问题复用。
   客户端的超时只约束单次 socket 操作，所以每次判断 / 调用都在单独线程里执行、最多等到
   剩余时间，迟到的结果丢弃。艾特没有正文时，提问人 90 秒内的上一条发言当作问题来判断。搜索失败和澄清状态交给聊天模型生成回复。回复里不带网址（见 ``strip_links``）。
 """
@@ -85,7 +85,7 @@ _ERROR_NOTE = {"MagpieToolsUnavailableError": "工具服务连不上或超时", 
                "MagpieToolsFormatError": "工具返回的格式不对", "MagpieToolsToolError": "工具执行出错",
                "TimeoutError": "工具服务连不上或超时"}
 _RETRYABLE = ("MagpieToolsUnavailableError", "TimeoutError")
-# 同一群同一张图（按 md5）看成功的结果，供后续追问直接复用。
+# 同群成功的识图结果。微信 MD5 与本地文件摘要使用不同长度的键，分别保留各自的复用范围。
 _VISION_CACHE = OrderedDict()
 _VISION_CACHE_LOCK = threading.Lock()
 _MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\(\s*(?:https?://|www\.)[^)]*\)")
@@ -480,6 +480,16 @@ class MentionTools:
             note = _STATUS_NOTE.get(image.status, "图片不可用")
             return ToolResult(VISION, False, note=f"{note}：{image.error}" if image.error else note)
         key = (image.room, image.md5.lower()) if image.md5 else None
+        if not key and image.path:
+            client = self._client()
+            if client is None:
+                return ToolResult(VISION, False, note="工具服务不可用")
+            digest = getattr(client, "image_content_digest", None)
+            if digest is not None:
+                try:
+                    key = (image.room, digest(image.path), question)
+                except (ValueError, OSError) as error:
+                    return ToolResult(VISION, False, note=_error_note(error, VISION))
         with _VISION_CACHE_LOCK:
             cached = _VISION_CACHE.get(key) if key else None
             if cached is not None:

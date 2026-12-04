@@ -65,7 +65,8 @@ class RecentTextSubmissions:
     """每次微信连接独占一份。成功的同文发送也参与回显消歧。"""
 
     def __init__(self):
-        self._items = deque(maxlen=64)
+        # 消歧依赖完整的两分钟窗口，不能按提交笔数淘汰仍有效的回执。
+        self._items = deque()
         self._lock = Lock()
         self._next_check = 0
 

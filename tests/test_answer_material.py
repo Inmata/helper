@@ -3,6 +3,8 @@ import json
 import threading
 import time
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import test_image_generation as images_test
@@ -13,7 +15,10 @@ from wxbot_framework.conversation.members import SnapshotExpired
 from wxbot_framework.conversation.reply_wait import ReplyWait
 from wxbot_framework.integrations.magpie_tools import MagpieTools
 from wxbot_framework.integrations.reply_budget import CURRENT, ReplyBudget, ReplyDraft, remaining
-from wxbot_framework.messaging.text_receipts import RecentTextSubmissions, TextNotSubmitted
+from wxbot_framework.integrations.wechat import NativeTextBackend
+from wxbot_framework.messaging import text_receipts
+from wxbot_framework.messaging.text_receipts import PendingText, RecentTextSubmissions, TextNotSubmitted
+from wxbot_framework.sdk import Message, PluginContext, ServiceFacade
 
 
 ROOM = images_test.ROOM
@@ -242,6 +247,101 @@ class ChatEvidenceTests(unittest.TestCase):
         path.write_text(json.dumps({**report, "at_members": request.sender_id}), encoding="utf-8")
         item.check_report()
         self.assertTrue(item.confirmed)
+
+    def test_recent_text_submissions_keep_ambiguous_echoes_and_individual_reports(self):
+        for count, event in ((64, "echo"), (65, "echo"), (65, "reports"),
+                             (65, "expired"), (65, "reconnect"), (65, "reset"), (65, "clear")):
+            with self.subTest(count=count, event=event):
+                self.check_text_submission_window(count, event)
+
+    def check_text_submission_window(self, count, event):
+        members = self.fixture.members
+        root = Path(__file__).resolve().parents[1]
+        backend = NativeTextBackend(root, {"wechat_pid": 1})
+        import text_service as native
+
+        bot, sender = members.account, "wxid_member"
+        backend.raw.router.set_account(bot)
+        backend.raw._owns_bridge = True
+        facade = ServiceFacade(text_delay={"enabled": False})
+        facade.bind(backend)
+        ctx = PluginContext("回执", {}, facade, {"group.text.mention"}, member_store=members)
+        paths = [self.fixture.root / f"{count}-{event}-{which}.json" for which in ("first", "last")]
+        pending, ids, submissions = [], [], []
+        now = [1000.0]
+        body = f"同文 {count} {event}"
+
+        def dispatch(mode, **options):
+            self.assertEqual(mode, "--dispatch")
+            submissions.append(options)
+            index = len(submissions)
+            if index in (1, count):
+                now[0] += 15
+                return {"success": False, "report_path": str(paths[0 if index == 1 else 1])}
+            now[0] += 0.2
+            return {"success": True}
+
+        def receipts():
+            return [tuple(row) for row in members.connection().execute(
+                "SELECT source_id,status,output FROM reply_receipts WHERE source_id IN (?,?) ORDER BY id", ids)]
+
+        def linked_replies():
+            return [row[0] for row in members.connection().execute(
+                "SELECT reply_to FROM messages WHERE reply_to IN (?,?) ORDER BY id", ids)]
+
+        with patch.object(native, "time", SimpleNamespace(monotonic=lambda: now[0])), \
+                patch.object(text_receipts, "monotonic", side_effect=lambda: now[0]), \
+                patch.object(backend.raw, "_read_account", return_value=bot), \
+                patch.object(backend.raw, "_run", side_effect=dispatch):
+            for index in range(1, count + 1):
+                message = Message("问题", ROOM, sender_id=sender, is_group=True,
+                                  session_id=backend.session_id, sequence=index)
+                self.assertTrue(members.record(message))
+                endpoint = index in (1, count)
+                output = ctx.reply_at(message, body if endpoint else f"填充{index}", display_name="甲")
+                if endpoint:
+                    self.assertIsInstance(output, PendingText)
+                    pending.append(output)
+                    ids.append(members.message_id(message))
+                else:
+                    self.assertIs(output, True)
+            unconfirmed = [(source, "unconfirmed", "") for source in ids]
+            self.assertEqual(receipts(), unconfirmed)
+            if event == "expired":
+                now[0] = 1121.0
+            elif event == "reset":
+                members.reset_context(ROOM)
+            elif event == "clear":
+                members.clear(ROOM)
+            if event != "reports":
+                wire_type = native.ReceivedTextMessageV2 if count == 64 else native.ReceivedMediaMessageV4
+                echo = wire_type(type=1, sequence=900, sender=ROOM.encode(), receiver=bot.encode(),
+                                 text=(bot + ":\n" + submissions[0]["text"]).encode(),
+                                 mention_source=f"<atuserlist>{sender}</atuserlist>".encode())
+                receiver = backend
+                if event == "reconnect":
+                    receiver = NativeTextBackend(root, {"wechat_pid": 1})
+                    receiver.raw.router.set_account(bot)
+                for _ in range(2):
+                    mapped = receiver.raw._map_message(echo)
+                    self.assertEqual(bool(mapped.get("bot_generated")), event != "reconnect")
+                    members.record(Message.from_native(11046, mapped, receiver.session_id))
+                expected = [unconfirmed[0], (ids[1], "submitted", body)] if event == "expired" else unconfirmed
+                self.assertEqual(receipts(), expected)
+                self.assertEqual(linked_replies(), [ids[1]] if event == "expired" else [])
+                self.assertEqual([item.confirmed for item in pending], [False, event == "expired"])
+            if event in ("expired", "reconnect"):
+                return
+            for index, path in enumerate(paths):
+                path.write_text(json.dumps({"completion_success": True, "target": ROOM,
+                                            "text": submissions[0]["text"], "at_members": sender}), encoding="utf-8")
+                now[0] += 1.0
+                backend.raw._after_poll()
+                self.assertEqual([item.confirmed for item in pending], [True, index == 1])
+                expected = [(source, "submitted", body) if i <= index and event not in ("reset", "clear") else unconfirmed[i]
+                            for i, source in enumerate(ids)]
+                self.assertEqual(receipts(), expected)
+            self.assertEqual(linked_replies(), ids if event == "reports" else [])
 
     def test_manual_resend_skips_a_late_confirmed_part_and_respects_clear(self):
         waiter = ReplyWait(self.plugin._status)

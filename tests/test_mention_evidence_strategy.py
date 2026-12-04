@@ -69,6 +69,33 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(len(material.local), 12)
         self.assertEqual(material.coverage["本轮已读条数"], 12)
 
+    def test_first_history_call_keeps_author_scope_and_can_recover_empty_search(self):
+        self.say("橙帽在六号柜", daily.CAT)
+        self.say("橙帽在五号柜", daily.OTHER)
+        for first_tool, expected_rounds in (("search_messages", 2), ("read_profile", 3)):
+            with self.subTest(first_tool=first_tool):
+                ev = self.question("查测试成员的群历史，橙帽放在哪儿？")
+                ev.history_request = "person"
+                reads = []
+
+                class Plan:
+                    def complete_json(self, system, user, **options):
+                        payload = json.loads(user)
+                        if "当前日期" in payload:
+                            return {"来源": ["原话"], "人物": ["测试成员"],
+                                    "首查": {"工具": first_tool, "关键词": "不存在的词"}}
+                        batches = payload["取材记录"]
+                        reads.append(len(batches))
+                        if len(batches) >= 2:
+                            return {"完成": True}
+                        word = "橙帽" if batches else "不存在的词"
+                        return {"工具调用": [{"名称": "search_messages", "参数": {"keywords": [word]}}]}
+
+                material = gather_local_material(Plan(), ev, ev.message.text, None, None, guard=nullcontext,
+                                                 logger=logging.getLogger(), route="定向查找")
+                self.assertEqual(len(reads), expected_rounds)
+                self.assertEqual([row["内容"] for row in material.local], ["橙帽在六号柜"])
+
     def test_retained_topic_history_shares_anchor_dates_and_context_with_search(self):
         self.say("北门旧安排", daily.CAT)
         self.now += timedelta(days=45)

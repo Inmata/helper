@@ -43,7 +43,7 @@ class ReplyDeliveryProperties(unittest.TestCase):
         with RecyclableTemporaryDirectory(dir=scratch) as location:
             root = Path(location)
             (root / "native").mkdir()
-            entries = ((b"synthetic build A", "4.2.0.12"), (b"synthetic build beta", "4.2.0.13"))
+            entries = ((b"synthetic build A", "4.2.0.12"), (b"a" * (4 * 1024 * 1024) + b"tail", "4.2.0.13"))
             profiles = [{"wechat_version": version, "size": len(body),
                          "sha256": hashlib.sha256(body).hexdigest()} for body, version in entries]
             (root / "native/compatibility.json").write_text(json.dumps({"profiles": profiles}), encoding="utf-8")
@@ -57,6 +57,20 @@ class ReplyDeliveryProperties(unittest.TestCase):
                         self.assertIsNone(run_selftest.compatible_core_version(core))
                 core.write_bytes(b"not a listed build")
                 self.assertIsNone(run_selftest.compatible_core_version(core))
+
+    def test_client_version_is_rechecked_when_same_size_contents_change(self):
+        import sys
+        import pefile
+        from native.run_selftest import client_file_version
+
+        contents = Path(sys.executable).read_bytes()
+        with pefile.PE(data=contents) as executable:
+            version = executable.VS_FIXEDFILEINFO[0]
+            expected = version.FileVersionMS, version.FileVersionLS
+        self.assertEqual(client_file_version(contents), expected)
+        self.assertEqual(client_file_version(memoryview(contents).tobytes()), expected)
+        with self.assertRaises(pefile.PEFormatError):
+            client_file_version(b"\0\0" + contents[2:])
 
     def test_cold_ingress_blocks_real_search_execution_until_the_sender_is_released(self):
         import test_mention_chat as chat

@@ -6,6 +6,7 @@ from ctypes import wintypes as w
 import json
 import argparse
 import hashlib
+from functools import lru_cache
 from pathlib import Path
 import sys
 import time
@@ -154,6 +155,14 @@ def find_wechat():
     return candidates[0]
 
 
+@lru_cache(maxsize=1)
+def client_file_version(contents):
+    """按完整文件内容复用版本解析结果，同路径替换后也会重新解析。"""
+    with pefile.PE(data=contents) as executable:
+        version = executable.VS_FIXEDFILEINFO[0]
+        return version.FileVersionMS, version.FileVersionLS
+
+
 def compatible_core_version(core_path):
     profiles = json.loads((ROOT / "native/compatibility.json").read_text(encoding="utf-8"))["profiles"]
     path = Path(core_path)
@@ -161,9 +170,12 @@ def compatible_core_version(core_path):
     profile = next((item for item in profiles if item["size"] == size), None)
     if profile is None:
         return None
-    with path.open("rb") as core:
-        digest = hashlib.file_digest(core, "sha256").hexdigest()
-    return profile["wechat_version"] if digest == profile["sha256"] else None
+    digest = hashlib.sha256()
+    buffer = memoryview(bytearray(4 * 1024 * 1024))
+    with path.open("rb", buffering=0) as core:
+        while count := core.readinto(buffer):
+            digest.update(buffer[:count])
+    return profile["wechat_version"] if digest.hexdigest() == profile["sha256"] else None
 
 
 def download_aeskey_supported(aeskey):
@@ -272,11 +284,9 @@ def run(mode, *, pid=None, text="WXNATIVE_TEST_3", keep_loaded=False, preserve_r
         wechat_version = compatible_core_version(core[1])
         if wechat_version is None:
             raise RuntimeError("微信核心 DLL 指纹不匹配，拒绝加载")
-        with pefile.PE(str(client)) as executable:
-            version = executable.VS_FIXEDFILEINFO[0]
-            major, minor, build, patch = map(int, wechat_version.split("."))
-            if (version.FileVersionMS, version.FileVersionLS) != ((major << 16) | minor, (build << 16) | patch):
-                raise RuntimeError("微信客户端版本与核心 DLL 指纹不一致，拒绝加载")
+        major, minor, build, patch = map(int, wechat_version.split("."))
+        if client_file_version(client.read_bytes()) != ((major << 16) | minor, (build << 16) | patch):
+            raise RuntimeError("微信客户端版本与核心 DLL 指纹不一致，拒绝加载")
         if wechat_version in ("4.2.0.12", "4.2.0.13") and (
                 not generic or mode not in ("--listen", "--dispatch", "--download-image", "--remove")):
             raise RuntimeError(f"微信 {wechat_version} 请使用 native_text 后端，旧自测与探针仅支持 4.1.15.13")

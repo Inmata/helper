@@ -365,6 +365,8 @@ class DownloadRunEntryTests(unittest.TestCase):
                 json.dumps({"profiles": profiles}), encoding="utf-8")
             core = root / "weixin.dll"
             core.write_bytes(b"fake")
+            client = root / "Weixin.exe"
+            client.write_bytes(self.VERSION.encode())
             destination = root / "target.bin"
             report_directory = root / ".runtime/native_requests"
             report_directory.mkdir(parents=True)
@@ -390,7 +392,7 @@ class DownloadRunEntryTests(unittest.TestCase):
                     pass
 
             def query(process, flags, path, length):
-                path.value = r"C:\Weixin\Weixin.exe"
+                path.value = str(client)
                 return True
 
             def write(process, address, buffer, size, written):
@@ -414,7 +416,7 @@ class DownloadRunEntryTests(unittest.TestCase):
                     mock.patch.object(run_selftest, "pefile") as pefile_module, \
                     mock.patch.object(run_selftest.uuid, "uuid4",
                                       lambda: SimpleNamespace(hex=self.UUID_HEX)):
-                pefile_module.PE.side_effect = lambda path: FakePE()
+                pefile_module.PE.side_effect = lambda path=None, data=None: FakePE()
                 options = dict(pid=1, keep_loaded=True,
                     bridge_path=run_selftest.TEXT_DLL,
                     download_image={"destination": str(destination), "filekey": "k" * 32,
@@ -428,8 +430,10 @@ class DownloadRunEntryTests(unittest.TestCase):
                     run_selftest.run("--probe-at", pid=1, bridge_path=run_selftest.TEXT_DLL)
                 with mock.patch.object(FakePE, "VS_FIXEDFILEINFO", [
                         SimpleNamespace(FileVersionMS=0x40001, FileVersionLS=0xF000D)]):
+                    client.write_bytes(b"4.1.15.13")
                     with self.assertRaisesRegex(RuntimeError, "版本与核心 DLL 指纹不一致"):
                         run_selftest.run("--download-image", **options)
+                client.write_bytes(self.VERSION.encode())
                 old_symbols = [item for item in FakePE.DIRECTORY_ENTRY_EXPORT.symbols
                                if item.name != b"WxInspectHelperCoreVersion"]
                 with mock.patch.object(FakePE, "DIRECTORY_ENTRY_EXPORT", SimpleNamespace(symbols=old_symbols)):

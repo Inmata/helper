@@ -969,6 +969,63 @@ class ChatEvidenceTests(unittest.TestCase):
         intent = material_needs(judge, "搜索今天相关的历史记录 点评我和方脸的争论", snapshot, None, None)
         self.assertEqual(intent.history, "topic")
 
+    def test_supplied_fact_beats_mistaken_search_but_real_lookup_remains(self):
+        from wxbot_framework.conversation.answer_material import material_needs
+
+        judge = Mock()
+        snapshot = SimpleNamespace(speaker_name="测试群友", generation=1, history=())
+        base = {
+            "scope": {"recent": 0.1, "profile": 0.0, "fact": 0.8, "research": 0.05, "other": 0.05},
+            "history": {"topic": 0.9, "person": 0.0, "bot": 0.0, "material": 0.0, "none": 0.1},
+            "public": {"yes": 0.9, "no": 0.1},
+            "correction": {"yes": 0.1, "no": 0.9},
+        }
+        judge.choices.return_value = dict(base, available_source={"given": .95, "lookup": .04, "other": .01})
+        intent = material_needs(judge, "我们改到东门集合。现在去哪个门？", snapshot, None, None)
+        self.assertEqual(intent, MaterialIntent(route="按需"))
+        judge.choices.return_value = dict(base, available_source={"given": .05, "lookup": .94, "other": .01})
+        intent = material_needs(judge, "我记得是东门，再去群记录和官网核实。", snapshot, None, None)
+        self.assertEqual((intent.history, intent.public), ("topic", True))
+
+    def test_only_delivered_quote_from_current_generation_is_reused(self):
+        from time import monotonic
+        from wxbot_framework.conversation.answer_material import material_needs
+        from wxbot_framework.conversation.turns import ConversationTurns
+
+        turns = ConversationTurns()
+        incoming = self.fixture.message("原文说什么？")
+        turn = turns.open(incoming, "原文说什么？", 0)
+        follow = lambda **changes: SimpleNamespace(
+            **({"session_id": incoming.session_id, "chat_id": incoming.chat_id, "sender_id": incoming.sender_id,
+                "received_at": monotonic() + 1} | changes))
+        original = {"name": "测试群友", "text": "下次去东门", "kind": "", "context_id": ""}
+        self.assertIsNone(turns.continuation(follow()))
+        turns.sent(turn, "原文说去东门。")
+        self.assertIsNone(turns.continuation(follow()).quote)
+        turns.complete_quote(turn, original, 1)
+        turns.close(turn)
+        prior = turns.continuation(follow())
+        self.assertEqual(prior.quote, original)
+        self.assertIsNone(turns.continuation(follow(sender_id="其他成员")))
+        self.assertIsNone(turns.continuation(follow(chat_id="其他群")))
+        self.assertIsNone(turns.continuation(follow(session_id="新连接")))
+        judge = Mock()
+        judge.choices.return_value = {
+            "scope": {"recent": 0.0, "profile": 0.0, "fact": 0.9, "research": 0.0, "other": 0.1},
+            "history": {"topic": 0.9, "person": 0.0, "bot": 0.0, "material": 0.0, "none": 0.1},
+            "public": {"yes": 0.0, "no": 1.0},
+            "correction": {"yes": 0.0, "no": 1.0},
+            "available_source": {"given": 0.03, "prior_quote": 0.94, "lookup": 0.02, "other": 0.01},
+        }
+        snap = SimpleNamespace(speaker_name="测试群友", generation=1, history=())
+        ask = "上一轮引文的话，再读一次。"
+        self.assertEqual(material_needs(judge, ask, snap, None, prior).previous_quote, original)
+        self.assertIsNone(material_needs(judge, ask, snap, {"text": "新引用"}, prior).previous_quote)
+        snap.generation += 1
+        self.assertIsNone(material_needs(judge, ask, snap, None, prior).previous_quote)
+        turns.clear(incoming.chat_id)
+        self.assertIsNone(turns.continuation(follow()))
+
     def test_history_probability_splits_route_at_the_exact_decimal_threshold(self):
         from types import SimpleNamespace
         from wxbot_framework.conversation.answer_material import material_needs

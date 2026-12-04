@@ -718,7 +718,8 @@ class Plugin:
                                                 sent=lambda text, **facts: turns.sent(turn, text, **facts),
                                                 fallback_sent=lambda text: turns.sent(turn, text, allow_closed=True),
                                                 previous=previous, plain=source == "follow",
-                                                save_scope=lambda scope: setattr(turn, "research_scope", scope))
+                                                save_scope=lambda scope: setattr(turn, "research_scope", scope),
+                                                save_quote=lambda quote, generation: turns.complete_quote(turn, quote, generation))
                 except TurnChanged:
                     if turn.replanned:
                         ctx.logger.info("群聊接话：按最新补充另起一轮 目标=%s", turn.message.dispatch_sequence)
@@ -729,7 +730,7 @@ class Plugin:
             turns.close(turn)
 
     def _reply_once(self, message, ctx, clean_query, game, *, before_send=None, needs_review=None, sent=None, fallback_sent=None,
-                    previous=None, plain=False, save_scope=None):
+                    previous=None, plain=False, save_scope=None, save_quote=None):
         if self._slow is not None and self._slow.stopped.is_set():
             return
         if self.cold is not None and self.cold.active(message):
@@ -896,6 +897,8 @@ class Plugin:
                 quote, missing_quote = None, ""
             else:
                 quote, missing_quote = resolve_reply_quote(raw_quote, lambda mid: self.members.context_text(message.chat_id, mid))
+            if not raw_quote and quote is None and routing and routing.previous_quote:
+                quote = routing.previous_quote
             voice_action = ""
             self_facts = {}
             if "photo_inventory" in intents:
@@ -1002,6 +1005,7 @@ class Plugin:
                     def record_outcome(outcome):
                         nonlocal voice_action
                         if outcome == "unknown":
+                            result.failed = True
                             if sent is not None:
                                 sent("", voice_action="朗读语音提交结果未确认，已停止补发")
                         else:
@@ -1528,6 +1532,10 @@ class Plugin:
                 tier = classify_tier(clean_query, detail=detail)
             remember_draft(reply)
             yield from respond(reply, tier, preference=voice_preference if can_voice else False)
+            if (save_quote and quote and quote.get("text") and raw_quote
+                    and raw_quote.get("ref_type") in (None, "", "1")
+                    and result.sent and not (result.failed or result.interrupted or outcome.ask)):
+                save_quote(quote, snapshot.generation)
             ctx.logger.info("艾特对话完成：room=%s persona=%s context=%d", message.chat_id,
                             personality.name, len(snapshot.messages))
         except SnapshotExpired as error:

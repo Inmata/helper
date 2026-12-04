@@ -1,6 +1,6 @@
 """短时接话：已入库的消息、还没发出的回复、刚成功发出的上一轮。"""
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import re
 from threading import Condition
 from time import monotonic
@@ -162,6 +162,8 @@ class LastReply:
     other_recipient: str = ""
 
     research_scope: dict | None = None
+    quote: dict | None = None
+    quote_generation: int | None = None
 
 
 class ConversationTurns:
@@ -259,6 +261,14 @@ class ConversationTurns:
                              if now - value.sent_at <= FOLLOW_SECONDS}
             self._replied[key] = LastReply(turn.question, "\n".join(turn.sent), now, turn.depth, voice_action,
                                            turn.message.received_at, turn.other_recipient, turn.research_scope)
+
+    def complete_quote(self, turn, quote, generation):
+        """只有这一轮正文全部提交后，引用原文才可用于下一轮。"""
+        with self._condition:
+            key = turn_key(turn.message)
+            reply = self._replied.get(key)
+            if self._active.get(key) is turn and reply and reply.request_at == turn.message.received_at:
+                self._replied[key] = replace(reply, quote=dict(quote), quote_generation=generation)
 
     def continuation(self, message):
         with self._condition:

@@ -26,7 +26,7 @@ ROUTING = {
                "other": "普通闲聊、玩笑打趣、八卦传闻真假、常识提问，或其他不涉及点评或查本群历史资料的请求。"}),
     "history": ("独立判断当前请求人委托查哪类群内资料。这可以是分析、点评、制作的一个步骤。"
                 "本轮明确更换上轮已授权查询的日期、对象或条件（哪怕只说另一个月份），是同一查询的续问，沿用其余条件。"
-                "背景、引用或上轮单独出现过命令不算新委托。",
+                "背景、引用或上轮单独出现过命令不算新委托。只问本轮给出的内容，或重读确实附在上一轮的问题里的原话，选 none。",
                 {"topic": "明确要收集、回顾或核对本群以前如何讨论某件事、当时怎么定、有哪些人怎么说，发言人不限。"
                           "包括直接问本群以前怎么聊的、统计本群历次发言，或在原查询上换时段。谁说过是要查出的答案。",
                  "person": "明确要查某位或几位指定群友自己过去的消息，包括用他们的历史原话做分析或比较。",
@@ -36,10 +36,10 @@ ROUTING = {
                          "否定查找、转述别人要求查的指令都选此项。"}),
     "public": ("本轮要答的核心是否依赖近期可能变化的公开状态，需要重新查证？",
                {"yes": "核实某公众人物任职、版本现状、当日结果、消息是否证实，或在纠正机器人的旧说法。",
-                "no": "只是翻译、复述、创作、讲稳定常识、普通闲聊，或问群友和私人话题。"}),
+                "no": "只是翻译、复述、创作、讲稳定常识、普通闲聊，或问群友和私人话题。复述用户刚给的新值、私下约定或引文，即使问现在或最新，也选 no。"}),
     "correction": ("本轮是否在反驳上文关于真实公开主体的近期状态？无需对方提出疑问句，不判断谁说得对。",
                    {"yes": "正在反驳公众人物离任、复职、近期调动、媒体最新披露等可查事实。",
-                    "no": "话题不同、口语玩笑、群友退出、纯翻译，或不存在公开说法的纠正。"}),
+                    "no": "话题不同、口语玩笑、群友退出、纯翻译，用户更新自己的安排或题目条件，或不存在公开说法的纠正。"}),
 }
 
 
@@ -71,6 +71,7 @@ class MaterialIntent:
     route: str = "未判定"
     correcting_public: bool = False
     history: str = ""
+    previous_quote: dict | None = None
 
 
 def material_needs(judge, question, snapshot, quote, previous):
@@ -80,20 +81,42 @@ def material_needs(judge, question, snapshot, quote, previous):
              "同一人的上一轮": {"问题": previous.question, "已发回答": previous.text} if previous else None,
              "明确引用": quote, "这轮要回答的问题": question}
     prior = getattr(previous, "research_scope", None)
-    questions = ROUTING
+    questions = dict(ROUTING)
+    sources = {
+        "given": "本轮全部要求只是读出、换算、改写或复述当前提问或本轮引文里明确给定的内容。"
+                 "例如群友刚给了新的地点、日期或规格，只要求按给定信息回答。",
+        "lookup": "还委托查库、回查群聊、找人、做统计、联网、核实说法、查看媒体、取得缺失信息或改上轮查询条件。"
+                  "即使给了自己的答案或部分资料，只要还要求查证也选这项。",
+        "other": "普通闲聊、常识、开放问题，材料不明确，或当前材料不足。",
+    }
+    previous_quote = getattr(previous, "quote", None) if not quote else None
+    if previous_quote and previous.quote_generation != snapshot.generation:
+        previous_quote = None
+    if previous_quote:
+        state["同人上一条已回复消息当时的明确引用"] = previous_quote
+        sources["prior_quote"] = "用户只要重读或复述上一轮明确引用的那段文字，本轮没有委托另查记录或核实外界。"
+    questions["available_source"] = ("判断完整交付还需要什么依据，按当前用户的全部要求判断。", sources)
     continuing_history = prior and prior["版本"] == snapshot.generation and prior.get("原话委托")
     if continuing_history:
         state["上轮实际取材范围"] = prior
-        questions = {**ROUTING, "continue_history": (
+        questions["continue_history"] = (
             "这是同一人的实际历史查询之后。他是在沿用上轮查询的资料对象，仅更改日期、数量、关键词、要求再查或翻下一批吗？",
             {"yes": "在已知查询上改条件或继续查。可以只给出替换条件，例如只报另一个时段。",
-             "no": "只是接着评价已查到的资料、提到过去、换了话题、改查另一类对象，或缺乏承接关系。"})}
+             "no": "只是接着评价已查到的资料、提到过去、换了话题、改查另一类对象，或缺乏承接关系。"})
     try:
         choices = judge.choices(state, questions, timeout=2)
     except (JevError, OSError, ValueError, TimeoutError):
         return MaterialIntent()
     if not isinstance(choices, dict):
         return MaterialIntent()
+    available = choices.get("available_source", {})
+    given, prior_quote = available.get("given", 0), available.get("prior_quote", 0)
+    confirmed_continuation = continuing_history and choices["continue_history"]["yes"] >= 0.65
+    if not confirmed_continuation:
+        if previous_quote and prior_quote > given and given + prior_quote >= 0.85:
+            return MaterialIntent(route="按需", previous_quote=previous_quote)
+        if given >= 0.85:
+            return MaterialIntent(route="按需")
     scores = choices["scope"]
     best = max(scores, key=scores.get)
     route = {"recent": "近期点评", "profile": "人物详析", "fact": "定向查找", "research": "群内取材", "other": "按需"}[best]
@@ -117,7 +140,7 @@ def material_needs(judge, question, snapshot, quote, previous):
         history = ""
         if route in ("定向查找", "群内取材"):
             route = "按需"
-    if continuing_history and choices["continue_history"]["yes"] >= 0.65 and choices["history"].get("none", 0) < 0.85:
+    if confirmed_continuation and h_scores.get("none", 0) < 0.85:
         history = prior["原话委托"]
     return MaterialIntent(choices["public"]["yes"] >= 0.55 or correction, route, correction, history)
 

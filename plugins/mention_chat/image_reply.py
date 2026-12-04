@@ -182,6 +182,8 @@ class ImageReply:
         if not related:
             return False
         with self._lock:
+            if self._jobs.get(member) is not job:
+                return True
             can_resume = job.stage in ("failed", "expired") and job.task_id
             retry = text.strip(" ？?！!。") in ("重试", "再试一次") or "重试" in text
             resuming = retry and can_resume and member not in self._members and len(self._members) < 3

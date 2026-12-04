@@ -529,6 +529,59 @@ class ImageGenerationTests(unittest.TestCase):
             self.assertEqual(sum(c["name"] == "generate_image" for c in self.server.calls), 2)
             self.assertIn("引用", self.backend.texts[-1][1])
 
+    def test_old_progress_retry_cannot_keep_member_busy_after_new_image(self):
+        images = self.plugin.image_reply
+        judging, release, stale_finished = (threading.Event() for _ in range(3))
+        new_image, next_image = self.root / "新图.png", self.root / "下一单.png"
+        new_image.write_bytes(PNG)
+        next_image.write_bytes(PNG + b"next")
+        original_judge, original_finish = self.ctx.jev.noul, images._finish
+
+        def judge(state, questions, **options):
+            if state.get("当前话语") == "重试":
+                judging.set()
+                if not release.wait(5):
+                    raise TimeoutError("等待测试放行")
+                return [1.0]
+            return original_judge(state, questions, **options)
+
+        def finish(job):
+            original_finish(job)
+            if job.stage == "cancelled" and job.task_id == "旧任务号":
+                stale_finished.set()
+
+        with patch.object(self.ctx.jev, "noul", side_effect=judge), patch.object(images, "_finish", side_effect=finish), \
+                patch.object(images._client, "submit", side_effect=[
+                    SimpleNamespace(path=None, task_id="旧任务号"),
+                    SimpleNamespace(path=new_image),
+                    SimpleNamespace(path=next_image),
+                ]), patch.object(images._client, "result", side_effect=TimeoutError("旧图超时")) as result:
+            self.plugin.on_message(self.message("/生图 水彩橘猫"), self.ctx)
+            self.wait_done()
+            retry = self.message("重试")
+            worker = threading.Thread(target=images.status, args=(retry, self.ctx, retry.text))
+            worker.start()
+            try:
+                self.assertTrue(judging.wait(5))
+                self.plugin.on_message(self.message("/生图 另一张水彩树"), self.ctx)
+                self.wait_done()
+                self.assertEqual(self.backend.images, [(ROOM, PNG)])
+            finally:
+                release.set()
+                worker.join(5)
+            self.assertFalse(worker.is_alive())
+            if images.busy():
+                self.assertTrue(stale_finished.wait(5))
+            busy_after_cleanup = images.busy()
+
+            following = self.message("/生图 下一张水彩画")
+            self.plugin.on_message(following, self.ctx)
+            if not busy_after_cleanup:
+                self.wait_done()
+            self.assertEqual((busy_after_cleanup, self.backend.images),
+                             (False, [(ROOM, PNG), (ROOM, PNG + b"next")]))
+        result.assert_called_once()
+
     def test_plain_progress_looks_up_existing_task_and_never_submits_another(self):
         self.server.release.clear()
         self.plugin.on_message(self.message(), self.ctx)

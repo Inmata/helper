@@ -65,19 +65,27 @@ class LexiconTests(unittest.TestCase):
 
     def test_bot_can_use_expansion_when_small_pool_cannot_continue(self):
         lexicon = Lexicon(rng=random.Random(42))
-        self.assertEqual(Lexicon(WORDS).choose("好高骛远", {"好高骛远"}), "")
-        following = lexicon.choose("好高骛远", {"好高骛远"})
-        self.assertTrue(following)
-        self.assertEqual(following[0], "远")
-        common = set(lexicon.continuations(following, {"好高骛远", following})) & lexicon.common_words
-        self.assertGreaterEqual(len(common), 3)
+        small = Lexicon(WORDS)
+        for answer in ("好高骛远", "一丝不苟", "一视同仁"):
+            with self.subTest(answer=answer):
+                self.assertEqual(small.choose(answer, {answer}), "")
+                following = lexicon.choose(answer, {answer})
+                self.assertTrue(following)
+                self.assertEqual(following[0], answer[-1])
+                common = set(lexicon.continuations(following, {answer, following})) & lexicon.common_words
+                self.assertGreaterEqual(len(common), 3)
         self.assertTrue(IdiomJudge(None, lexicon=lexicon).evaluate("心想事成", "成千上万", ()).accepted)
 
     def test_many_obscure_replies_do_not_replace_common_reply_requirement(self):
         words = ("意气风发", "发扬光大", "大甲乙丙", "大乙丙丁", "大丙丁戊")
-        lexicon = Lexicon(words, common_words={"意气风发", "发扬光大"})
-        self.assertEqual(len(lexicon.continuations("发扬光大", ())), 3)
-        self.assertEqual(lexicon.choose("意气风发", ()), "")
+        base = {"意气风发", "发扬光大"}
+        for shared in (set(), {"大甲乙丙"}, {"大甲乙丙", "大乙丙丁"}):
+            with self.subTest(shared=shared):
+                lexicon = Lexicon(words, common_words=base | shared)
+                self.assertEqual(len(lexicon.continuations("发扬光大", ())), 3)
+                self.assertEqual(lexicon.choose("意气风发", ()), "发扬光大" if shared else "")
+                if shared:
+                    self.assertEqual(lexicon.choose("意气风发", shared), "")
 
     def test_common_suggestions_come_first_and_used_words_are_excluded(self):
         lexicon = Lexicon()

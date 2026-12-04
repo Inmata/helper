@@ -86,10 +86,14 @@ class LifecycleTests(unittest.TestCase):
         app.plugins.reload()
         self.assertTrue(blocker_thread_alive())
         app._disconnect = lambda: True
-        with self.assertRaisesRegex(RuntimeError, "blocker"):
+        reports = []
+        try:
             release(app)
+        except RuntimeError as report:
+            reports.append(str(report))
         self.assertFalse(app.members.database.closed)
         self.assertTrue(blocker_thread_alive())
+        self.assertIn("blocker", "".join(reports))
         # 放行插件退出后，再次停止才关闭数据库，且卸载只执行一次。
         (self.blocker / "release").write_text("", encoding="utf-8")
         deadline = time.monotonic() + 5
@@ -106,14 +110,16 @@ class LifecycleTests(unittest.TestCase):
         app.plugins.reload()
         self.assertTrue(blocker_thread_alive())
         app._disconnect = lambda: True
-        with self.assertRaisesRegex(RuntimeError, "blocker"):
-            release(app)
-        self.assertFalse(app.members.database.closed)
-        # 插件线程仍存活时再次停止，仍须报告未完成：未退出的句柄不能被丢弃后误判为已收尾。
-        with self.assertRaisesRegex(RuntimeError, "blocker"):
-            release(app)
-        self.assertFalse(app.members.database.closed)
-        self.assertTrue(blocker_thread_alive())
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                reports = []
+                try:
+                    release(app)
+                except RuntimeError as report:
+                    reports.append(str(report))
+                self.assertFalse(app.members.database.closed)
+                self.assertTrue(blocker_thread_alive())
+                self.assertIn("blocker", "".join(reports))
         (self.blocker / "release").write_text("", encoding="utf-8")
         deadline = time.monotonic() + 5
         while blocker_thread_alive() and time.monotonic() < deadline:

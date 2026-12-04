@@ -269,6 +269,70 @@ class ChatEvidenceTests(unittest.TestCase):
                     "SELECT status,output FROM reply_receipts ORDER BY id DESC LIMIT 1").fetchone()
                 self.assertEqual(tuple(row), ("unconfirmed", ""))
 
+    def test_late_receipt_order_preserves_each_segment_and_cleared_history(self):
+        cases = (
+            ("echo", "report", "clear", "resend"),
+            ("report", "echo", "clear", "resend"),
+            ("clear", "echo", "report", "resend"),
+            ("clear", "report", "resend", "echo"),
+            ("echo", "resend", "report"),
+            ("report", "resend", "echo"),
+        )
+        for index, events in enumerate(cases):
+            with self.subTest(events=events):
+                waiter = ReplyWait(self.plugin._status)
+                self.addCleanup(waiter.close)
+                request = self.fixture.message(f"讲一下交叉海 {index}")
+                budget = waiter.accept(request, self.ctx, 90)
+                guard = waiter._guard(waiter.jobs[id(budget)])
+                first, last = f"第 {index} 条回复的首段 🌊", f"第 {index} 条回复的尾段"
+                reports = RecentTextSubmissions()
+                path = self.fixture.root / f"receipt-{index}.json"
+                before = len(self.fixture.backend.texts)
+
+                def submit(room, text, members):
+                    self.fixture.backend.texts.append((room, text))
+                    return reports.add(room, text, members, time.monotonic(), {"report_path": str(path)})
+
+                with patch.object(self.fixture.backend, "send_at_text", side_effect=submit):
+                    pending = self.ctx.reply_at(request, first, delivery_guard=guard)
+                wire = self.fixture.backend.texts[before][1]
+                reports.echo(ROOM, wire, ["wxid_unrelated"])
+                self.assertFalse(pending.confirmed)
+                db = self.fixture.members.connection()
+                row_id = db.execute("SELECT max(id) FROM reply_receipts").fetchone()[0]
+
+                def receipt():
+                    return tuple(db.execute(
+                        "SELECT status,output FROM reply_receipts WHERE id=?", (row_id,)
+                    ).fetchone())
+
+                self.assertEqual(receipt(), ("unconfirmed", ""))
+                waiter.keep_text(request, budget, 0, guard, ((first, True), (last, False)), pending)
+                for event in events:
+                    if event == "clear":
+                        self.fixture.members.clear(ROOM)
+                    elif event == "echo":
+                        reports.echo(ROOM, wire, [request.sender_id])
+                    elif event == "report":
+                        path.write_text(json.dumps({"completion_success": True, "target": ROOM,
+                                                    "text": wire, "at_members": request.sender_id}),
+                                        encoding="utf-8")
+                        pending.check_report()
+                    else:
+                        clear = "clear" in events
+                        cleared_before_confirmation = clear and events[0] == "clear"
+                        self.assertEqual(receipt(), ("unconfirmed", "") if cleared_before_confirmation
+                                         else ("submitted", first))
+                        resend = self.fixture.message("没收到，再发一次")
+                        self.assertTrue(waiter.resend(resend, self.ctx, resend.text))
+                        self.assertTrue(waiter.resend(resend, self.ctx, resend.text))
+                expected = [(ROOM, wire)] if clear else [(ROOM, wire), (ROOM, last)]
+                self.assertEqual(self.fixture.backend.texts[before:], expected)
+                rows = db.execute("SELECT text FROM messages WHERE bot_generated=1 AND text IN (?, ?)",
+                                  (first, last)).fetchall()
+                self.assertCountEqual([row[0] for row in rows], [] if clear else [first, last])
+
     def test_public_reviewer_outage_does_not_create_a_claim_about_missing_sources(self):
         self.plugin.tools = read_tool_options({})
         model = self.ctx._llm = Mock()
@@ -539,28 +603,38 @@ class ChatEvidenceTests(unittest.TestCase):
         self.fixture.members.register("阿青", ROOM, "wxid_qing")
         self.fixture.message("今天走北门。", sender="wxid_qing")
         message = self.fixture.message("详细分析阿青这个人")
-        ack_sent = threading.Event()
+        ack_delivered = threading.Event()
+        ack = "好嘞，我去翻翻群里之前的记录哈。"
+        answer = "翻了下没找到够下结论的记录。"
         model = self.ctx._llm = Mock()
+
         def slow_plan(system, user, **kw):
             if "当前日期" in json.loads(user):
                 return {"需要群内资料": True, "来源": ["原话"], "人物": ["阿青"]}
-            ack_sent.wait(2)
+            self.assertTrue(ack_delivered.wait(5), "取材完成前未收到受理话的发送回执")
             return {"完成": True}
+
         def fake_text(system, user, **kw):
-            if "本群取材受理" in user:
-                ack_sent.set()
-                return "好嘞，我去翻翻群里之前的记录哈。"
-            return "翻了下没找到够下结论的记录。"
+            return ack if "本群取材受理" in user else answer
+
+        send_text = self.fixture.backend.send_text
+
+        def capture_delivery(room, text):
+            sent = send_text(room, text)
+            if sent and ack in text:
+                ack_delivered.set()
+            return sent
+
         model.complete_json.side_effect = slow_plan
         model.complete_text.side_effect = fake_text
         self.ctx._jev = Mock()
         self.ctx._jev.noul.return_value = [0.95, 0.02]
-        with patch("plugins.mention_chat.RESEARCH_ACK_DELAY", 0), \
-             patch("plugins.mention_chat.material_needs", return_value=MaterialIntent(False, "人物详析")):
+        with (patch("plugins.mention_chat.RESEARCH_ACK_DELAY", 0),
+              patch("plugins.mention_chat.material_needs", return_value=MaterialIntent(False, "人物详析")),
+              patch.object(self.fixture.backend, "send_text", side_effect=capture_delivery)):
             self._reply(message, message.text)
-        self.assertTrue(ack_sent.is_set())
-        texts = [v for _, v in self.fixture.backend.texts]
-        self.assertTrue(any("翻翻群里之前的记录" in t for t in texts))
+        self.assertTrue(ack_delivered.is_set())
+        self.assertEqual([text.rsplit("\n", 1)[-1] for _, text in self.fixture.backend.texts], [ack, answer])
 
     def test_room_research_preserves_time_to_write_from_earlier_evidence(self):
         self.fixture.message("路线定了，走北门。", sender="wxid_other")
@@ -794,3 +868,50 @@ class ChatEvidenceTests(unittest.TestCase):
         }
         intent = material_needs(judge, "搜索今天相关的历史记录 点评我和方脸的争论", snapshot, None, None)
         self.assertEqual(intent.history, "topic")
+
+    def test_history_probability_splits_route_at_the_exact_decimal_threshold(self):
+        from types import SimpleNamespace
+        from wxbot_framework.conversation.answer_material import material_needs
+
+        snapshot = SimpleNamespace(speaker_name="测试群友", generation=1, history=())
+        judge = Mock()
+        decisions = {"scope": {"research": 1.0}, "public": {"yes": 0.0}, "correction": {"yes": 0.0}}
+        names = ("topic", "person", "bot")
+        for total in (64, 65, 66):
+            for topic in range(total + 1):
+                for person in range(total - topic + 1):
+                    bot = total - topic - person
+                    with self.subTest(total=total, topic=topic, person=person, bot=bot):
+                        scores = (topic, person, bot)
+                        distribution = {name: score / 100 for name, score in zip(names, scores)}
+                        judge.choices.return_value = {**decisions, "history": {
+                            **distribution, "material": 0, "none": (100 - total) / 100,
+                        }}
+                        intent = material_needs(judge, "明确委托查群聊历史", snapshot, None, None)
+                        winner = names[scores.index(max(scores))] if total >= 65 else ""
+                        self.assertEqual((intent.history, intent.route),
+                                         (winner, "群内取材" if winner else "按需"))
+
+    def test_history_probability_preserves_fractional_scores_and_material_fallback(self):
+        from types import SimpleNamespace
+        from wxbot_framework.conversation.answer_material import material_needs
+
+        snapshot = SimpleNamespace(speaker_name="测试群友", generation=1, history=())
+        judge = Mock()
+        for topic, person, bot, material, expected in (
+            (0.05999999999999999, 0.59, 0, 0, ("", "按需")),
+            (0.06000000000000001, 0.59, 0, 0, ("person", "群内取材")),
+            (0.32499999999999996, 0.325, 0, 0, ("", "按需")),
+            (0.325, 0.325, 0, 0, ("topic", "群内取材")),
+            (0.01, 0.04, 0.06, 0.54, ("", "群内取材")),
+            (0.01, 0.04, 0.06, 0.5399999999999999, ("", "按需")),
+        ):
+            with self.subTest(topic=topic, person=person, bot=bot, material=material):
+                judge.choices.return_value = {
+                    "scope": {"research": 1.0},
+                    "history": {"topic": topic, "person": person, "bot": bot, "material": material,
+                                "none": 1 - (topic + person + bot + material)},
+                    "public": {"yes": 0.0}, "correction": {"yes": 0.0},
+                }
+                intent = material_needs(judge, "明确委托查群聊资料", snapshot, None, None)
+                self.assertEqual((intent.history, intent.route), expected)

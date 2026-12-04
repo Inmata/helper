@@ -8,6 +8,7 @@ import unittest
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from PIL import Image
 
@@ -538,6 +539,29 @@ class ImageGenerationTests(unittest.TestCase):
         self.wait_done()
         self.assertEqual(sum(c["name"] == "generate_image" for c in self.server.calls), 1)
 
+    def test_progress_wording_uses_the_requesters_active_job_without_another_drawing(self):
+        for sender, question in (("wxid_member", "图呢？"), ("wxid_second", "画不出来？")):
+            with self.subTest(sender=sender, question=question):
+                scene = ImageGenerationTests()
+                scene.setUp()
+                try:
+                    scene.server.release.clear()
+                    scene.plugin.on_message(scene.message(sender=sender), scene.ctx)
+                    self.assertTrue(scene.server.waiting.wait(2))
+                    progress = scene.message(question, sender=sender)
+                    scene.plugin.on_message(progress, scene.ctx)
+                    scene.wait_for(lambda: not scene.plugin._status.busy())
+                    waiting_texts = [text for _, text in scene.backend.texts]
+                    scene.server.release.set()
+                    scene.wait_done()
+                    self.assertEqual(sum(c["name"] == "generate_image" for c in scene.server.calls), 1)
+                    self.assertEqual(scene.backend.images, [(ROOM, PNG)])
+                    self.assertTrue(any("生成服务" in text and "返回" in text for text in waiting_texts),
+                                    waiting_texts)
+                finally:
+                    scene.tearDown()
+                    scene.doCleanups()
+
     def test_plain_edit_cannot_bind_an_expired_or_unconfirmed_delivery(self):
         self.plugin.on_message(self.message(), self.ctx)
         self.wait_done()
@@ -631,6 +655,41 @@ class ImageGenerationTests(unittest.TestCase):
                 else:
                     draw.assert_not_called()
                     chat.assert_called_once()
+
+    def test_quoted_battle_comment_delivers_text_even_when_initial_classifier_favors_drawing(self):
+        self.reference_fixture("battle-result", sender=self.members.account)
+        summary = "这场战况确实有点惨。"
+        message = self.message("后续图 结果一个没杀", data={"quote": {
+            "ref_type": "3", "svrid": "battle-result", "chatusr": self.members.account,
+        }})
+        write = self.ctx._llm.complete_text
+
+        def complete(system, user, **options):
+            if "实际状态" in user:
+                return write(system, user, **options)
+            return summary
+
+        def plan(system, user, **options):
+            payload = json.loads(user)
+            if "当前发言" in payload:
+                return {"动作": "edit"}
+            return {"绘图指令": "在原图上补画下一幕"}
+
+        def initial(state, questions, **options):
+            if "当前艾特正文" in state:
+                return [0.62, 0.01, 0.01, 0.01, 0.01, 0.01][:len(questions)]
+            return [0.01] * len(questions)
+
+        with (patch.object(self.ctx._jev, "noul", side_effect=initial),
+              patch.object(self.ctx._jev, "choice", create=True,
+                           return_value={"image": 0.02, "text": 0.97, "clarify": 0.01}),
+              patch.object(self.ctx._llm, "complete_json", side_effect=plan),
+              patch.object(self.ctx._llm, "complete_text", side_effect=complete)):
+            self.plugin.on_message(message, self.ctx)
+            self.wait_done()
+        drawings = [call["arguments"] for call in self.server.calls if call["name"] == "generate_image"]
+        self.assertEqual((drawings, len(self.backend.images)), ([], 0))
+        self.assertEqual([strip_at_labels(text) for _, text in self.backend.texts], [summary])
 
     def test_low_image_score_routes_comic_once_and_keeps_only_requester_context(self):
         prior = self.message("我想做侦探题材")
@@ -728,28 +787,80 @@ class ImageGenerationTests(unittest.TestCase):
         self.assertEqual(self.backend.images, [(ROOM, PNG)])
 
     def test_1310_quoted_continuation_keeps_base_when_source_judge_prefers_recent_pictures(self):
-        target, _ = self.reference_fixture("quoted-result", sender=self.members.account)
-        self.reference_fixture("later", sender="wxid_other")
-        message = self.message("帮我画一张后续图，结果一个没杀", data={"quote": {
-            "ref_type": "3", "svrid": "quoted-result", "chatusr": self.members.account,
+        cases = (
+            ("wxid_other",),
+            ("wxid_member",),
+            (self.members.account,),
+            ("wxid_other", self.members.account, "wxid_member"),
+            ("wxid_member", self.members.account, "wxid_other"),
+        )
+        for index, senders in enumerate(cases):
+            with self.subTest(later_senders=senders):
+                scene = ImageGenerationTests()
+                scene.setUp()
+                try:
+                    scene._assert_quoted_continuation(index, senders)
+                finally:
+                    scene.tearDown()
+                    scene.doCleanups()
+
+    def _assert_quoted_continuation(self, index, senders):
+        target_id = f"quoted-result-{index}"
+        target, _ = self.reference_fixture(target_id, sender=self.members.account)
+        for position, sender in enumerate(senders):
+            path, _ = self.reference_fixture(f"later-{index}-{position}", sender=sender)
+            Image.new("RGB", (2, 2), (index, position, 255)).save(path)
+        query = "帮我画一张后续图，结果一个没杀"
+        message = self.message(query, data={"quote": {
+            "ref_type": "3", "svrid": target_id, "chatusr": self.members.account,
         }})
         decisions = [
             {"画面参考": {"whole": 1}, "任务范围": {"direct": 1, "plan": 0}},
             {"画面参考": {"previous": 0.47, "quote": 0.32, "planning": 0.11}},
         ]
-        with (patch.object(self.ctx._jev, "noul", return_value=[0.64, 0.9, 0.03, 0.17, 0.05]),
+        def judge(state, questions, **options):
+            if "逐张读取的画面" in state:
+                return [0.01, 0.98] + [0.01] * (len(questions) - 2)
+            return [0.64, 0.9, 0.03, 0.17, 0.05]
+
+        with (patch.object(self.ctx._jev, "noul", side_effect=judge),
               patch.object(self.ctx._jev, "choice", create=True,
                            return_value={"image": 0.98, "text": 0.01, "clarify": 0.01}),
               patch.object(self.ctx._jev, "choices", side_effect=decisions),
-              patch.object(self.ctx.magpie, "analyze_image") as inspect):
+              patch.object(self.ctx._llm, "complete_json",
+                           return_value={"澄清问题": "想用哪张图作底图？"}),
+              patch.object(self.ctx.magpie, "analyze_image", return_value=SimpleNamespace(text="候选画面")) as inspect):
             self.plugin.on_message(message, self.ctx)
             self.wait_done()
-        inspect.assert_not_called()
         draws = [row["arguments"] for row in self.server.calls if row["name"] == "generate_image"]
-        self.assertEqual(len(draws), 1)
+        self.assertEqual(len(draws), 1, self.backend.texts)
         self.assertEqual(draws[0]["reference_images"], [str(target)])
+        inspect.assert_not_called()
         self.assertIn("第1张是待修改的底图", draws[0]["prompt"])
-        self.assertIn("帮我画一张后续图，结果一个没杀", draws[0]["prompt"])
+        self.assertIn(query, draws[0]["prompt"])
+        self.assertEqual(self.backend.images, [(ROOM, PNG)])
+
+    def test_quoted_continuation_puts_base_before_the_named_person_reference(self):
+        self.knowledge.entity(ROOM, "小栗", pinned=True)
+        target, _ = self.reference_fixture("quoted-scene", sender=self.members.account)
+        portrait, _ = self.reference_fixture("later-person", sender="wxid_other")
+        Image.new("RGB", (2, 2), (0, 0, 255)).save(portrait)
+        message = self.message("/生图 后续图 小栗站在原背景里，样子参考刚发的那张", data={
+            "quote": {"ref_type": "3", "svrid": "quoted-scene", "chatusr": self.members.account},
+        })
+        decisions = [
+            {"小栗": {"whole": 1}, "画面参考": {"whole": 1}, "待修改底图": {"whole": 1},
+             "任务范围": {"direct": 1, "plan": 0}},
+            {"小栗": {"previous": 1}, "画面参考": {"quote": 1}, "待修改底图": {"absent": 1, "quote": 0}},
+        ]
+        with (patch.object(self.ctx._jev, "choices", side_effect=decisions),
+              patch.object(self.ctx._jev, "choice", create=True, return_value={"I2": 1})):
+            self.plugin.on_message(message, self.ctx)
+            self.wait_done()
+        draws = [call["arguments"] for call in self.server.calls if call["name"] == "generate_image"]
+        self.assertEqual(len(draws), 1, self.backend.texts)
+        self.assertEqual(draws[0]["reference_images"], [str(target), str(portrait)])
+        self.assertIn("第1张是待修改的底图", draws[0]["prompt"])
         self.assertEqual(self.backend.images, [(ROOM, PNG)])
 
     def test_quoted_redraw_starts_new_generation_after_previous_image_was_sent(self):
@@ -879,7 +990,13 @@ class ImageGenerationTests(unittest.TestCase):
             "用张姐的档案照，把引用图里那个人的脸替换掉，照旧保留衣服和发型",
         )
         expected = []
-        with (patch.object(self.ctx._jev, "choices", side_effect=decisions * len(requests)) as judge,
+        selections = iter(decisions * len(requests))
+
+        def choose(state, questions, **options):
+            scores = next(selections)
+            return {key: scores[key] for key in questions}
+
+        with (patch.object(self.ctx._jev, "choices", side_effect=choose) as judge,
               patch.object(self.ctx._llm, "complete_json", side_effect=TimeoutError) as planner):
             for index, request in enumerate(requests):
                 native_id = f"target-{index}"
@@ -895,6 +1012,7 @@ class ImageGenerationTests(unittest.TestCase):
             self.assertIn("第1张是待修改的底图", args["prompt"])
             self.assertIn("人物外貌参考：第2张是张姐", args["prompt"])
             self.assertIn(request, args["prompt"])
+        self.assertEqual(self.backend.images, [(ROOM, PNG)] * len(requests))
         self.assertEqual(judge.call_count, 4)
         planner.assert_not_called()
 
@@ -1208,6 +1326,41 @@ class ImageGenerationTests(unittest.TestCase):
                          [[str(path)]])
         self.assertFalse(any("未受理" in text for _, text in self.backend.texts))
 
+    def test_running_command_uses_the_requesters_later_explicit_quote_over_other_candidates(self):
+        cases = (("wxid_member", "first"), ("wxid_second", "second"))
+        for sender, target in cases:
+            with self.subTest(sender=sender, target=target):
+                scene = ImageGenerationTests()
+                scene.setUp()
+                started, release = threading.Event(), threading.Event()
+                try:
+                    pictures = {name: scene.reference_fixture(name, sender="wxid_other")[0]
+                                for name in ("first", "second")}
+                    command = "/生图 把这张脸画成水彩"
+
+                    def plan(system, user, **options):
+                        if not started.is_set():
+                            started.set()
+                            release.wait(4)
+                        return {"绘图指令": "水彩肖像", "群聊参考图数": 1}
+
+                    with patch.object(scene.ctx._llm, "complete_json", side_effect=plan):
+                        scene.plugin.on_message(scene.message(command, sender=sender), scene.ctx)
+                        self.assertTrue(started.wait(3))
+                        scene.plugin.on_message(scene.message(command, sender=sender), scene.ctx)
+                        scene.plugin.on_message(scene.message(command, sender=sender, data={
+                            "quote": {"ref_type": "3", "svrid": target},
+                        }), scene.ctx)
+                        release.set()
+                        scene.wait_done()
+                    sent = [c["arguments"]["reference_images"] for c in scene.server.calls if c["name"] == "generate_image"]
+                    self.assertEqual(sent, [[str(pictures[target])]])
+                    self.assertEqual(scene.backend.images, [(ROOM, PNG)])
+                finally:
+                    release.set()
+                    scene.tearDown()
+                    scene.doCleanups()
+
     def test_collective_paraphrase_reloads_new_portraits_without_restart(self):
         first = self.portrait(self.knowledge.entity(ROOM, "小枫", pinned=True))
         second = self.knowledge.entity(ROOM, "小栗", pinned=True)
@@ -1509,10 +1662,11 @@ class ImageGenerationTests(unittest.TestCase):
             self.plugin.on_message(self.message("@机器人\u2005" + question, data=mention), self.ctx)
             self.server.release.set()
             self.wait_done()
+        instructions = [call["arguments"]["prompt"] for call in self.server.calls if call["name"] == "generate_image"]
+        self.assertEqual(instructions, ["水彩绘制一只橘猫，浅色背景"])
+        self.assertEqual(self.backend.images, [(ROOM, PNG)])
         chat.assert_called_once()
         self.assertEqual(chat.call_args.args[2], question)
-        self.assertEqual(sum(c["name"] == "generate_image" for c in self.server.calls), 1)
-        self.assertEqual(self.backend.images, [(ROOM, PNG)])
         receipt = self.members.connection().execute(
             "SELECT source_id,revision FROM reply_receipts WHERE kind='image' AND status='submitted'").fetchone()
         self.assertEqual(tuple(receipt), (self.members.message_id(original), 0))

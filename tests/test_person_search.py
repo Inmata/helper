@@ -75,6 +75,49 @@ class PersonSearchTests(unittest.TestCase):
         self.assertIsNone(evidence.requested_history('你说得确实有道理'))
         self.assertIsNone(evidence.requested_history('他的微信昵称叫什么？'))
 
+    def test_homonym_record_order_cannot_choose_an_account_without_a_clue(self):
+        for index, reverse in enumerate((False, True)):
+            bound = f'wxid_bound_{index}'
+            unbound = f'wxid_unbound_{index}'
+            name = f'重名同学{index}'
+            old_name = f'旧称呼{index}'
+            self.store.register(name, daily.ROOM, bound)
+            words = {
+                bound: (f'绑定账号原话{index}', f'绑定账号后来原话{index}'),
+                unbound: (f'未绑定账号原话{index}',),
+            }
+            native_ids = {bound: str(800 + index * 2), unbound: str(801 + index * 2)}
+            accounts = (unbound, bound) if reverse else (bound, unbound)
+            for account in accounts:
+                self.say(words[account][0], account, sender_wechat_name=old_name if account == bound else name,
+                         native_message_id=native_ids[account])
+            self.say(words[bound][1], bound, sender_wechat_name=name)
+
+            for clue, target in ((name, None), ('本次艾特', bound), ('本次艾特', unbound),
+                                 ('引用作者', bound), ('引用作者', unbound)):
+                with self.subTest(reverse=reverse, clue=clue, target=target):
+                    data = {}
+                    if clue == '本次艾特':
+                        data['at_members'] = [daily.ROBOT, target] if reverse else [target, daily.ROBOT]
+                    elif clue == '引用作者':
+                        data['quote'] = {'svrid': native_ids[target], 'chatusr': target}
+                    evidence = self.evidence(f'查查{clue}以前的原话', **data)
+                    result = evidence.find_people(clue)
+                    if target is None:
+                        self.assertEqual(result['状态'], '需要消歧')
+                        self.assertEqual({evidence.people[c['人物编号']]['wxid'] for c in result['候选']},
+                                         {bound, unbound})
+                        for candidate in result['候选']:
+                            with self.assertRaises(ContextToolError):
+                                evidence.search_messages(speaker=candidate['人物编号'])
+                    else:
+                        self.assertEqual(result['状态'], '唯一')
+                        candidate, = result['候选']
+                        speaker = candidate['人物编号']
+                        self.assertEqual(evidence.people[speaker]['wxid'], target)
+                        self.assertEqual([r['内容'] for r in evidence.search_messages(speaker=speaker)['消息']],
+                                         list(words[target]))
+
     def test_actual_mention_and_quote_author_are_available_without_a_name(self):
         self.say('无昵称成员亲口说的', 'wxid_unnamed', native_message_id='21098')
         mentioned = self.evidence('查一下他的聊天记录', at_members=[daily.ROBOT, 'wxid_unnamed'])

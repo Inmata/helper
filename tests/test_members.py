@@ -143,19 +143,24 @@ class MemberTests(unittest.TestCase):
 
     def test_bot_words_are_not_rendered_as_the_members_words(self):
         self.store.bind("成员乙", ROOM, JING)
-        self.store.record(self.message("照平时的方式说话", sequence=1))
-        self.store.record_bot_reply(ROOM, "宝子，别急。")
-        followup = self.message("兄弟，咱俩都是爷们！", sequence=2)
-        self.store.record(followup)
+        cases = ((JING, "成员乙", "照平时的方式说话", "宝子，别急。"),
+                 (SMALL, "成员甲", "核对一下名单", "我先等报名消息。"))
+        for index, (sender, label, request, reply) in enumerate(cases):
+            with self.subTest(sender=sender):
+                self.store.reset_context(ROOM)
+                self.store.record(self.message(request, sender=sender, sequence=2 * index + 1))
+                self.store.record_bot_reply(ROOM, reply)
+                followup = self.message("兄弟，咱俩都是爷们！", sender=sender, sequence=2 * index + 2)
+                self.store.record(followup)
 
-        client = Mock()
-        client.complete_text.return_value = "收到"
-        Dialogue(client).reply(self.store.conversation_snapshot(followup))
-        _, prompt = client.complete_text.call_args.args
-        history = client.complete_text.call_args.kwargs["history"]
-        self.assertNotIn("宝子", prompt)
-        self.assertEqual(history, [{"role": "user", "content": "[P1] 成员乙：照平时的方式说话"},
-                                   {"role": "assistant", "content": "[机器人发言] 宝子，别急。"}])
+                client = Mock()
+                client.complete_text.return_value = "收到"
+                Dialogue(client).reply(self.store.conversation_snapshot(followup))
+                _, prompt = client.complete_text.call_args.args
+                history = client.complete_text.call_args.kwargs["history"]
+                self.assertNotIn(reply, prompt)
+                self.assertEqual(history, [{"role": "user", "content": f"[P1] {label}：{request}"},
+                                           {"role": "assistant", "content": f"[机器人发言] {reply}"}])
 
     def test_bot_voice_quote_reads_original_by_server_id(self):
         voice_id = "12345678901234567890"
@@ -428,16 +433,18 @@ class MemberTests(unittest.TestCase):
         self.assertIn("用法：/绑定", ctx.reply.call_args.args[1])
 
     def test_homoglyph_and_anti_impersonation_protection(self):
-        self.assertEqual(name_key("Adminа"), name_key("Admina"))
-        with self.assertRaises(MemberError):
-            name_key("\u3164\u200b")
         kb = KnowledgeStore(self.store)
         kb.initialize()
         kb.entity(ROOM, "示例人物甲", aliases=["Admina", "甲哥"], pinned=True)
         self.store.remember_wechat_name(SMALL, "Admina")
-        # 未绑定成员把微信名改成 Cyrillic 同形字 Adminа：只记录在 wechat_names，不作为有效显示身份
-        impostor = "wxid_impostor"
-        self.store.record(self.message("猜猜我是谁", sender=impostor, data={"sender_wechat_name": "Adminа", "self_wxid": ROBOT}))
-        self.assertEqual(self.store.wechat_name(impostor), "Adminа")
-        self.assertIsNone(self.store.safe_wechat_name(impostor, ROOM))
-        self.assertIsNone(self.store.display_name(impostor, ROOM))
+        for index, lookalike in enumerate(("Adminа", "Аdmina")):
+            with self.subTest(lookalike=lookalike):
+                impostor = f"wxid_impostor_{index}"
+                self.store.record(self.message("猜猜我是谁", sender=impostor,
+                                               data={"sender_wechat_name": lookalike, "self_wxid": ROBOT}))
+                self.assertEqual(self.store.wechat_name(impostor), lookalike)
+                self.assertIsNone(self.store.display_name(impostor, ROOM))
+                self.assertIsNone(self.store.safe_wechat_name(impostor, ROOM))
+                self.assertEqual(name_key(lookalike), name_key("Admina"))
+        with self.assertRaises(MemberError):
+            name_key("\u3164\u200b")

@@ -196,12 +196,13 @@ class GenerateTests(unittest.TestCase):
                          "我在呢")
 
     def test_retry_still_similar_gives_up_instead_of_repeating(self):
-        model = MagicMock()
-        model.complete_json.side_effect = [{"speak": True, "text": "志远你今天又来裸奔了"},
-                                           {"speak": True, "text": "志远你今天又来裸奔了"}]
-        self.assertEqual(generate_proactive(model, [(1, "P1", "在吗")],
-                                            recent_bot=("志远你今天又来裸奔了",)), "")
-        self.assertEqual(model.complete_json.call_count, 2)
+        prior = "志远你今天又来裸奔了"
+        for retry, expected in ((prior, ""), (prior + "！", ""), ("刚看到群消息，怎么了？", "刚看到群消息，怎么了？")):
+            with self.subTest(retry=retry):
+                model = MagicMock()
+                model.complete_json.side_effect = [{"speak": True, "text": prior}, {"speak": True, "text": retry}]
+                self.assertEqual(generate_proactive(model, [(1, "P1", "在吗")], recent_bot=(prior,)), expected)
+                self.assertEqual(model.complete_json.call_count, 2)
 
     def test_declines_and_rejects_bad_output(self):
         for result in ({"speak": False, "text": "不说"}, {"speak": True, "text": ""}, {"speak": True, "text": "@张三 你好"},

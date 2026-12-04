@@ -216,14 +216,19 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_startup_notice_reannounces_after_text_changes(self):
         k = self.kb()
-        options = {"id": "test-version", "room": ROOM, "text": "第一版更新说明。"}
-        self.assertTrue(StartupNotice(k, self.service, options).send())
-        self.assertFalse(StartupNotice(k, self.service, options).send())
-        changed = {**options, "text": "第二版更新说明，这次修好了成语接龙。"}
-        self.assertTrue(StartupNotice(k, self.service, changed).send())
-        self.assertFalse(StartupNotice(k, self.service, changed).send())
-        self.assertEqual(len(self.backend.sent), 2)
-        self.assertEqual(self.backend.sent[-1][1], changed["text"])
+        cases = ((ROOM, "第一版更新说明。", "第二版更新说明，这次修好了成语接龙。"),
+                 (OTHER_ROOM, "更新完成。", "更新完成！"))
+        for room, before, after in cases:
+            with self.subTest(room=room):
+                self.backend.sent.clear()
+                options = {"id": "test-version", "room": room, "text": before}
+                self.assertTrue(StartupNotice(k, self.service, options).send())
+                self.assertFalse(StartupNotice(k, self.service, options).send())
+                changed = {**options, "text": after}
+                self.assertEqual(StartupNotice(k, self.service, changed).status(), "pending")
+                self.assertTrue(StartupNotice(k, self.service, changed).send())
+                self.assertFalse(StartupNotice(k, self.service, changed).send())
+                self.assertEqual(self.backend.sent, [(room, before), (room, after)])
 
     def test_notice_status_and_retry_use_the_text_version_key(self):
         k = self.kb()
@@ -253,13 +258,19 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_notice_retries_unconfirmed_result_on_next_start(self):
         k = self.kb()
-        options = {"id": "uncertain", "room": ROOM, "text": "更新完成。"}
-        broken = Mock(session_id="test", send_text=Mock(side_effect=RuntimeError("断线")))
-        self.assertFalse(StartupNotice(k, broken, options).send())
-        self.assertEqual(StartupNotice(k, broken, options).status(), "unknown")
-        self.assertTrue(StartupNotice(k, self.service, options).send())
-        self.assertEqual(StartupNotice(k, self.service, options).status(), "sent")
-        self.assertEqual(len(self.backend.sent), 1)
+        for room, outcome in ((ROOM, RuntimeError("断线")), (OTHER_ROOM, False)):
+            with self.subTest(room=room):
+                self.backend.sent.clear()
+                options = {"id": "uncertain", "room": room, "text": "更新完成。"}
+                broken = Mock(session_id="test", send_text=Mock(side_effect=[outcome]))
+                notice = StartupNotice(k, broken, options)
+                self.assertFalse(notice.send())
+                self.assertEqual(notice.status(), "unknown")
+                self.assertFalse(notice.send())
+                self.assertEqual(broken.send_text.call_count, 1)
+                self.assertTrue(StartupNotice(k, self.service, options).send())
+                self.assertEqual(StartupNotice(k, self.service, options).status(), "sent")
+                self.assertEqual(self.backend.sent, [(room, options["text"])])
 
     def test_notice_waits_for_connection_without_spending_the_attempt(self):
         k = self.kb()
@@ -304,6 +315,21 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(lines.startswith("unknown：作者 Inmata；PR 提交者 Inmata"))
         self.assertTrue(lines.endswith("zeta：作者 作者；PR 提交者 提交者；实际贡献者 贡献者"))
 
+    def test_published_idiom_manifest_supplies_the_pr_author_and_contributors(self):
+        k = self.kb()
+        idiom, member = "idiom_chain", "member_identity"
+        for index, plugins in enumerate(([idiom, member], [member, idiom])):
+            with self.subTest(plugins=plugins):
+                notice = {"id": f"credits-{index}", "room": ROOM, "text": "功能更新", "plugins": plugins}
+                queue = AnnouncementQueue(k, self.service, [notice], run_id=f"credits-{index}")
+                self.assertTrue(queue.send())
+                _, body = self.backend.sent[-1]
+                summary, *credits = body.splitlines()
+                self.assertEqual(summary, "功能更新")
+                self.assertEqual([line.split("：", 1)[0] for line in credits], plugins)
+                self.assertEqual(credits[plugins.index(idiom)],
+                                 "idiom_chain：作者 Inmata；PR 提交者 Acetab；实际贡献者 Inmata、Acetab")
+
     def test_announcement_queue_continues_after_unknown_and_keeps_attempt_history(self):
         k = self.kb()
         notices = [
@@ -326,14 +352,18 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_announcement_already_sent_is_skipped_on_next_run_and_can_be_resent(self):
         k = self.kb()
-        notice = {"id": "once", "room": ROOM, "text": "只发一次", "plugins": []}
-        first = AnnouncementQueue(k, self.service, [notice], run_id="run-1")
-        self.assertTrue(first.send())
-        second = AnnouncementQueue(k, self.service, [notice], run_id="run-2")
-        self.assertFalse(second.send())
-        self.assertEqual(len(self.backend.sent), 1)
-        self.assertTrue(second.resend("once"))
-        self.assertEqual(len(self.backend.sent), 2)
+        for index, room in enumerate((ROOM, OTHER_ROOM)):
+            with self.subTest(room=room):
+                self.backend.sent.clear()
+                notice = {"id": f"once-{index}", "room": room, "text": "只发一次", "plugins": []}
+                first = AnnouncementQueue(k, self.service, [notice], run_id="run-1")
+                self.assertTrue(first.send())
+                second = AnnouncementQueue(k, self.service, [notice], run_id="run-2")
+                self.assertFalse(second.send())
+                expected = (room, notice["text"] + "\n")
+                self.assertEqual(self.backend.sent, [expected])
+                self.assertTrue(second.resend(notice["id"]))
+                self.assertEqual(self.backend.sent, [expected, expected])
 
     def test_announcement_unknown_result_is_retried_on_next_run(self):
         k = self.kb()
@@ -561,8 +591,8 @@ class MaintenanceTests(unittest.TestCase):
                        (ROBOT, "restore", k.now()))
         with self.assertLogs("Upgrade", level="WARNING"):
             apply_upgrade(k, path)
-        self.assertIsNone(k.connection().execute(
-            "SELECT 1 FROM applied_upgrades WHERE upgrade_id='restore'").fetchone())
+            self.assertIsNone(k.connection().execute(
+                "SELECT 1 FROM applied_upgrades WHERE upgrade_id='restore'").fetchone())
         self.assertEqual(k.find_person(ROOM, "错误别名")["id"], unrelated["id"])
         k.change_identity(ROOM, unrelated["id"], OWNER, alias="错误别名", remove=True)
         k.change_identity(ROOM, entity["id"], OWNER, alias="错误别名")
@@ -585,13 +615,13 @@ class MaintenanceTests(unittest.TestCase):
                   "maintenance": {"upgrade_file": path.name}, "memory": {"seed_file": seed.name}}
         with self.assertLogs("Upgrade", level="WARNING"):
             members, k = open_knowledge(config, self.root)
-        try:
-            self.assertNotEqual(k.find_person(ROOM, "新名甲")["id"], old["id"])
-            self.assertEqual(k.find_person(ROOM, "错误别名")["id"], old["id"])
-            self.assertIsNone(k.connection().execute(
-                "SELECT 1 FROM applied_upgrades WHERE upgrade_id='restore'").fetchone())
-        finally:
-            members.close()
+            try:
+                self.assertNotEqual(k.find_person(ROOM, "新名甲")["id"], old["id"])
+                self.assertEqual(k.find_person(ROOM, "错误别名")["id"], old["id"])
+                self.assertIsNone(k.connection().execute(
+                    "SELECT 1 FROM applied_upgrades WHERE upgrade_id='restore'").fetchone())
+            finally:
+                members.close()
 
     def test_upgrade_preserves_deliberately_readded_alias_on_legacy_completion(self):
         k = self.kb()
@@ -607,6 +637,43 @@ class MaintenanceTests(unittest.TestCase):
         k.change_identity(ROOM, entity["id"], OWNER, alias="旧别名")
         self.assertFalse(apply_upgrade(k, path))
         self.assertEqual(k.find_person(ROOM, "旧别名")["id"], entity["id"])
+
+    def test_legacy_completion_repairs_only_unaudited_aliases_across_restarts(self):
+        k = self.kb()
+        room_config = {"wechat_account": ROBOT, "members_config_file": self.path.name}
+        for index, reverse in enumerate((False, True)):
+            path = self.root / f"legacy-{index}.json"
+            name_kept, name_pending = f"甲{index}", f"乙{index}"
+            kept, pending = f"手工补回{index}", f"漏修称呼{index}"
+            shared = f"保留称呼{index}"
+            removals = [(name_kept, [kept]), (name_pending, [pending])]
+            if reverse:
+                removals.reverse()
+            path.write_text(json.dumps({"id": path.stem, "account": ROBOT, "room": ROOM,
+                                        "remove_aliases": dict(removals)}), encoding="utf-8")
+            preserved = k.entity(ROOM, name_kept, aliases=[kept], pinned=True)
+            repaired = k.entity(ROOM, name_pending, aliases=[pending, shared], pinned=True)
+            k.change_identity(ROOM, preserved["id"], OWNER, alias=kept, remove=True)
+            self.now += timedelta(seconds=1)
+            with k.connection() as db:
+                k.entity_audit(ROOM, preserved["id"], "local-upgrade", "remove-aliases", preserved, [])
+                db.execute("INSERT INTO applied_upgrades(account,upgrade_id,applied_at) VALUES(?,?,?)",
+                           (ROBOT, path.stem, k.now()))
+            k.change_identity(ROOM, preserved["id"], OWNER, alias=kept)
+
+            for startup in range(2):
+                with self.subTest(reverse=reverse, startup=startup):
+                    members, reopened = open_knowledge(
+                        {**room_config, "maintenance": {"upgrade_file": path.name}}, self.root)
+                    try:
+                        self.assertIsNone(reopened.resolve_person(ROOM, pending))
+                        self.assertEqual(reopened.find_person(ROOM, kept)["id"], preserved["id"])
+                        self.assertEqual(reopened.find_person(ROOM, shared)["id"], repaired["id"])
+                        self.assertIsNotNone(reopened.connection().execute(
+                            "SELECT 1 FROM applied_upgrades WHERE account=? AND upgrade_id=?",
+                            (ROBOT, path.stem)).fetchone())
+                    finally:
+                        members.close()
 
     def test_verified_nickname_denial_cleans_directory_memory_and_restored_seed(self):
         k = self.kb()

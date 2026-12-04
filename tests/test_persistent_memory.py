@@ -653,6 +653,23 @@ class HourlyTests(unittest.TestCase):
         self.assertEqual(scheduler.model.client.complete_json.call_count, 1)
         self.assertEqual(self.candidate_statuses(scheduler), ["sent"])
 
+    def test_end_of_activity_window_leaves_recent_conversation_unsent(self):
+        for end_hour in (12, 23):
+            with self.subTest(end_hour=end_hour):
+                self.now = self.now.replace(hour=end_hour - 9, minute=59, second=50)
+                client = Mock(complete_json=Mock(return_value={
+                    "speak": True, "topic": "练琴", "text": "刚才聊到吉他你们最近在练什么曲子？"}))
+                scheduler = HourlyScheduler(self.kb(), self.service, client, start_hour=end_hour - 1,
+                                            end_hour=end_hour, now=lambda: self.now)
+                self.record("最近在练吉他", sender=CAT)
+                self.record("我想学一首新曲子", sender=OTHER)
+                self.backend.sent.clear()
+                self.now += timedelta(seconds=10)
+                scheduler.next_candidate[ROOM] = self.now
+                scheduler.tick()
+                self.assertEqual(self.backend.sent, [])
+                client.complete_json.assert_not_called()
+
     def test_empty_room_and_only_commands_do_not_generate(self):
         scheduler = self.scheduler()
         self.record("/help")
@@ -763,15 +780,21 @@ class HourlyTests(unittest.TestCase):
     def test_previous_run_scheduled_candidate_is_marked_missed(self):
         scheduler = self.scheduler(run_id="new-run")
         with scheduler.knowledge.lock, scheduler.knowledge.connection() as db:
-            db.execute("""INSERT INTO proactive_candidates
-                (account,room,run_id,due_at,status,anchor_id,context_generation,created_at,updated_at)
-                VALUES(?,?,?,?,'scheduled',0,0,?,?)""",
-                (ROBOT, ROOM, "old-run", self.now.isoformat(), self.now.isoformat(), self.now.isoformat()))
+            for room, offset in ((ROOM, 1), (daily.OTHER_ROOM, 0)):
+                due = self.now - timedelta(minutes=offset)
+                db.execute("""INSERT INTO proactive_candidates
+                    (account,room,run_id,due_at,status,anchor_id,context_generation,created_at,updated_at)
+                    VALUES(?,?,?,?,'scheduled',0,0,?,?)""",
+                    (ROBOT, room, "old-run", due.isoformat(), due.isoformat(), due.isoformat()))
         restarted = HourlyScheduler(scheduler.knowledge, self.service,
                                     Mock(complete_json=Mock()), now=lambda: self.now,
                                     run_id="restarted")
-        statuses = self.candidate_statuses(restarted)
-        self.assertEqual(statuses[0], "missed")
+        restarted.tick()
+        with restarted.knowledge.lock:
+            states = restarted.knowledge.connection().execute(
+                "SELECT room,status FROM proactive_candidates WHERE account=? AND run_id=?", (ROBOT, "old-run"))
+            self.assertEqual({row["room"]: row["status"] for row in states},
+                             {ROOM: "missed", daily.OTHER_ROOM: "missed"})
         self.assertEqual(restarted.model.client.complete_json.call_count, 0)
         self.assertEqual(self.backend.sent, [])
 

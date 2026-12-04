@@ -63,28 +63,35 @@ class ShutdownTests(unittest.TestCase):
         return app
 
     def test_worker_failure_does_not_skip_native_cleanup_or_other_workers(self):
-        app, order = self.app(), []
-        app._disconnect.side_effect = lambda: order.append("native") or True
-        def fail():
-            order.append("memory")
-            raise RuntimeError("模型仍在退出")
-        app.memory_worker.close.side_effect = fail
-        with self.assertRaisesRegex(RuntimeError, "桥接已清理"):
-            app.stop()
-        self.assertEqual(order, ["native", "memory"])
-        app.maintenance_router.close.assert_called_once()
-        app.hourly_scheduler.close.assert_called_once()
-        app.plugins.shutdown.assert_called_once()
-        app.members.close.assert_not_called()
+        workers = ("memory_worker", "hourly_scheduler", "maintenance_router")
+        for failed in workers:
+            with self.subTest(failed=failed):
+                app, order = self.app(), []
+                app._disconnect.side_effect = lambda: order.append("native") or True
+
+                def fail():
+                    order.append(failed)
+                    raise RuntimeError("后台服务仍在退出")
+
+                getattr(app, failed).close.side_effect = fail
+                with self.assertRaises(RuntimeError) as error:
+                    app.stop()
+                self.assertEqual(order, ["native", failed])
+                for name in workers:
+                    getattr(app, name).close.assert_called_once()
+                app.plugins.shutdown.assert_called_once()
+                app.members.close.assert_not_called()
+                self.assertIn("桥接已清理", str(error.exception))
 
     def test_native_cleanup_failure_still_closes_workers_and_preserves_database(self):
         app = self.app()
         app._disconnect.return_value = False
-        with self.assertRaisesRegex(RuntimeError, "recover_bridge.py"):
+        with self.assertRaises(RuntimeError) as error:
             app.stop()
         app.memory_worker.close.assert_called_once()
         app.plugins.shutdown.assert_called_once()
         app.members.close.assert_not_called()
+        self.assertIn("recover_bridge.py", str(error.exception))
 
     def test_pending_plugin_shutdown_reports_incomplete_and_keeps_database(self):
         app = self.app()
@@ -94,16 +101,24 @@ class ShutdownTests(unittest.TestCase):
         app.members.close.assert_not_called()
 
     def test_repeated_ctrl_c_during_cleanup_is_guarded_and_handler_restored(self):
-        app = self.app()
-        previous = signal.getsignal(signal.SIGINT)
-        def close():
-            handler = signal.getsignal(signal.SIGINT)
-            self.assertNotEqual(handler, previous)
-            handler(signal.SIGINT, None)
-        app.memory_worker.close.side_effect = close
-        app.stop()
-        self.assertEqual(signal.getsignal(signal.SIGINT), previous)
-        app.members.close.assert_called_once()
+        for count in (1, 3):
+            with self.subTest(count=count):
+                app = self.app()
+                previous = signal.getsignal(signal.SIGINT)
+
+                def close():
+                    for _ in range(count):
+                        signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+
+                app.memory_worker.close.side_effect = close
+                interrupted = False
+                try:
+                    app.stop()
+                except KeyboardInterrupt:
+                    interrupted = True
+                self.assertEqual(signal.getsignal(signal.SIGINT), previous)
+                app.members.close.assert_called_once()
+                self.assertFalse(interrupted)
 
 
 if __name__ == "__main__":

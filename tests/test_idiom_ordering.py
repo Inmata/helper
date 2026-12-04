@@ -38,6 +38,7 @@ class Backend:
     def __init__(self):
         self.before_send = lambda text: None
         self.sent = []
+        self.mentions = []
 
     def send_text(self, room, text):
         self.before_send(text)
@@ -45,7 +46,9 @@ class Backend:
         return True
 
     def send_at_text(self, room, text, members):
-        return self.send_text(room, text)
+        sent = self.send_text(room, text)
+        self.mentions.append(tuple(members))
+        return sent
 
     def stop(self):
         return True
@@ -99,10 +102,10 @@ class OrderingTests(unittest.TestCase):
         for receiver in self.receivers:
             receiver.join(timeout=5)
 
-    def emit(self, text, *, session="one", sequence=None):
+    def emit(self, text, *, session="one", sequence=None, sender=PLAYER, received_at=100):
         self.sequence += 1
-        self.app._emit(Message(text, ROOM, sender_id=PLAYER, is_group=True,
-                               session_id=session, sequence=sequence or self.sequence, received_at=100))
+        self.app._emit(Message(text, ROOM, sender_id=sender, is_group=True,
+                               session_id=session, sequence=sequence or self.sequence, received_at=received_at))
 
     def rounds(self):
         game = self.record.instance.games.get(ROOM)
@@ -139,6 +142,86 @@ class OrderingTests(unittest.TestCase):
         self.emit("大快人心")
         self.idle()
         self.assertEqual(self.rounds(), 2)
+
+    def test_round_uses_receipt_order_when_database_write_finishes_late(self):
+        late, fresh = "wxid_late_answer", "wxid_fresh_answer"
+        self.members.register("抢答者", ROOM, late)
+        self.members.register("新答者", ROOM, fresh)
+        plugin = self.record.instance
+        judge = plugin._handle.__globals__["IdiomJudge"]
+        schedules = (("judgment", False), ("send", False), ("send", True))
+        for trial, (stage, fresh_first) in enumerate(schedules, 1):
+            with self.subTest(stage=stage, fresh_first=fresh_first):
+                self.emit("退出接龙")
+                self.idle()
+                self.backend.sent.clear()
+                self.backend.mentions.clear()
+                entered, advance, recording, write = (threading.Event() for _ in range(4))
+                self.releases.extend((advance, write))
+                receive_at = time.monotonic()
+
+                def pause():
+                    entered.set()
+                    if not advance.wait(5):
+                        raise AssertionError("首轮同步超时")
+
+                def evaluate(previous, word, used):
+                    if word == "意气风发" and stage == "judgment":
+                        pause()
+                    return Verdict(True, "有效", {"意气风发": "发扬光大", "大快人心": "心口如一",
+                                                "大公无私": "私心杂念"}[word])
+
+                def before_send(text):
+                    if stage == "send" and "我接：发扬光大" in text:
+                        pause()
+
+                original_record = self.members.record
+
+                def record(message):
+                    if message.sender_id == late:
+                        recording.set()
+                        if not write.wait(5):
+                            raise AssertionError("旧答落库同步超时")
+                    return original_record(message)
+
+                self.backend.before_send = before_send
+                with patch.object(judge, "opening", return_value="一心一意"), \
+                        patch.object(judge, "evaluate", side_effect=evaluate), \
+                        patch.dict(plugin._handle.__globals__, {"time": Mock(wraps=time, monotonic=lambda: receive_at)}), \
+                        patch.object(self.members, "record", side_effect=record):
+                    self.emit("成语接龙", received_at=receive_at)
+                    self.idle()
+                    self.emit("意气风发", received_at=receive_at)
+                    self.assertTrue(entered.wait(5))
+                    receiver = threading.Thread(target=self.emit, args=("大公无私",),
+                                                kwargs={"sender": late, "received_at": receive_at})
+                    self.receivers.append(receiver)
+                    receiver.start()
+                    self.assertTrue(recording.wait(5))
+                    advance.set()
+                    self.idle()
+                    if not fresh_first:
+                        write.set()
+                        receiver.join(5)
+                        self.assertFalse(receiver.is_alive())
+                        self.idle()
+                    self.emit("大快人心", sender=fresh, received_at=receive_at)
+                    self.idle()
+                    write.set()
+                    receiver.join(5)
+                    self.assertFalse(receiver.is_alive())
+                    self.idle()
+
+                written = sorted((row["id"], row["sender_id"]) for row in self.members.recent_rows(ROOM)
+                                 if row["sender_id"] in (late, fresh))
+                expected_writes = [fresh, late] if fresh_first else [late, fresh]
+                self.assertEqual([account for _, account in written[-2:]], expected_writes)
+                self.assertEqual(len(written), 2 * trial)
+                game = plugin.games[ROOM]
+                self.assertEqual(game.chain.used, ("一心一意", "意气风发", "发扬光大", "大快人心", "心口如一"))
+                self.assertEqual(self.backend.mentions, [(PLAYER,), (fresh,)])
+                self.assertEqual(game.scores, {PLAYER: 1, fresh: 1})
+                self.assertEqual((game.rounds, game.last_player, len(self.backend.sent)), (2, "大快人心", 3))
 
     def test_capture_precedes_blocked_database_write_during_send(self):
         self.start()

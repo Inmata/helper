@@ -28,6 +28,8 @@ wire = sys.stdout.buffer
 wire.write(b'READY\\n')
 wire.flush()
 for line in sys.stdin.buffer:
+    if sys.argv[2] == 'exit_on_request':
+        sys.exit(2)
     if sys.argv[2] == 'hang':
         time.sleep(10)
     audio = b'' if sys.argv[2] == 'long' else b'audio'
@@ -187,6 +189,46 @@ class VoiceTests(unittest.TestCase):
                 recovered.synthesize.assert_called_once_with('星瞳', '再试。')
                 failed.close.assert_called_once()
                 reply.close()
+
+    def test_real_worker_recovery_delivers_only_the_next_request(self):
+        cases = ((0, 'exit'), (10, 'audio'), (0, 'exit_on_request'), (0, 'hang'))
+        launch = subprocess.Popen
+        for delay, mode in cases:
+            with self.subTest(delay=delay, mode=mode):
+                reply = VoiceReply()
+                self.addCleanup(reply.close)
+                ctx = self.context()
+                failed = Message('念这一句', '123@chatroom')
+                retry = Message('念另一句', '123@chatroom')
+                transcript = f'新请求 {delay} {mode}，你好。'
+                children = []
+                programs = iter(((delay, mode), (0, 'echo')))
+
+                def spawn(*args, **options):
+                    wait, behavior = next(programs)
+                    options['cwd'] = Path(__file__).resolve().parents[1]
+                    child = launch([sys.executable, '-u', '-c', WORKER, str(wait), behavior], **options)
+                    children.append(child)
+                    return child
+
+                with (patch.object(voice_local.subprocess, 'Popen', side_effect=spawn),
+                      patch.object(voice_local.LocalVoice, 'available_voices', return_value=('星瞳',)),
+                      patch.object(voice_local, '_WARMUP_TIMEOUT', 0.5, create=True),
+                      patch.object(voice_local, 'Queue', FastQueue)):
+                    reply.start(ctx.logger)
+                    self.assertIsNone(reply.send(failed, ctx, '失败请求', voice='星瞳', guard=nullcontext))
+                    self.assertEqual(len(children), 1)
+                    self.assertIsNotNone(children[0].poll())
+                    ctx.reply_voice.assert_not_called()
+                    self.assertEqual(reply.send(retry, ctx, transcript, voice='星瞳', guard=nullcontext),
+                                     VoiceSubmission('test-voice'))
+                    ctx.reply_voice.assert_called_once_with(
+                        retry, transcript.encode(), transcript=transcript, delivery_guard=nullcontext)
+                    self.assertEqual(len(children), 2)
+                    self.assertNotEqual(children[1].pid, children[0].pid)
+                    self.assertIsNone(children[1].poll())
+                reply.close()
+                self.assertIsNotNone(children[1].poll())
 
     def test_automatic_voice_can_finish_after_five_seconds_with_time_left_in_turn(self):
         reply = VoiceReply()

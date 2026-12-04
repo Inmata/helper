@@ -2,6 +2,7 @@
 import json
 import unicodedata
 from dataclasses import dataclass
+from decimal import Decimal
 
 from .context_tools import ContextToolError, ContextTools
 from .evidence_answer import chronological_sources, tool_view
@@ -103,10 +104,12 @@ def material_needs(judge, question, snapshot, quote, previous):
     correction = choices["correction"]["yes"] >= 0.52
     h_scores = choices["history"]
     raw_history = {k: h_scores.get(k, 0) for k in ("topic", "person", "bot")}
-    raw_total = sum(raw_history.values())
-    if raw_total >= 0.65:
+    # 按概率的十进制值求和，避免分票恰好达标时被二进制舍入压低。
+    threshold = Decimal("0.65")
+    raw_total = sum(Decimal(str(score)) for score in raw_history.values())
+    if raw_total >= threshold:
         history = max(raw_history, key=raw_history.get)
-    elif raw_total + h_scores.get("material", 0) >= 0.65:
+    elif raw_total + Decimal(str(h_scores.get("material", 0))) >= threshold:
         history = ""
         if route != "人物详析":
             route = "群内取材"

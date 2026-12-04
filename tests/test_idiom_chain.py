@@ -152,17 +152,22 @@ class IdiomPluginTests(unittest.TestCase):
         self.assertEqual(self.plugin.games[ROOM].chain.current, "一心一意")
 
     def test_players_share_one_chain_and_inherit_progress(self):
-        self.start()
-        self.send("意气风发", A)
-        self.assertEqual(self.ctx.sent[-1][2:], (A, "小明"))
-        self.assertIn("发扬光大", self.ctx.sent[-1][1])
-        # 第二位玩家接着上一位玩家报出的“大”继续，而不是回到开场成语。
-        self.ctx.llm.result["next_idiom"] = "心口如一"
-        self.send("大快人心", B)
-        self.assertEqual(self.ctx.sent[-1][2:], (B, "小红"))
-        self.assertIn("大快人心", self.ctx.sent[-1][1])
-        self.assertEqual(self.plugin.games[ROOM].chain.current, "心口如一")
-        self.assertEqual(self.plugin.games[ROOM].chain.used[-2:], ("大快人心", "心口如一"))
+        names = {A: "小明", B: "小红"}
+        for first, second in ((A, B), (B, A)):
+            with self.subTest(first=first, second=second):
+                self.ctx.llm.result = {"idiom": "一心一意"}
+                self.plugin = Plugin()
+                self.plugin.on_load(self.ctx)
+                self.start()
+                self.send("意气风发", first)
+                self.assertEqual(self.ctx.sent[-1][2:], (first, names[first]))
+                self.assertIn("发扬光大", self.ctx.sent[-1][1])
+                self.ctx.llm.result["next_idiom"] = "心口如一"
+                self.send("大快人心", second)
+                self.assertEqual(self.ctx.sent[-1][2:], (second, names[second]))
+                self.assertIn("大快人心", self.ctx.sent[-1][1])
+                self.assertEqual(self.plugin.games[ROOM].chain.current, "心口如一")
+                self.assertEqual(self.plugin.games[ROOM].chain.used[-2:], ("大快人心", "心口如一"))
 
     def test_plain_chat_is_ignored_while_game_runs(self):
         self.start()
@@ -295,6 +300,27 @@ class IdiomPluginTests(unittest.TestCase):
         members.ids["意气风发"] = 1
         self.send("意气风发", A, received_at=100.0)
         self.assertEqual(self.plugin.games[ROOM].rounds, 1)
+
+    def test_valid_answer_survives_a_reused_database_id_or_reconnected_sequence(self):
+        for session, history in (("one", True), ("two", False), ("two", True)):
+            with self.subTest(session=session, history=history):
+                self.plugin = Plugin()
+                members = FakeMembers()
+                members.latest = 10
+                members.history_enabled = history
+                self.ctx.members = members
+                self.ctx.llm.result = {"idiom": "一心一意"}
+                self.plugin.on_load(self.ctx)
+                same_tick = time.monotonic()
+                with patch("plugins.idiom_chain.time.monotonic", return_value=same_tick):
+                    self.send("成语接龙", sequence=900, received_at=same_tick)
+                    self.ctx.llm.result = {"is_idiom": True, "reason": "常见成语", "next_idiom": "发扬光大"}
+                    members.ids["意气风发"] = 1
+                    self.send("意气风发", B, session=session, sequence=1 if session == "two" else 901,
+                              received_at=same_tick)
+                self.assertIn("发扬光大", self.ctx.sent[-1][1])
+                self.assertEqual(self.ctx.sent[-1][2], B)
+                self.assertEqual(self.plugin.games[ROOM].chain.used, ("一心一意", "意气风发", "发扬光大"))
 
     def test_answer_queued_before_opening_reply_is_ignored(self):
         queued = self.receive("意气风发", received_at=100, sequence=1)
@@ -734,10 +760,17 @@ class IdiomPluginTests(unittest.TestCase):
         self.assertEqual((game.rounds, game.rescues_left, game.scores), (2, 2, {A: 2}))
 
     def test_expanded_dictionary_answer_needs_no_model(self):
-        self.start()
-        with patch.object(self.ctx.llm, "complete_json", side_effect=AssertionError("不应调用模型")):
-            self.send("意料之外")
-        self.assertEqual(self.plugin.games[ROOM].rounds, 1)
+        for word in ("意料之外", "意气扬扬", "意出望外"):
+            with self.subTest(word=word):
+                self.plugin = Plugin()
+                self.plugin.on_load(self.ctx)
+                self.start()
+                with patch.object(self.ctx.llm, "complete_json", side_effect=AssertionError("不应调用模型")):
+                    self.send(word)
+                game = self.plugin.games[ROOM]
+                self.assertEqual(game.rounds, 1)
+                self.assertEqual(game.scores, {A: 1})
+                self.assertIn(word, game.chain.used)
 
     def test_old_dictionary_dead_end_can_continue_without_rescue(self):
         self.start()

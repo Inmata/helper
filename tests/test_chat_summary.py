@@ -426,36 +426,48 @@ class DailySummaryTests(unittest.TestCase):
         self.assertIn(genuine, result)
 
     def test_saved_text_quotes_keep_the_verified_parent_message_id(self):
-        original = self.message("先核对活动的时间", sequence=100, data={"native_message_id":"10001"})
-        reply = self.message("我来核对", sequence=101, data={"native_message_id":"10002", "quote":{"svrid":"10001"}})
-        self.store.record(original)
-        self.store.record(reply)
-        snapshot = self.store.recent_snapshot(ROOM, limit=10)
-        ChatSummarizer(self.ctx.llm).summarize(snapshot, snapshot.messages, current=lambda: True)
-        first, second = self.calls[-1]["data"]
-        self.assertEqual(second["reply_to"], first["message_id"])
+        for index, (room, sender, author) in enumerate(((ROOM, CAT, OTHER), (OTHER_ROOM, OTHER, CAT))):
+            with self.subTest(room=room, sender=sender):
+                native_id = str(10001 + 2 * index)
+                original = self.message("先核对活动的时间", sender=author, room=room,
+                                        sequence=100 + 2 * index, data={"native_message_id": native_id})
+                reply = self.message("我来核对", sender=sender, room=room, sequence=101 + 2 * index,
+                                     data={"native_message_id": str(int(native_id) + 1), "quote": {"svrid": native_id}})
+                self.store.record(original)
+                self.store.record(reply)
+                snapshot = self.store.recent_snapshot(room, limit=10)
+                ChatSummarizer(self.ctx.llm).summarize(snapshot, snapshot.messages, current=lambda: True)
+                first, second = self.calls[-1]["data"]
+                parent_id = self.store.message_id(original)
+                self.assertIsNotNone(parent_id)
+                self.assertEqual(second.get("reply_to"), parent_id)
+                self.assertEqual(first.get("message_id"), parent_id)
 
     def test_mention_catch_up_uses_the_same_attribution_for_copied_apology(self):
         from wxbot_framework.conversation.dialogue import Dialogue
 
-        copied = "最近备考压力很大，戾气比较重，不好意思影响到大家了"
-        revised = "最近忙着别的事，戾气比较重，不好意思影响到大家了"
-        genuine = "对不起，我刚才弄丢了钥匙，我会补配。"
-        card = "[合并转发] 外群聊天\n11-29 20:02 外群作者：" + copied
-        self.store.record(self.message(card, data={"context_kind": "forwarded"}))
-        self.store.record(self.message(copied, sender=OTHER))
-        self.store.record(self.message(revised, sender=OTHER))
-        self.store.record(self.message(genuine))
-        context = self.store.recent_snapshot(ROOM, limit=10)
-        client = Mock(complete_text=Mock(return_value="前文有人复读，也有一条独立的道歉原话。"))
-        Dialogue(client).catch_up(context.messages, "刚才聊了什么？")
-        prompt = client.complete_text.call_args.args[1]
-        self.assertIn("外群作者：" + copied, prompt)
-        self.assertEqual(prompt.count(copied), 1)
-        self.assertIn("【复读】", prompt)
-        self.assertIn("【改写】", prompt)
-        self.assertNotIn(revised, prompt)
-        self.assertIn("【原话中的道歉措辞】：" + genuine, prompt)
+        cases = ((ROOM, CAT, OTHER, "外群作者", "备考压力很大", "忙着别的事"),
+                 (OTHER_ROOM, OTHER, CAT, "另一个作者", "加班比较多", "总在倒夜班"))
+        for room, sender, repeating, author, before, after in cases:
+            with self.subTest(room=room, author=author):
+                copied = f"最近{before}，戾气比较重，不好意思影响到大家了"
+                revised = f"最近{after}，戾气比较重，不好意思影响到大家了"
+                genuine = "对不起，我刚才弄丢了钥匙，我会补配。"
+                card = f"[合并转发] 外群聊天\n11-29 20:02 {author}：" + copied
+                self.store.record(self.message(card, sender=sender, room=room, data={"context_kind": "forwarded"}))
+                self.store.record(self.message(copied, sender=repeating, room=room))
+                self.store.record(self.message(revised, sender=repeating, room=room))
+                self.store.record(self.message(genuine, sender=sender, room=room))
+                context = self.store.recent_snapshot(room, limit=10)
+                client = Mock(complete_text=Mock(return_value="前文有人复读，也有一条独立的道歉原话。"))
+                Dialogue(client).catch_up(context.messages, "刚才聊了什么？")
+                prompt = client.complete_text.call_args.args[1]
+                self.assertIn(author + "：" + copied, prompt)
+                self.assertEqual(prompt.count(copied), 1)
+                self.assertIn("【复读】", prompt)
+                self.assertIn("【改写】", prompt)
+                self.assertNotIn(revised, prompt)
+                self.assertIn("【原话中的道歉措辞】：" + genuine, prompt)
 
     def test_group_llm_error_preserves_all_people_records(self):
         self.store.record(self.message("测试成员今天的话"))

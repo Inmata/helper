@@ -113,6 +113,36 @@ class DedupeTests(unittest.TestCase):
         self.assertEqual(len(dialogue.calls), 1)
         self.assertEqual(self.ctx.reply_at.call_count, 1)
 
+    def test_generation_and_delivery_happen_once_for_same_sender_and_question(self):
+        cases = (("这个方案怎么落地", "这个方案怎么落地", SENDER, 1),
+                 ("还要准备什么", "还要准备什么", SENDER, 1),
+                 ("这个方案怎么落地", "这个方案怎么落地", OTHER_SENDER, 2),
+                 ("这个方案怎么落地", "还要准备什么", SENDER, 2))
+        for first, second, sender, expected in cases:
+            with self.subTest(first=first, second=second, sender=sender):
+                plugin, client = make_plugin(), FakeClient()
+                ctx = make_ctx(plugin, client)
+                started, release = threading.Event(), threading.Event()
+
+                def wait_for_first():
+                    if not started.is_set():
+                        started.set()
+                        if not release.wait(5):
+                            raise AssertionError("等待测试放行首轮生成超时")
+
+                dialogue = FakeDialogue(client, on_reply=wait_for_first)
+                with use_dialogue(dialogue):
+                    worker = threading.Thread(target=plugin.on_message, args=(make_message(first), ctx))
+                    worker.start()
+                    try:
+                        self.assertTrue(started.wait(5))
+                        plugin.on_message(make_message(second, sender=sender), ctx)
+                    finally:
+                        release.set()
+                        worker.join(5)
+                    self.assertFalse(worker.is_alive())
+                self.assertEqual((len(dialogue.calls), ctx.reply_at.call_count), (expected, expected))
+
     def test_question_queued_during_the_first_reply_is_skipped(self):
         # 生产分发线程串行处理消息：重复提问常在首次回复结束后才轮到，
         # 但它到达时首次回复尚未结束，同样不另行生成。

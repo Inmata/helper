@@ -99,25 +99,26 @@ class ReviewDeliveryProperties(unittest.TestCase):
                         self.assertTrue(gate.wait(1), "等待实际发送或开始写接单反馈")
                         return fixtures.images_test.lookup("search_messages")
 
-                    def write(system, user, **options):
-                        if "本群取材受理" in user:
+                    status = evidence.plugin._status
+                    original_compose = status.compose
+
+                    def compose(message, ctx, facts, **options):
+                        if "本群取材受理" in facts:
                             composed.set()
                             if not ongoing:
                                 release_ack.wait(3)
-                            return acknowledgement
-                        return "阿青说今天走北门。<依据>E1</依据>"
+                        return original_compose(message, ctx, facts, **options)
 
                     model.complete_json.side_effect = plan
-                    model.complete_text.side_effect = write
+                    model.complete_text.return_value = "阿青说今天走北门。<依据>E1</依据>"
                     judge = evidence.ctx._jev = Mock()
                     judge.choices.return_value = {
                         "scope": {"recent": 0, "profile": 1, "fact": 0, "research": 0, "other": 0},
                         "history": {"person": 1}, "public": {"yes": 0}, "correction": {"yes": 0},
                     }
-                    judge.noul.side_effect = lambda state, questions, **opt: [
-                        0.96 if "本群取材受理" in state.get("实际状态", {}) else 0.01
-                    ] * len(questions)
+                    judge.noul.side_effect = lambda state, questions, **opt: [0.01] * len(questions)
                     with (patch("plugins.mention_chat.RESEARCH_ACK_DELAY", 0, create=True),
+                          patch.object(status, "compose", side_effect=compose),
                           patch.object(evidence.fixture.backend, "send_text", side_effect=send)):
                         evidence._reply(message, message.text)
                         release_ack.set()

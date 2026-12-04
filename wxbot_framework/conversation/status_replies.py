@@ -17,13 +17,6 @@ RECEIPT_CHECK = {
     "true": "简短应声、接单、轻松表示交给自己，或提到已证实的排队或开画。",
     "false": "问群友要素材、刚收到就说已经在画、编出具体进度或完成时间、答非所问，或声称已出图。",
 }
-RESEARCH_RECEIPT_SYSTEM = ("按当前人格，用一句简短中文自然应一声，表示自己这就去翻翻群里的旧记录查一下。"
-                           "省去追问、猜测结果和具体时间承诺。")
-RESEARCH_RECEIPT_CHECK = {
-    "instructions": "这是一句发给群友的查群记录接单回话。它是否自然表示自己这就去查或翻记录了？",
-    "true": "简短应声，轻松表示去翻翻群里以前的记录或查一下。",
-    "false": "已经给出答案、编出进度或完成时间、追问对方、答非所问，或使用生硬系统报错口吻。",
-}
 QUESTION_CHECK = {
     "instructions": "拟发送的问句是否准确问出了待确认的那件事，保留了指定的人物与图片来源？",
     "true": "询问同一个缺项，允许用群友间自然的说法重述。",
@@ -71,6 +64,9 @@ class StatusReplies:
         budget = ReplyBudget(now, STATUS_SECONDS if receipt_deadline is None else receipt_deadline - now)
         prompts = (RECEIPT_SYSTEM,) if receipt_deadline is not None else (SYSTEM, SYSTEM + "\n按实际状态重新用自己的话表达。")
         try:
+            if not callable(facts) and facts.keys() == {"本群取材受理"}:
+                with guard():
+                    return "" if self.queue.stopped.is_set() else "我去翻翻群里的旧记录。"
             model = ctx.llm_for(message, personality=personality, for_reply=True)
             for prompt in prompts:
                 with guard():
@@ -84,14 +80,11 @@ class StatusReplies:
                 token = CURRENT.set(budget)
                 try:
                     clarification = "待确认" in state and not choices
-                    research_receipt = "本群取材受理" in state
                     if "公开资料核对" in state:
                         prompt = PUBLIC_LIMIT
-                    elif research_receipt:
-                        prompt = RESEARCH_RECEIPT_SYSTEM
                     elif clarification:
                         prompt = "用当前人格问一句，把实际状态中需要对方确认的素材问清。保留对象和来源。"
-                    options = {"brief_persona": True} if receipt_deadline is not None or clarification or research_receipt else {}
+                    options = {"brief_persona": True} if receipt_deadline is not None or clarification else {}
                     text = " ".join(strip_links(model.complete_text(prompt, json.dumps(payload, ensure_ascii=False),
                                                                     max_tokens=128, **options)).split())
                     if 0 < len(text) <= 120:
@@ -103,9 +96,6 @@ class StatusReplies:
                         if receipt_deadline is not None:
                             accepted = ctx.jev.noul({"实际状态": state, "拟发送回复": text},
                                                    [RECEIPT_CHECK], timeout=2)[0] >= 0.7
-                        elif research_receipt:
-                            accepted = ctx.jev.noul({"实际状态": state, "拟发送回复": text},
-                                                    [RESEARCH_RECEIPT_CHECK], timeout=2)[0] >= 0.7
                         elif "公开资料核对" in state:
                             accepted = ctx.jev.noul({**payload, "拟发送回复": text},
                                                     [PUBLIC_LIMIT_CHECK], timeout=2)[0] >= 0.75

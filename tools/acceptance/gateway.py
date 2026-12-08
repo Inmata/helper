@@ -141,13 +141,16 @@ def monitor_gateway(stack, events, current_case, anchors, *, route=None):
                 usage = dict(prompt_tokens=counts["input_tokens"], completion_tokens=counts["output_tokens"],
                              prompt_tokens_details={"cached_tokens": counts["cache_read_tokens"]},
                              cache_write_tokens=counts["cache_write_tokens"])
-                events.emit(key, "model", start_ns=start, provider="Magpie", model=model,
+                evidence = {}
+                if events.capture_http:
+                    evidence.update(http_request=json.loads(request.data), http_response=result or None)
+                events.emit(key, "model", start_ns=start, provider=events.gateway_name, model=model,
                             served_model=result.get("model"), response_id=result.get("id"),
                             purpose=(budget.stage if budget is not None else None) or kind,
-                            usage=usage, usage_source="live", fixture=False,
+                            usage=usage, usage_source=events.gateway_usage, fixture=events.capture_http and events.gateway_usage == "fixture",
                             pinned_route=pinned, route_mismatch=route_mismatch, request_sha256=sha256(request.data).hexdigest(),
                             requested_tier=route.tier if pinned else None,
-                            status="failed" if error else "ok", error=error)
+                            status="failed" if error else "ok", error=error, **evidence)
         return open_request
 
     for module, kind in ((llm, "回复模型"), (jev, "意图判断")):

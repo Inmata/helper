@@ -128,9 +128,13 @@ def bound(var, value):
 
 
 class Events:
-    def __init__(self, cases, stream):
+    def __init__(self, cases, stream, *, series=False, offline_gateway=False):
         self.cases = {case["case_id"]: case for case in cases}
         self.stream = stream
+        self.capture_http = series
+        self.gateway_name = "本机 HTTP 替身" if offline_gateway else "Magpie"
+        self.gateway_usage = "fixture" if offline_gateway else "live"
+        self.write_models = {key: [] for key in self.cases}
         self.lock = Lock()
         self.answers = {key: [] for key in self.cases}
         self.blocked = {key: set() for key in self.cases}
@@ -142,6 +146,9 @@ class Events:
             self._emit(key, kind, **fields)
 
     def _emit(self, key, kind, **fields):
+        if self.capture_http and kind == "model" and fields["purpose"] == "写回复":
+            fields["write_attempt"] = len(self.write_models[key]) + 1
+            self.write_models[key].append(fields)
         self.stream.write(json.dumps({
             "case_id": key, "cohort": self.cases[key]["cohort"], "source": "offline",
             "kind": kind, "at_ns": monotonic_ns(), **fields,
@@ -162,6 +169,8 @@ class Events:
                 purpose = "progress"
             self.sequence += 1
             fields = dict(purpose=purpose, medium=medium, fixture="隔离收件端", delivery_id=self.sequence, **details)
+            if self.capture_http and medium == "text":
+                fields["body"] = payload
             if purpose == "progress":
                 self._emit(key, "progress", **fields)
             elif purpose == "answer":
@@ -282,11 +291,49 @@ def wrap_send(original, events):
         started = monotonic_ns()
         try:
             with bound(CASE, key):
-                return original(ctx, message, *args, **kwargs)
+                result = original(ctx, message, *args, **kwargs)
+                if events.capture_http and key is not None and original.__name__ in {"reply", "reply_at"}:
+                    from wxbot_framework.integrations.reply_measure import DELIVERY_PURPOSE
+                    purpose = "progress" if args[0] in events.progress_bodies[key] else DELIVERY_PURPOSE.get()
+                    events.emit(key, "send_result", purpose=purpose, body=args[0],
+                                status="submitted" if result else "unconfirmed")
+                return result
         finally:
             if key is not None:
                 events.emit(key, "stage", stage="交付与回执登记", start_ns=started)
     return send
+
+
+def observe_speech(stack, events, anchors, module):
+    from wxbot_framework.conversation.utterance import SpeakResult, plan_utterance
+    from wxbot_framework.integrations.reply_budget import CURRENT
+
+    original = module.speak
+
+    @wraps(original)
+    def speak(text, **options):
+        budget = CURRENT.get()
+        key = CASE.get() or anchors.get(budget.source_id if budget else None)
+        if key is None:
+            return original(text, **options)
+        result = options.get("result")
+        if result is None:
+            options["result"] = result = SpeakResult()
+        plan = plan_utterance(text, options["tier"], byte_budget=options["byte_budget"])
+        start = len(result.sent)
+        error = None
+        try:
+            return original(text, **options)
+        except Exception as exc:
+            error = type(exc).__name__
+            raise
+        finally:
+            sent = result.sent[start:]
+            events.emit(key, "speech", body=text, planned=list(plan.parts), sent=sent,
+                        missing=len(plan.parts) - len(sent), dropped=result.dropped,
+                        failed=result.failed, error=error, stage=budget.stage if budget else None)
+
+    stack.enter_context(patch.object(module, "speak", speak))
 
 
 def contains_medium(expected, medium):
@@ -468,6 +515,19 @@ def install_adapters(stack, events, anchors, recorded, local_voice, song_assets,
 
     if gateway_config is None:
         stack.enter_context(patch.object(Dialogue, "reply", dialogue_reply))
+    if events.capture_http:
+        @wraps(original_reply)
+        def observe_candidate(dialogue, snapshot, *args, **kwargs):
+            key = anchors[snapshot.anchor_id]
+            prior = len(events.write_models[key])
+            with bound(CASE, key):
+                candidate = original_reply(dialogue, snapshot, *args, **kwargs)
+            attempts = events.write_models[key][prior:]
+            events.emit(key, "candidate", body=candidate,
+                        write_attempts=[attempt["write_attempt"] for attempt in attempts])
+            return candidate
+
+        stack.enter_context(patch.object(Dialogue, "reply", observe_candidate))
     compose = StatusReplies.compose
 
     @wraps(compose)
@@ -597,6 +657,8 @@ def replay(args, source, cases, events, home):
                 raise RuntimeError("隔离插件未加载：" + missing)
             app.maintenance_router.start()
             mention = app.plugins.records["mention_chat"].instance
+            if events.capture_http:
+                observe_speech(stack, events, anchors, sys.modules[type(mention).__module__])
             mention.songs.directory = args.song_catalog or home
             if args.song_catalog and song_receipts:
                 targets = set(song_receipts.values())
@@ -762,7 +824,8 @@ def replay(args, source, cases, events, home):
                 by_room.add((case["room"], str(case["source_id"])))
                 schedule = ("serial" if args.batch_size == 1 else "batch") if args.time_scale is None else "scaled"
                 events.emit(key, "ingress", schedule=schedule, batch_size=args.batch_size,
-                            time_scale=args.time_scale, max_gap=args.max_gap, fixture="历史消息与隔离接收端")
+                            time_scale=args.time_scale, max_gap=args.max_gap, source_id=case["source_id"],
+                            fixture="虚构消息与隔离接收端" if events.capture_http else "历史消息与隔离接收端")
                 ingress_started = monotonic_ns()
                 with bound(CASE, key), bound(HISTORICAL_CLOCK, at):
                     receiver.ingress(message)
@@ -774,6 +837,9 @@ def replay(args, source, cases, events, home):
                 if args.time_scale is None and batch == args.batch_size:
                     if not wait_idle(app, args.timeout):
                         events.block(key, "隔离回放等待超时")
+                        halted = True
+                    if events.capture_http and not events.answers[key]:
+                        events.block(key, "隔离收件端未收到本轮答复")
                         halted = True
                     batch = 0
             if not halted and not wait_idle(app, args.timeout):
@@ -808,7 +874,7 @@ def replay(args, source, cases, events, home):
             app.stop()
 
 
-def main(argv=None):
+def main(argv=None, *, series=False, offline_gateway=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
@@ -851,13 +917,14 @@ def main(argv=None):
                batch_size=args.batch_size,
                manifest_sha256=sha256(args.manifest.read_bytes()).hexdigest(), time_scale=args.time_scale, max_gap=args.max_gap,
                recorded_response=args.recorded_response, local_voice=args.local_voice,
+               synthetic_series=series, offline_http_fixture=offline_gateway,
                song_catalog=args.song_catalog is not None, live_gateway=args.gateway_config is not None,
                fixed_route=asdict(args.route) if args.route else None,
                external_network=False,
                original_config=False, clock="monotonic_ns", isolated_database="memory",
                snapshot="历史快照按案例依次追加，单次回放共享隔离群状态"))
     with (args.out / "events.jsonl").open("x", encoding="utf-8") as stream:
-        replay(args, source, cases, Events(cases, stream), home)
+        replay(args, source, cases, Events(cases, stream, series=series, offline_gateway=offline_gateway), home)
 
 
 if __name__ == "__main__":

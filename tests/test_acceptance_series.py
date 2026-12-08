@@ -1,0 +1,50 @@
+"""实际验收三轮普通艾特与中途 HTTP 失败。"""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+
+from support.recyclable_tempdir import RecyclableTemporaryDirectory
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class SequentialAcceptanceTest(unittest.TestCase):
+    def run_series(self, fail_turn=False):
+        temporary = RecyclableTemporaryDirectory(prefix="helper-acceptance-series-")
+        self.addCleanup(temporary.cleanup)
+        output = Path(temporary.name) / "series"
+        if not fail_turn:
+            command = ["-m", "tools.acceptance.series", "--out", str(output)]
+        else:
+            command = ["-c", "import sys; from pathlib import Path; from tools.acceptance.series import run; "
+                       "run(Path.cwd(), Path(sys.argv[1]), fail_turn=2)", str(output)]
+        result = subprocess.run([sys.executable, "-B", "-X", "utf8", *command],
+                                cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=25)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        results = json.loads((output / "result.json").read_text(encoding="utf-8"))
+        self.assertTrue(results["offline_http_fixture"])
+        events = [json.loads(line) for line in (output / "replay/events.jsonl").read_text(encoding="utf-8").splitlines()]
+        return results["rounds"], events
+
+    def test_receives_generated_answer_before_injecting_next_mention(self):
+        rounds, events = self.run_series()
+        self.assertEqual([row["ok"] for row in rounds], [True, True, True])
+        self.assertEqual(len({row["response_id"] for row in rounds}), 3)
+        first = next(row["body"] for row in events if row["kind"] == "received" and row["purpose"] == "answer")
+        writes = [row for row in events if row.get("write_attempt")]
+        self.assertEqual(len(writes), 3)
+        self.assertFalse(any(first in row["content"] for row in writes[0]["http_request"]["messages"]))
+        for row in writes[1:]:
+            self.assertTrue(any(first in message["content"] for message in row["http_request"]["messages"]))
+        self.assertTrue(all(row["fixture"] and row["usage_source"] == "fixture" for row in writes))
+
+    def test_failed_write_stops_followup_even_if_other_events_exist(self):
+        rounds, events = self.run_series(fail_turn=True)
+        self.assertEqual([row["ok"] for row in rounds], [True, False, False])
+        self.assertTrue(any(row["case_id"] == "T2" and row.get("write_attempt") and row["status"] == "failed"
+                            for row in events))
+        self.assertFalse(any(row["case_id"] == "T3" and row["kind"] == "ingress" for row in events))

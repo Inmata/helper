@@ -38,3 +38,29 @@ python -B -X utf8 -m tools.acceptance.run `
 ```powershell
 python -B -X utf8 -m unittest discover -s tests -p 'test_acceptance_*.py'
 ```
+
+## 同一人连续三问
+
+三条虚构艾特进入同一个隔离机器人实例。每轮走普通艾特和写回复流程，隔离收件端收到实质答复后才发下一问。状态提示、模型候选和逐段交付各有事件记录。原始请求和回复留在 `replay/events.jsonl`，按 `case_id`、`write_attempt` 和 `delivery_id` 对照 `result.json`。出现缺段、失败或无法关联时，对应轮次不通过。
+
+```powershell
+python -B -X utf8 -m tools.acceptance.series --out .runtime/mention-series-offline
+python -B -X utf8 -m tools.acceptance.series --out .runtime/mention-series-hydrogen --gateway-config $gatewayConfig --fixed-model agy-tui/gemini-4-hydrogen --reasoning-effort low
+```
+
+离线首条答复由本机 HTTP 替身现场生成，第二、三轮写回复请求必须包含本次生成的名字。真实入口只使用工具内置的虚构群和问题。真实网关的账号、会话续接及用量以独立网关证据核对。
+
+### 旧版前缀及冻结语料验收
+
+在基线 `add19add9afa841d57fab7d4ca4ce6063f1b3d13` 直接运行原始前缀检查，重复输入、固定规则改写、问题变化、时钟变化、换群隔离 5 项通过。更换提问人、群风格变化和滚动历史 3 项失败，验收套件将它们登记为已知失败。落实公共开头后移除这三项的 `expectedFailure`。
+
+```powershell
+python -B -m unittest discover -s tests -p 'test_acceptance*.py' -v
+```
+
+原有冻结清单在本机 `D:/git-repo/helper/.runtime/reply-acceptance-20261205/manifest.json`，SHA-256 为 `ed4272be90d5a095eec00b30e8429fa1b87d33f1333bca6d1b3a332adc89f9b8`。该清单的 50 条抽样和 8 条历史使用录制正文离线重放，原文、生成的子清单和日志都留在本机 `.runtime`。两类用例在配对表中各自标记。
+
+```powershell
+$manifest = 'D:/git-repo/helper/.runtime/reply-acceptance-20261205/manifest.json'
+python -B -X utf8 -m tools.acceptance.run --baseline . --candidate . --manifest $manifest --out .runtime/mention-history-offline --cohort sample --cohort history --recorded-response
+```

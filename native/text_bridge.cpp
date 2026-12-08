@@ -267,7 +267,7 @@ static void sample_all_text(const uintptr_t* batch) {
             const auto message = reinterpret_cast<const unsigned char*>(address);
             const uint32_t type = *reinterpret_cast<const uint32_t*>(message + 0x14);
             // 49 仅放行引用和合并转发，普通链接与文件不进入聊天。
-            if (type != 1 && type != 3 && type != 34 && type != 47 && type != 49) continue;
+            if (type != 1 && type != 3 && type != 34 && type != 47 && type != 49 && type != 10002) continue;
             char sender[128]{}, receiver[128]{};
             if (!read_pb_string(message, 8, sender, sizeof(sender)) || !valid_target(sender) ||
                 !read_pb_string(message, 0x18, receiver, sizeof(receiver)) || !valid_target(receiver)) continue;
@@ -311,6 +311,7 @@ static void sample_all_text(const uintptr_t* batch) {
                 continue;
             }
             if (type == 49 && !chat_card(text)) continue;
+            if (type == 10002 && !std::strstr(text, "<revokemsg>")) continue;
             enqueue_received(sender, receiver, text, source, type, nullptr, message_id);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {

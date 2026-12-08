@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import contextmanager
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
@@ -19,16 +20,20 @@ QUESTIONS = (
 )
 
 
-def cases():
-    return [dict(case_id=f"T{index}", cohort="synthetic", source_id=900_000 + index,
+def cases(*, playful=False):
+    turns = [dict(case_id=f"T{index}", cohort="synthetic", source_id=900_000 + index,
                  arrived_at=f"2026-01-01T10:00:{index:02d}+08:00",
                  room="acceptance_series@chatroom", sender="wxid_acceptance_gardener",
                  mode="mention", body=question, expectation="text")
             for index, question in enumerate(QUESTIONS, 1)]
+    if playful:
+        turns.insert(0, dict(turns[0], case_id="P0", source_id=900_000, arrived_at="2026-01-01T10:00:00+08:00",
+                             sender="wxid_acceptance_owner", mode="command", body="/人格 俏皮"))
+    return turns
 
 
 @contextmanager
-def fixture(home, *, fail_turn=None):
+def fixture(home, *, fail_turn=None, require_previous=True):
     name = "花苗" + token_hex(6)
 
     class Gateway(BaseHTTPRequestHandler):
@@ -49,10 +54,12 @@ def fixture(home, *, fail_turn=None):
                 content = "\n".join(message["content"] for message in payload["messages"])
                 turn = next((index for index, question in reversed(list(enumerate(QUESTIONS, 1)))
                              if question in content), None)
-                if turn is None or turn == fail_turn or (turn > 1 and name not in content):
+                if (require_previous and (turn is None or (turn > 1 and name not in content))) or (
+                        fail_turn is not None and turn == fail_turn):
                     self.send_error(422)
                     return
-                fields["choices"] = [{"finish_reason": "stop", "message": {"content": name, "role": "assistant"}}]
+                fields["fixture_session"] = self.headers.get("X-Magpie-Session")
+                fields["choices"] = [{"finish_reason": "stop", "message": {"content": " " + name + "\n", "role": "assistant"}}]
             else:
                 self.send_error(404)
                 return
@@ -79,6 +86,9 @@ def fixture(home, *, fail_turn=None):
 def summarize(by_case, expected_name=None):
     checks = []
     previous_received = None
+    previous_request = None
+    previous_raw = None
+    previous_scope = None
     for case in cases():
         key = case["case_id"]
         rows = by_case.get(key, ())
@@ -103,24 +113,36 @@ def summarize(by_case, expected_name=None):
         raw = model.get("http_response") or {}
         choice = next(iter(raw.get("choices", ())), {})
         raw_answer = choice.get("message", {}).get("content")
+        messages = (model.get("http_request") or {}).get("messages") or []
+        scope = model.get("http_session_headers", {}).get("x-magpie-session")
+        reused = bool(previous_request and previous_scope and scope == previous_scope)
+        prefix = (messages[:-2] == previous_request
+                  and messages[-2] == {"role": "assistant", "content": previous_raw}
+                  and messages[-1]["role"] == "user") if reused and len(messages) >= 3 else False
+        system_sha = sha256(messages[0]["content"].encode()).hexdigest() if messages else None
         status = complete and serial and end.get("status") == "ok" and bool(raw_answer)
         if expected_name is not None:
-            status = status and raw_answer == expected_name and delivered == [expected_name]
+            status = status and raw_answer.strip() == expected_name and delivered == [expected_name]
         checks.append(dict(case_id=key, source_id=case["source_id"], ok=bool(status), serial=serial,
                            final_write_attempt=attempt_id, response_id=model.get("response_id"),
+                           session_scope=scope, same_scope_as_previous=reused, exact_append=prefix,
+                           system_sha256=system_sha,
                            received_parts=[row["delivery_id"] for row in received],
                            complete=complete, end_status=end.get("status"), reasons=end.get("reasons", []),
                            elapsed_ms=(received[0]["at_ns"] - ingress["at_ns"]) / 1e6 if ingress and received else None))
+        previous_request, previous_raw, previous_scope = messages, raw_answer, scope
     return checks
 
 
-def run(source, out, *, gateway_config=None, fixed_model=None, reasoning_effort=None, timeout=45, fail_turn=None):
+def run(source, out, *, gateway_config=None, fixed_model=None, reasoning_effort=None, timeout=45, fail_turn=None,
+        playful=False):
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     manifest = out / "synthetic.json"
-    replay.write_json(manifest, {"schema": 1, "cases": cases()})
+    manifest_cases = cases(playful=playful)
+    replay.write_json(manifest, {"schema": 1, "cases": manifest_cases})
     arguments = ["--source", str(source), "--manifest", str(manifest), "--out", str(out / "replay"),
-                 "--limit", "3", "--timeout", str(timeout)]
+                 "--limit", str(len(manifest_cases)), "--timeout", str(timeout)]
     if gateway_config is None:
         with fixture(out, fail_turn=fail_turn) as (config, name):
             replay.main(arguments + ["--gateway-config", str(config)], series=True, offline_gateway=True)
@@ -129,7 +151,7 @@ def run(source, out, *, gateway_config=None, fixed_model=None, reasoning_effort=
         replay.main(arguments + ["--gateway-config", str(gateway_config), "--fixed-model", fixed_model,
                                  "--reasoning-effort", reasoning_effort], series=True)
     checks = summarize(read_events(out / "replay" / "events.jsonl"), name)
-    replay.write_json(out / "result.json", dict(offline_http_fixture=gateway_config is None, rounds=checks))
+    replay.write_json(out / "result.json", dict(offline_http_fixture=gateway_config is None, playful=playful, rounds=checks))
     return checks
 
 
@@ -141,13 +163,14 @@ def main(argv=None):
     parser.add_argument("--fixed-model", choices=["agy-tui/gemini-4-hydrogen"])
     parser.add_argument("--reasoning-effort", choices=["low"])
     parser.add_argument("--timeout", type=float, default=45)
+    parser.add_argument("--playful", action="store_true", help="先从真实群人格命令入口切换为俏皮损友")
     args = parser.parse_args(argv)
     if any((args.gateway_config, args.fixed_model, args.reasoning_effort)) and not all(
         (args.gateway_config, args.fixed_model, args.reasoning_effort)
     ):
         parser.error("真实实验须同时指定本机网关、固定模型和 low 推理")
     checks = run(args.source, args.out, gateway_config=args.gateway_config, fixed_model=args.fixed_model,
-                 reasoning_effort=args.reasoning_effort, timeout=args.timeout)
+                 reasoning_effort=args.reasoning_effort, timeout=args.timeout, playful=args.playful)
     print("首答收件与写回复证据通过：", sum(check["ok"] for check in checks), "/", len(checks))
     return 0 if all(check["ok"] for check in checks) else 2
 

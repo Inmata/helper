@@ -11,6 +11,7 @@ from urllib.request import Request
 
 from .deadline_http import build_deadline_opener
 from .reply_measure import model_call, usage_metadata
+from .reply_segment import CURRENT_WRITE
 
 
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -116,7 +117,7 @@ class LLMClient:
         messages.append({"role": "user", "content": user})
         return messages
 
-    def _post(self, messages, budget, *, json_mode, timeout, reasoning_effort=None):
+    def _post(self, messages, budget, *, json_mode, timeout, reasoning_effort=None, session=None):
         from .reply_budget import remaining
         timeout = remaining(timeout, kind="llm")
         payload = {"model": self.model, "messages": messages, "max_tokens": budget,
@@ -127,13 +128,15 @@ class LLMClient:
             payload["response_format"] = {"type": "json_object"}
         with model_call(urlsplit(self.base_url).hostname, self.model, format="json" if json_mode else "text",
                         timeout_ms=round(timeout * 1000)) as evidence:
-            return self._request(payload, timeout, evidence)
+            return self._request(payload, timeout, evidence, session=session)
 
-    def _request(self, payload, timeout, evidence):
+    def _request(self, payload, timeout, evidence, *, session=None):
         request = Request(self.base_url + "/chat/completions",
                           data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                           headers={"Authorization": "Bearer " + self._api_key,
                                    "Content-Type": "application/json"}, method="POST")
+        if session is not None:
+            request.add_header("X-Magpie-Session", session)
         until = time.monotonic() + timeout
         try:
             with urlopen(request, timeout=timeout) as response:
@@ -225,5 +228,13 @@ class LLMClient:
         from .reply_budget import CURRENT
         active = CURRENT.get()
         timeout = max(self.chat_timeout, 120) if detail and active and active.research_started is not None else self.chat_timeout
-        return self._post(messages, budget, json_mode=False, timeout=timeout,
-                          reasoning_effort=self.chat_reasoning_effort)
+        write = CURRENT_WRITE.get()
+        if write is None:
+            return self._post(messages, budget, json_mode=False, timeout=timeout,
+                              reasoning_effort=self.chat_reasoning_effort)
+        route = (self.base_url, self.model, self.chat_reasoning_effort)
+        scope, messages = write.prepare(messages, route)
+        answer = self._post(messages, budget, json_mode=False, timeout=timeout,
+                            reasoning_effort=self.chat_reasoning_effort, session=scope)
+        write.record(scope, messages, answer, route)
+        return answer

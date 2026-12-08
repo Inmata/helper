@@ -17,6 +17,10 @@ CLARIFICATION_SECONDS = 90
 OBSERVED_MESSAGES = 128
 _QUESTION = re.compile(r"[?？]|你(?:问|指|说)的是|哪个|哪(?:一)?[场款天年]")
 _REFERS_BACK = re.compile(r"不是|刚才|你(?:说|讲)|我说的是|到底|不对吧|(?:^|[，。])那|这(?:个|事|说法)|他们")
+_REFERENCE_FILLER = re.compile(
+    r"接着|刚才|刚刚|之前|还是|前面|可以|那个|这个|告诉我|请问|我想问|我想知道|"
+    r"你说的|你给我|回复|重复|一次|一下|最后|问题|什么|怎么|为什么|解释"
+)
 _SELF_REFERENCE = re.compile(r"你|刚才|刚刚|之前|上次|前面|前几天|以前|不对|说错|搞错|念|朗读|语音|重说|记错|谁(?:说|讲)的|我(?:哪|啥|什么)时候")
 PHOTO_TOPIC = re.compile(r"照|相册|相片|档案|图库|图片库|素材|合影|入镜|出镜|人像|头像")
 
@@ -137,6 +141,16 @@ def exchange_intent(question, reply):
     return ""
 
 
+def same_topic_reference(question, previous_question, reply):
+    """明确回指仍须带上一题的题面锚点，避免把“刚才”本身当成同题。"""
+    if exchange_intent(question, reply) != "refer":
+        return False
+    previous_subject = _REFERENCE_FILLER.sub(" ", previous_question)
+    subject = _REFERENCE_FILLER.sub(" ", question)
+    return any(chunk[i:i + 5] in previous_subject for chunk in re.findall(r"[\w]+", subject)
+               for i in range(len(chunk) - 4))
+
+
 @dataclass
 class Turn:
     message: object
@@ -149,6 +163,8 @@ class Turn:
     anchor_native_id: str = ""
     research_scope: dict | None = None
     pending_additions: deque = field(default_factory=lambda: deque(maxlen=OBSERVED_MESSAGES), repr=False)
+    previous_dialogue: object = field(default=None, repr=False)
+    dialogue_invalidated: bool = False
 
 
 @dataclass(frozen=True)
@@ -164,6 +180,7 @@ class LastReply:
     research_scope: dict | None = None
     quote: dict | None = None
     quote_generation: int | None = None
+    dialogue: object = field(default=None, repr=False)
 
 
 class ConversationTurns:
@@ -204,13 +221,19 @@ class ConversationTurns:
         with self._condition:
             return (message.dispatch_epoch, message.dispatch_sequence) in self._merged
 
-    def open(self, message, question, depth):
+    def open(self, message, question, depth, *, previous=None):
         turn = Turn(message, question, depth, message.dispatch_sequence,
                     anchor_native_id=message.data.get("native_message_id", ""))
         with self._condition:
             # 活跃轮次单独保留补话，群内其他成员的消息不会挤掉它。
             turn.pending_additions.extend(self._after(turn))
-            self._active[turn_key(message)] = turn
+            key = turn_key(message)
+            reply = self._replied.get(key)
+            if reply is not None and reply.dialogue is not None:
+                if key not in self._active and reply is previous:
+                    turn.previous_dialogue = reply.dialogue
+                self._replied[key] = replace(reply, dialogue=None)
+            self._active[key] = turn
         return turn
 
     def active(self, message):
@@ -269,6 +292,24 @@ class ConversationTurns:
             reply = self._replied.get(key)
             if self._active.get(key) is turn and reply and reply.request_at == turn.message.received_at:
                 self._replied[key] = replace(reply, quote=dict(quote), quote_generation=generation)
+
+    def complete_dialogue(self, turn, dialogue):
+        with self._condition:
+            key = turn_key(turn.message)
+            reply = self._replied.get(key)
+            if (not turn.dialogue_invalidated and self._active.get(key) is turn and reply
+                    and reply.request_at == turn.message.received_at):
+                self._replied[key] = replace(reply, dialogue=dialogue)
+
+    def invalidate_dialogues(self, room):
+        with self._condition:
+            for key, turn in self._active.items():
+                if key[1] == room:
+                    turn.previous_dialogue = None
+                    turn.dialogue_invalidated = True
+            for key, reply in self._replied.items():
+                if key[1] == room and reply.dialogue is not None:
+                    self._replied[key] = replace(reply, dialogue=None)
 
     def continuation(self, message):
         with self._condition:

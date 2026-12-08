@@ -408,6 +408,9 @@ class FakeMembers:
     def conversation_snapshot(self, message):
         return ConversationSnapshot(ROOM, "2026-10-16", 0, "小明", (), message.text, ())
 
+    def is_admin(self, sender_id):
+        return False
+
     def at_display_name(self, sender_id, chat_id):
         return "小明"
 

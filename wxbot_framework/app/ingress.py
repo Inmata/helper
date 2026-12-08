@@ -41,6 +41,9 @@ class MessageIngress:
             # 必须先编号：落库慢时，发题水位仍能排除已经收到但尚未入队的答案。
             message = app.plugins.capture(message)
             if app.members is not None:
+                if message.is_group and message.type == 10002 and "<revokemsg>" in message.text:
+                    app.members.turns.invalidate_dialogues(message.chat_id)
+                    return
                 try:
                     inserted = app.members.record(message)
                     worker = getattr(app, "memory_worker", None)

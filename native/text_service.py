@@ -279,10 +279,17 @@ class NativeTextService(NativeFileHelperService):
 
     def _map_message(self, message):
         # 49 只接收引用与合并转发。
-        if message.type not in (1, 3, 34, 47, 49):
+        if message.type not in (1, 3, 34, 47, 49, 10002):
             return None
         body = (getattr(message, "image_xml", b"") if message.type in (3, 47) else
                 getattr(message, "text", b"")).decode("utf-8", errors="replace")
+        sender = message.sender.decode("utf-8")
+        receiver = message.receiver.decode("utf-8")
+        if message.type == 10002:
+            # 系统通知没有普通群聊的发言人前缀。
+            if sender.endswith("@chatroom") and receiver == self.self_wxid and "<revokemsg>" in body:
+                return dict(room_wxid=sender, msg=body, wx_type=10002, dispatch_to_plugins=False)
+            return None
         quote, forwarded = None, ""
         if message.type == 49:
             if isinstance(message, ReceivedMediaMessageV5) and message.payload_size:
@@ -294,7 +301,7 @@ class NativeTextService(NativeFileHelperService):
                     return None
         previous = self.self_wxid
         previous_unparsed = self.router.unparsed_groups
-        data = self.router.convert(message.sender.decode("utf-8"), message.receiver.decode("utf-8"), body,
+        data = self.router.convert(sender, receiver, body,
                                    sequence=message.sequence, thread_id=message.thread_id)
         if self.self_wxid and not previous:
             logger.info("当前账号已识别；好友和群聊文本已就绪")

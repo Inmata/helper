@@ -22,6 +22,7 @@ from wxbot_framework.conversation.person_search import requested_history, resolv
 from wxbot_framework.conversation.reply_wait import ReplyWait
 from wxbot_framework.conversation.status_replies import StatusReplies
 from wxbot_framework.integrations.reply_budget import CURRENT, ReplyCallLimit, ReplyDraft, ReplyExpired
+from wxbot_framework.integrations.reply_segment import CURRENT_WRITE, SegmentWrite
 from .voice_reply import (COMMAND as VOICE_COMMAND, READ_COMMAND as VOICE_READ_COMMAND,
                           REPLY_COMMAND as VOICE_REPLY_COMMAND, FIXED_VOICE_PROMPT,
                           VOICE_PROMPT, VoiceReply, voice_reply_format)
@@ -38,7 +39,8 @@ from wxbot_framework.conversation.mention_tools import (ALL_IMAGES, IMAGE_WINDOW
 from wxbot_framework.conversation.reply_review import (VOICE_CAPABILITY, correction_evidence, reply_evidence,
                                                        review_cited_reply, review_reply)
 from wxbot_framework.conversation.turns import (COLLECT_SECONDS, TurnFocus, exchange_intent, judge_turn,
-                                                likely_incomplete, recent_exchange, turn_intents, turn_key)
+                                                likely_incomplete, recent_exchange, same_topic_reference,
+                                                turn_intents, turn_key)
 from wxbot_framework.conversation.tool_router import ACCEPTED, REJECTED, JevToolRouter
 from wxbot_framework.recent_images import RECENT_IMAGES
 from wxbot_framework.integrations.llm import LLMConnectionError, LLMContentBlocked, LLMError, LLMFormatError
@@ -681,7 +683,7 @@ class Plugin:
         if turns.merged(message):
             return
         previous = turns.continuation(message)
-        turn = turns.open(message, clean_query, depth)
+        turn = turns.open(message, clean_query, depth, previous=previous)
         active_budget = CURRENT.get()
         try:
             self._advance_turn(turns, turn, ctx)
@@ -719,8 +721,11 @@ class Plugin:
                                                 fallback_sent=lambda text: turns.sent(turn, text, allow_closed=True),
                                                 previous=previous, plain=source == "follow",
                                                 save_scope=lambda scope: setattr(turn, "research_scope", scope),
-                                                save_quote=lambda quote, generation: turns.complete_quote(turn, quote, generation))
+                                                save_quote=lambda quote, generation: turns.complete_quote(turn, quote, generation),
+                                                previous_dialogue=lambda: turn.previous_dialogue,
+                                                save_dialogue=lambda packet: turns.complete_dialogue(turn, packet))
                 except TurnChanged:
+                    turn.previous_dialogue = None
                     if turn.replanned:
                         ctx.logger.info("群聊接话：按最新补充另起一轮 目标=%s", turn.message.dispatch_sequence)
                     turn.replanned = not turn.replanned
@@ -730,7 +735,7 @@ class Plugin:
             turns.close(turn)
 
     def _reply_once(self, message, ctx, clean_query, game, *, before_send=None, needs_review=None, sent=None, fallback_sent=None,
-                    previous=None, plain=False, save_scope=None, save_quote=None):
+                    previous=None, plain=False, save_scope=None, save_quote=None, previous_dialogue=None, save_dialogue=None):
         if self._slow is not None and self._slow.stopped.is_set():
             return
         if self.cold is not None and self.cold.active(message):
@@ -986,9 +991,10 @@ class Plugin:
 
             fixed_voice = voice_supported and self.voice_reply.fixed(message, self.room_state)
             turn_voice = False
+            text_original = False
 
             def respond(reply, tier, *, preference=False):
-                nonlocal voice_action
+                nonlocal voice_action, text_original
                 if self.voice_reply.text_only(message, self.room_state) and not turn_voice:
                     preference = False
                 use_voice = fixed_voice or (voice_supported and self.voice_reply.reserve(
@@ -1036,6 +1042,7 @@ class Plugin:
                 speak(reply, tier=tier, byte_budget=budget, result=result,
                       send_at=lambda part: send_at(part, send_guard),
                       send_plain=lambda part: send_part(part, send_guard), interjected=gate, on_unconfirmed=keep_text)
+                text_original = not use_voice and bool(result.sent) and not (result.failed or result.interrupted)
                 if result.failed:
                     if self._wait is not None and active_budget is not None:
                         self._wait.finish(active_budget, "微信文字发送未确认", quiet=True)
@@ -1378,8 +1385,25 @@ class Plugin:
                 if form == "人物详析":
                     options["system"] += PROFILE_PROMPT
 
+            dialogue_scope = (
+                snapshot.generation, personality, tuple(sorted(getattr(ctx, "capabilities", ()))),
+                self.members.is_admin(message.sender_id), route, detail, turn_voice,
+                self.voice_reply.text_only(message, self.room_state),
+                context.knowledge, context.speaker_profile, context.people,
+                (raw_quote.get("svrid"), raw_quote.get("fromusr"), raw_quote.get("chatusr")) if raw_quote else None,
+            ) if save_dialogue and not (missing_quote or outcome.ask or personal or investigation or cited_local or
+                                        self_facts or correction_material or outcome.used or fresh or fixed_voice or
+                                        game or quoted_image or message.data.get("retry_question") or
+                                        (raw_quote and not raw_quote.get("svrid"))) else None
+            saved = previous_dialogue() if dialogue_scope is not None else None
+            reconnect = saved and saved[0] == dialogue_scope and previous and not previous.voice_action and (
+                plain or same_topic_reference(clean_query, previous.question, previous.text))
+            write = SegmentWrite(saved[1] if reconnect else None) if save_dialogue else None
+            written_reply = None
+
             def generate(*, guidance="", revision=None):
-                nonlocal claims
+                nonlocal claims, written_reply
+                written_reply = None
                 self._ensure_running()
                 if cited_local and not (guidance or revision or correction_material or fixed_voice):
                     number = investigation.requested_number(answer_question)
@@ -1391,7 +1415,7 @@ class Plugin:
                     **options, "system": options.get("system", SYSTEM) + "\n" + guidance,
                 }
                 write_until = (active_budget.answer_until if cited_local else active_budget.deadline) if active_budget else None
-                with work("写回复", write_until):
+                with work("写回复", write_until), (write.capture() if write else nullcontext()):
                     text = Dialogue(ctx.llm_for(message, personality=personality, for_reply=True)).reply(
                         snapshot, knowledge=context.knowledge, style=context.style,
                         speaker_profile=context.speaker_profile, people=context.people, person_messages=context.person_messages,
@@ -1404,6 +1428,7 @@ class Plugin:
                 text, preference = voice_reply_format(text) if can_voice else (text, None)
                 if not text:
                     raise LLMFormatError("大模型对话结果格式不正确")
+                written_reply = text
                 return text, preference
 
             try:
@@ -1542,6 +1567,8 @@ class Plugin:
                 tier = classify_tier(clean_query, detail=detail)
             remember_draft(reply)
             yield from respond(reply, tier, preference=voice_preference if can_voice else False)
+            if dialogue_scope is not None and text_original and write.segment is not None and reply == written_reply:
+                save_dialogue((dialogue_scope, write.segment))
             if (save_quote and quote and quote.get("text") and raw_quote
                     and raw_quote.get("ref_type") in (None, "", "1")
                     and result.sent and not (result.failed or result.interrupted or outcome.ask)):

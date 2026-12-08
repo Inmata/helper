@@ -135,7 +135,7 @@ def summarize(by_case, expected_name=None):
 
 
 def run(source, out, *, gateway_config=None, fixed_model=None, reasoning_effort=None, timeout=45, fail_turn=None,
-        playful=False):
+        playful=False, echo_first=False):
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     manifest = out / "synthetic.json"
@@ -145,7 +145,8 @@ def run(source, out, *, gateway_config=None, fixed_model=None, reasoning_effort=
                  "--limit", str(len(manifest_cases)), "--timeout", str(timeout)]
     if gateway_config is None:
         with fixture(out, fail_turn=fail_turn) as (config, name):
-            replay.main(arguments + ["--gateway-config", str(config)], series=True, offline_gateway=True)
+            replay.main(arguments + ["--gateway-config", str(config)], series=True, offline_gateway=True,
+                        echo_first=echo_first)
     else:
         name = None
         replay.main(arguments + ["--gateway-config", str(gateway_config), "--fixed-model", fixed_model,
@@ -164,13 +165,17 @@ def main(argv=None):
     parser.add_argument("--reasoning-effort", choices=["low"])
     parser.add_argument("--timeout", type=float, default=45)
     parser.add_argument("--playful", action="store_true", help="先从真实群人格命令入口切换为俏皮损友")
+    parser.add_argument("--echo-first", action="store_true", help="离线模拟首轮微信回显先于正式回执入库")
     args = parser.parse_args(argv)
     if any((args.gateway_config, args.fixed_model, args.reasoning_effort)) and not all(
         (args.gateway_config, args.fixed_model, args.reasoning_effort)
     ):
         parser.error("真实实验须同时指定本机网关、固定模型和 low 推理")
+    if args.echo_first and args.gateway_config:
+        parser.error("回显先入库用例仅用于离线 HTTP 替身")
     checks = run(args.source, args.out, gateway_config=args.gateway_config, fixed_model=args.fixed_model,
-                 reasoning_effort=args.reasoning_effort, timeout=args.timeout, playful=args.playful)
+                 reasoning_effort=args.reasoning_effort, timeout=args.timeout, playful=args.playful,
+                 echo_first=args.echo_first)
     print("首答收件与写回复证据通过：", sum(check["ok"] for check in checks), "/", len(checks))
     return 0 if all(check["ok"] for check in checks) else 2
 

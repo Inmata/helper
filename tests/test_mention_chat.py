@@ -773,6 +773,93 @@ class MentionDeliveryTests(unittest.TestCase):
         self.assertEqual(ctx.sent, [("reply_at", "哈哈！")])
         self.assertEqual(ctx.guard_calls, 1)
 
+    def test_partial_and_rewritten_candidates_cannot_seed_a_followup(self):
+        for first_candidates, interject, expected_sent in (
+            (["哈哈！真的假的？我不信。"], True, ["哈哈！"]),
+            (["那你是瞎编。", "我记得叫小春。"], False, ["我记得叫小春。"]),
+        ):
+            with self.subTest(interject=interject):
+                self.members = FakeMembers()
+                self.members.turns = ConversationTurns()
+                plugin, ctx = self.build("")
+                ctx.client = LLMClient({"api_key": "dummy-test-key", "model": "fixture"})
+                if interject:
+                    original = ctx.reply_at
+
+                    def send(*args, **kwargs):
+                        delivered = original(*args, **kwargs)
+                        self.members.interject()
+                        return delivered
+
+                    ctx.reply_at = send
+                first = replace(mention("我家的虚构小植物"), dispatch_sequence=1, session_id="example")
+                requests = []
+                answers = iter([*first_candidates, "小春。"])
+
+                def request(payload, timeout, evidence, *, session):
+                    requests.append((session, payload["messages"]))
+                    return next(answers)
+
+                with patch.object(ctx.client, "_request", side_effect=request):
+                    plugin.on_message(first, ctx)
+                    self.assertEqual([text for _, text in ctx.sent], expected_sent)
+                    second = replace(mention("刚才我家的虚构小植物叫什么？"),
+                                     dispatch_sequence=2, session_id="example")
+                    self.assertIsNone(self.members.turns.continuation(second).dialogue)
+                    plugin.on_message(second, ctx)
+                self.assertEqual(len(requests), len(first_candidates) + 1)
+                self.assertEqual(len({scope for scope, _ in requests}), len(requests))
+                self.assertEqual([row["role"] for row in requests[-1][1]], ["system", "user"])
+
+    def test_delivered_turn_only_reconnects_under_the_same_topic_and_scope(self):
+        for change in (None, "sender", "room", "topic", "generation", "owner", "personality", "quote", "missing"):
+            with self.subTest(change=change):
+                self.members = FakeMembers()
+                self.members.turns = ConversationTurns()
+                plugin, ctx = self.build("")
+                ctx.client = LLMClient({"api_key": "dummy-test-key", "model": "fixture"})
+                requests = []
+
+                def request(payload, timeout, evidence, *, session):
+                    requests.append((session, payload["messages"]))
+                    return " 小春\n"
+
+                first = replace(mention("刚才我家的虚构小植物叫什么？告诉我一下。"),
+                                dispatch_sequence=1, session_id="example")
+                second_text = ("刚才告诉我一下，南极企鹅会游泳吗？" if change == "topic" else
+                               "刚才我家的虚构小植物叫啥？")
+                second = replace(mention(second_text), dispatch_sequence=2, session_id="example")
+                with patch.object(ctx.client, "_request", side_effect=request):
+                    plugin.on_message(first, ctx)
+                    second = replace(second, received_at=time.monotonic())
+                    self.assertIsNotNone(self.members.turns.continuation(second).dialogue)
+                    if change == "sender":
+                        second = replace(second, sender_id="wxid_other")
+                    elif change == "room":
+                        new_room = "new@chatroom"
+                        self.members.groups = {ROOM, new_room}
+                        second = replace(second, chat_id=new_room)
+                    elif change == "generation":
+                        original = self.members.conversation_snapshot
+                        self.members.conversation_snapshot = lambda message: replace(original(message), generation=1)
+                    elif change == "owner":
+                        self.members.is_admin = lambda wxid: True
+                    elif change == "personality":
+                        ctx.personality = lambda message: PersonalityState(ROOM, revision=1)
+                    elif change in ("quote", "missing"):
+                        quoted = {"ref_type": "1", "svrid": "123", "fromusr": "wxid_other"}
+                        if change == "quote":
+                            quoted["text"] = "另一人发言"
+                        second = replace(second, data={**second.data, "quote": quoted})
+                    plugin.on_message(second, ctx)
+                self.assertEqual(len(requests), 2)
+                if change is None:
+                    self.assertEqual(requests[0][0], requests[1][0])
+                    self.assertEqual(requests[1][1][:-2], requests[0][1])
+                else:
+                    self.assertNotEqual(requests[0][0], requests[1][0])
+                    self.assertNotIn({"role": "assistant", "content": " 小春\n"}, requests[1][1])
+
     def test_interjection_after_precheck_is_caught_inside_the_guard(self):
         plugin, ctx = self.build("哈哈！真的假的？我不信。")
         # 预检查之后、拿到守卫之前（发送层打字节奏等待）进来新消息：守卫内的再次检查拒发，不报错。

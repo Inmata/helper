@@ -228,6 +228,7 @@ class Receiver:
 
     def __init__(self, events):
         self.events = events
+        self.before_confirm = None
 
     def start(self, emit):
         self.ingress = emit
@@ -236,6 +237,8 @@ class Receiver:
         return True
 
     def send_text(self, room, text):
+        if self.before_confirm is not None:
+            self.before_confirm(room, text)
         self.events.delivery(CASE.get(), room, text, "text")
         return True
 
@@ -584,7 +587,7 @@ def wait_idle(app, timeout):
     return False
 
 
-def replay(args, source, cases, events, home):
+def replay(args, source, cases, events, home, *, echo_first=False):
     sys.path.insert(0, str(source))
     lore = ModuleType("wxbot_framework.lore")
     lore.GROUP_LORE = "隔离回放。"
@@ -637,6 +640,20 @@ def replay(args, source, cases, events, home):
                              backend_factory=lambda: receiver)
         try:
             startup_services(app)
+            if echo_first:
+                def receive_echo(room, text):
+                    key = CASE.get()
+                    if key != "T1":
+                        return
+                    echo = Message(text, room, sender_id=BOT, is_group=True, is_self=True,
+                                   session_id=receiver.session_id, sequence=900_001,
+                                   data={"bot_generated": True, "dispatch_to_plugins": False})
+                    receiver.ingress(echo)
+                    rows = app.members.recent_rows(room, include_bot=True, limit=1)
+                    if rows and rows[0]["bot_generated"] and rows[0]["text"] == text:
+                        events.emit(key, "echo_before_confirm", reply_to=rows[0]["reply_to"])
+
+                receiver.before_confirm = receive_echo
             original_clock = app.members._clock
             app.members._clock = lambda: HISTORICAL_CLOCK.get() or original_clock()
             record = app.members.record
@@ -874,7 +891,7 @@ def replay(args, source, cases, events, home):
             app.stop()
 
 
-def main(argv=None, *, series=False, offline_gateway=False):
+def main(argv=None, *, series=False, offline_gateway=False, echo_first=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
@@ -924,7 +941,8 @@ def main(argv=None, *, series=False, offline_gateway=False):
                original_config=False, clock="monotonic_ns", isolated_database="memory",
                snapshot="历史快照按案例依次追加，单次回放共享隔离群状态"))
     with (args.out / "events.jsonl").open("x", encoding="utf-8") as stream:
-        replay(args, source, cases, Events(cases, stream, series=series, offline_gateway=offline_gateway), home)
+        replay(args, source, cases, Events(cases, stream, series=series, offline_gateway=offline_gateway),
+               home, echo_first=echo_first)
 
 
 if __name__ == "__main__":

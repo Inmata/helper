@@ -80,6 +80,7 @@ class ConversationSnapshot:
     speaker_tag: str = ""
     participants: tuple = ()
     anchor_time: str = ""
+    history_start: int = 0
 
 
 @dataclass(frozen=True)

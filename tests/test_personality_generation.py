@@ -37,8 +37,12 @@ class PersonalityGenerationTests(unittest.TestCase):
                     state = PersonalityState("room", name=name)
                     model = PersonalityLLM(client, state, current=lambda: True, for_reply=for_reply)
                     getattr(model, method)(SYSTEM, "原输入", history=history, max_tokens=256)
-                    self.assertEqual(getattr(client, method).call_args.args,
-                                     (system_with_personality(SYSTEM, state), "原输入"))
+                    system, user = getattr(client, method).call_args.args
+                    self.assertEqual(user, "原输入")
+                    if for_reply:
+                        self.assertLess(system.index(SYSTEM), system.index("自称「A姐」"))
+                    else:
+                        self.assertEqual(system, system_with_personality(SYSTEM, state))
                     self.assertEqual(getattr(client, method).call_args.kwargs,
                                      {"history": history, "max_tokens": 256})
 

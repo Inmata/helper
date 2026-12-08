@@ -134,17 +134,17 @@ class MemberTests(unittest.TestCase):
         Dialogue(client).reply(self.store.conversation_snapshot(correction))
         _, prompt = client.complete_text.call_args.args
         history = client.complete_text.call_args.kwargs["history"]
-        self.assertIn("【当前发言者】[P1] 成员乙", prompt)
-        self.assertIn("[P1] 成员乙；别名：成员乙别名", prompt)
-        self.assertIn("[P2] 成员甲；别名：小号", prompt)
-        self.assertIn("[P2] 成员甲昵称：报名名单是我发的", prompt)
-        self.assertEqual(history[0], {"role": "user", "content": "[P2] 成员甲昵称：报名名单是我发的"})
-        self.assertEqual(history[1], {"role": "user", "content": "[P1] 成员乙：我只是提醒看名单"})
+        self.assertIn("【当前发言者】[P2] 成员乙", prompt)
+        self.assertIn("[P2] 成员乙；别名：成员乙别名", prompt)
+        self.assertIn("[P1] 成员甲；别名：小号", prompt)
+        self.assertIn("[P1] 成员甲昵称：报名名单是我发的", prompt)
+        self.assertEqual(history[0], {"role": "user", "content": "[P1] 成员甲昵称：报名名单是我发的"})
+        self.assertEqual(history[1], {"role": "user", "content": "[P2] 成员乙群名：我只是提醒看名单"})
 
     def test_bot_words_are_not_rendered_as_the_members_words(self):
         self.store.bind("成员乙", ROOM, JING)
-        cases = ((JING, "成员乙", "照平时的方式说话", "宝子，别急。"),
-                 (SMALL, "成员甲", "核对一下名单", "我先等报名消息。"))
+        cases = ((JING, "成员乙群名", "照平时的方式说话", "宝子，别急。"),
+                 (SMALL, "成员甲昵称", "核对一下名单", "我先等报名消息。"))
         for index, (sender, label, request, reply) in enumerate(cases):
             with self.subTest(sender=sender):
                 self.store.reset_context(ROOM)

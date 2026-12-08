@@ -81,14 +81,17 @@ class PersonalityExpired(SnapshotExpired):
     pass
 
 
-def system_with_personality(system, state):
+def system_with_personality(system, state, *, for_reply=False):
     supplement = (getattr(state, "supplement", "") or "").strip()
     middle = "\n" + SUPPLEMENT_PREFIX + supplement if supplement else ""
     identity = ""
     if state.room:
         identity = (f"\n你在这个群里自称「{voice_self_name(state.voice)}」。只在需要自称或被问叫什么时使用，不用每句都报名字。"
                     "旧称呼和聊天记录里的叫法不改变当前自称；音色不代表你就是音色原主。")
-    return PROMPTS[state.name] + middle + identity + "\n功能要求：\n" + system
+    rules = "\n功能要求：\n" + system
+    if for_reply:
+        return PROMPTS[state.name] + rules + identity + middle
+    return PROMPTS[state.name] + middle + identity + rules
 
 
 def personality_text(text, name=FIXED_NAME):
@@ -108,7 +111,7 @@ class PersonalityLLM:
             if history:
                 user = "【历史聊天记录】\n" + json.dumps(history, ensure_ascii=False) + "\n\n" + user
             user += REPLY_TAIL
-        return system_with_personality(system, self.state), user
+        return system_with_personality(system, self.state, for_reply=self.for_reply), user
 
     def complete_json(self, system, user, **options):
         if not self.current():

@@ -21,6 +21,7 @@ class ConversationHistory:
     def __init__(self, members):
         self.members = members
         self._active_day = None
+        self._reply_windows = {}
 
     @property
     def _lock(self):
@@ -150,14 +151,26 @@ class ConversationHistory:
             history = self.recent_rows(message.chat_id, limit=40, before_id=anchor, context=True,
                                        include_bot=True, continuity_seconds=1800)
             previous_ids = {row["id"] for row in previous}
-            speakers = {message.sender_id: ("P1", name, member)}
+            room = message.chat_id
+            generation = state[0]
+            old_generation, start, numbers = self._reply_windows.get(room, (generation, 0, {}))
+            if old_generation != generation:
+                start, numbers = 0, {}
+            # 主体起点最多只把七条仍可见的较早消息挪到后面。
+            if not any(row["id"] == start for row in history[:8]):
+                start = history[7 if len(history) == 40 else 0]["id"] if history else 0
+            self._reply_windows[room] = generation, start, numbers
+            speakers = {}
+            history = self.label_speakers(history, room, speakers=speakers, numbers=numbers)
             group = self.label_speakers([row for row in group if row["id"] not in previous_ids],
-                                        message.chat_id, speakers=speakers)
-            history = self.label_speakers(history, message.chat_id, speakers=speakers)
+                                        room, speakers=speakers, numbers=numbers)
+            tag = f"P{numbers.setdefault(message.sender_id, len(numbers) + 1)}"
+            speakers.setdefault(message.sender_id, (tag, name, member))
             participants = tuple((tag, person.name, person.aliases)
                                  for tag, _, person in speakers.values() if person is not None)
             return ConversationSnapshot(message.chat_id, day, state[0], name, tuple(previous), message.text,
-                                        tuple(group), anchor, tuple(history), "P1", participants, source["received_at"])
+                                        tuple(group), anchor, tuple(history), tag, participants, source["received_at"],
+                                        history_start=start)
 
     @contextmanager
     def delivery_guard(self, snapshot):
@@ -377,7 +390,7 @@ class ConversationHistory:
                         break
             return rows if earliest else list(reversed(rows))
 
-    def label_speakers(self, rows, room, *, speakers=None):
+    def label_speakers(self, rows, room, *, speakers=None, numbers=None):
         members = self.members
         if speakers is None:
             speakers = {}
@@ -389,7 +402,7 @@ class ConversationHistory:
                 item.update(speaker="机器人", speaker_name="机器人")
             else:
                 if wxid not in speakers:
-                    number = len(speakers) + 1
+                    number = len(speakers) + 1 if numbers is None else numbers.setdefault(wxid, len(numbers) + 1)
                     person = members.find_by_wxid(wxid, room)
                     name = person.display_name if person else members.safe_wechat_name(wxid, room)
                     speakers[wxid] = (f"P{number}", name or f"未绑定成员{number}", person)

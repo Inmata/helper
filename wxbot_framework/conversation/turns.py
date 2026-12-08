@@ -301,6 +301,11 @@ class ConversationTurns:
                     and reply.request_at == turn.message.received_at):
                 self._replied[key] = replace(reply, dialogue=dialogue)
 
+    def dialogue_for(self, turn):
+        with self._condition:
+            if self._active.get(turn_key(turn.message)) is turn:
+                return turn.previous_dialogue
+
     def invalidate_dialogues(self, room):
         with self._condition:
             for key, turn in self._active.items():

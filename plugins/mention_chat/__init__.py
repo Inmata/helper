@@ -722,7 +722,7 @@ class Plugin:
                                                 previous=previous, plain=source == "follow",
                                                 save_scope=lambda scope: setattr(turn, "research_scope", scope),
                                                 save_quote=lambda quote, generation: turns.complete_quote(turn, quote, generation),
-                                                previous_dialogue=lambda: turn.previous_dialogue,
+                                                previous_dialogue=lambda: turns.dialogue_for(turn),
                                                 save_dialogue=lambda packet: turns.complete_dialogue(turn, packet))
                 except TurnChanged:
                     turn.previous_dialogue = None
@@ -1398,7 +1398,9 @@ class Plugin:
             saved = previous_dialogue() if dialogue_scope is not None else None
             reconnect = saved and saved[0] == dialogue_scope and previous and not previous.voice_action and (
                 plain or same_topic_reference(clean_query, previous.question, previous.text))
-            write = SegmentWrite(saved[1] if reconnect else None) if save_dialogue else None
+            write = SegmentWrite(
+                (lambda: saved[1] if previous_dialogue() is saved else None) if reconnect else None
+            ) if save_dialogue else None
             written_reply = None
 
             def generate(*, guidance="", revision=None):

@@ -43,6 +43,8 @@ python -B -X utf8 -m unittest discover -s tests -p 'test_acceptance_*.py'
 
 三条虚构艾特进入同一个隔离机器人实例。每轮走普通艾特和写回复流程，隔离收件端收到实质答复后才发下一问。状态提示、模型候选和逐段交付各有事件记录。原始请求和回复留在 `replay/events.jsonl`，按 `case_id`、`write_attempt` 和 `delivery_id` 对照 `result.json`。出现缺段、失败或无法关联时，对应轮次不通过。
 
+加 `--playful` 可先通过群人格命令切到俏皮损友。离线运行加 `--echo-first` 可检查微信回显先入库。结果中的 `same_scope_as_previous`、`exact_append` 和 `system_sha256` 分别核对会话范围、原请求与原答的拼接、系统正文。HTTP 会话证据仅记录 `X-Magpie-Session` 和 `X-Magpie-Conversation`。
+
 ```powershell
 python -B -X utf8 -m tools.acceptance.series --out .runtime/mention-series-offline
 python -B -X utf8 -m tools.acceptance.series --out .runtime/mention-series-hydrogen --gateway-config $gatewayConfig --fixed-model agy-tui/gemini-4-hydrogen --reasoning-effort low

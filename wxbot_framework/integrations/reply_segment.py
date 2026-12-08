@@ -29,7 +29,7 @@ class ReplySegment:
 
 
 class SegmentWrite:
-    def __init__(self, previous):
+    def __init__(self, previous=None):
         self.previous = previous
         self.calls = 0
         self.segment = None
@@ -45,7 +45,8 @@ class SegmentWrite:
     def prepare(self, messages, route):
         self.calls += 1
         self.segment = None
-        previous, self.previous = self.previous, None
+        get_previous, self.previous = self.previous, None
+        previous = get_previous() if get_previous is not None else None
         scope = uuid4().hex
         if previous is None or previous.route != route or previous.messages[0] != messages[0]:
             return scope, messages

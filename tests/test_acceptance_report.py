@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 
 from support.recyclable_tempdir import RecyclableTemporaryDirectory
-from tools.acceptance.report import build_report, main, normalize_usage
+from tools.acceptance.report import build_report, main, normalize_usage, quantiles
 
 
 def event(case, kind, ms, **fields):
@@ -13,6 +13,35 @@ def event(case, kind, ms, **fields):
 
 
 class AcceptanceReportTest(unittest.TestCase):
+    def test_accounting_preserves_failed_retried_and_background_calls_and_unknown_input(self):
+        known_usage = {"prompt_tokens": 20, "prompt_tokens_details": {"cached_tokens": 0}}
+        events = [
+            event("case", "ingress", 0),
+            event("case", "model", 2, phase="preparation", status="ok", usage=known_usage),
+            event("case", "model", 3, purpose="写回复", start_ns=2_000_000, status="failed",
+                  attempt_kind="writing", error="TimeoutError"),
+            event("case", "model", 4, attempt_kind="retry", status="failed", error="TimeoutError"),
+            event("case", "model", 5, attempt_kind="fallback", status="ok", usage=known_usage),
+            event("case", "model", 6, accounting_scope="background_memory", status="ok", usage=known_usage),
+            event("case", "received", 7, purpose="answer", medium="text"),
+            event("case", "end", 8, answer_correct=False),
+        ]
+        pair = build_report({"case": events}, {"case": events})["pairs"][0]
+        self.assertFalse(pair["comparable"])
+        self.assertEqual(pair["baseline"]["state"], "passed")
+        self.assertFalse(pair["baseline"]["answer_correct"])
+        accounting = pair["baseline"]["accounting"]
+        self.assertEqual(accounting["preparation"]["calls"], 1)
+        self.assertEqual(accounting["failures"]["calls"], 2)
+        self.assertEqual(accounting["retries"]["calls"], 1)
+        self.assertEqual(accounting["fallbacks"]["calls"], 1)
+        self.assertEqual(accounting["background_memory"]["uncached_input_tokens"], 20)
+        self.assertEqual(accounting["foreground"]["known_uncached_input_tokens"], 40)
+        self.assertEqual(accounting["foreground"]["uncached_input_unknown_calls"], 2)
+        self.assertIsNone(accounting["foreground"]["uncached_input_tokens"])
+        self.assertEqual(quantiles(range(1, 21)), {"n": 20, "p50": 10.5, "p90": 18, "p95": 19, "worst": 20})
+        self.assertIsNone(quantiles([])["p90"])
+
     def test_receipt_boundaries_and_overlapping_work(self):
         events = [
             event("sample", "ingress", 100),

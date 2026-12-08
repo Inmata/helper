@@ -160,7 +160,8 @@ def main(argv=None):
     else:
         received = defaultdict(list)
         for pair in report["pairs"]:
-            if all(pair[side]["first_backend_answer_ms"] is not None for side in SIDES):
+            if all(pair[side]["first_backend_answer_ms"] is not None
+                   and pair[side]["answer_correct"] is not False for side in SIDES):
                 received[pair["baseline"]["cohort"]].append(pair)
         report["paired_confirmations"] = {
             cohort: {side: dict(first_ms=quantiles(p[side]["first_backend_answer_ms"] for p in pairs),

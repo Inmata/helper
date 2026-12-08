@@ -24,4 +24,4 @@ jobs:
           $llmConfig.api_key = 'offline-ci-placeholder'
           $llmConfig | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath llm_config.json -Encoding utf8
           python -B main.py --config bot_config.example.json --check
-      - run: python -B -m unittest discover -s tests
+      - run: python -B -m tools.offline_ci

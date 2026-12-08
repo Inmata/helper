@@ -127,6 +127,19 @@ class PromptPrefixTests(unittest.TestCase):
         through(b, "10:17")
         self.same_through(a, b, record_text(40), "当前时间改变了前面的公共历史")
 
+    def test_prefix_check_rejects_moving_the_current_turn_ahead_of_history(self):
+        a, b = self.capture(), self.capture(question="本轮乙问题")
+        marker = record_text(40)
+        self.same_through(a, b, marker, "正确组包仍应共享历史前缀")
+        for prompt in (a, b):
+            tail = prompt[-1]
+            lines = tail["content"].splitlines()
+            index = next(i for i, line in enumerate(lines) if line.startswith("【当前提问】"))
+            prompt.insert(1, {"role": "user", "content": lines.pop(index)})
+            tail["content"] = "\n".join(lines)
+        with self.assertRaisesRegex(AssertionError, "本轮材料提前"):
+            self.same_through(a, b, marker, "本轮材料提前")
+
     def test_group_style(self):
         a, b = self.capture(), self.capture(style="本群风格乙")
         through(a, "本群风格甲")

@@ -1,4 +1,4 @@
-"""艾特回复质量旧新对比：虚构样本 × 旧版（1021fae）/新版（工作区）提示词链路。
+"""艾特回复质量旧新对比：虚构样本 × 显式基线/当前工作区提示词链路。
 
 默认只校验样本并离线渲染，不联网；显式 --run 才调用模型，每条每版恰一次请求，不重试。
 两版的 dialogue.py / personality.py 都在隔离命名空间执行，GROUP_LORE 换成样本里的虚构设定，
@@ -10,6 +10,8 @@ import argparse
 import ast
 import hashlib
 import io
+import importlib
+import inspect
 import json
 import os
 import re
@@ -18,6 +20,7 @@ import sys
 import threading
 import time
 import types
+from zipfile import ZipFile
 from datetime import datetime
 from pathlib import Path
 from statistics import median
@@ -27,26 +30,17 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from wxbot_framework import commands as real_commands  # noqa: E402
-from wxbot_framework import timeutil as real_timeutil  # noqa: E402
-from wxbot_framework.conversation import members as real_members  # noqa: E402
 from wxbot_framework.integrations import llm as real_llm  # noqa: E402
-from wxbot_framework.messaging import mentions as real_mentions  # noqa: E402
 
 FIXTURES = ROOT / "tests" / "fixtures" / "mention_quality_cases.json"
 OUTPUT_ROOT = ROOT / ".runtime" / "mention-quality-eval"
-OLD_COMMIT = "1021fae47cd2b446b46746189f2daf0ae81976de"
 SOURCES = ("wxbot_framework/conversation/dialogue.py", "wxbot_framework/conversation/personality.py")
 DEFECTS = {f"D{n}" for n in range(1, 11)}
 LEGACY_IDS = {"complex06", "complex09", "normal07", "normal10"}
 HARD_LIMIT_SECONDS = 60
-# 旧版：全局 20 秒 / 512；新版：聊天 60 秒、普通 512、详细 2048。只覆盖内存中的配置，不改私有文件。
-VERSION_OPTIONS = {
-    "old": {"timeout_seconds": 20, "max_tokens": 512,
-            "chat_timeout_seconds": 20, "chat_max_tokens": 512, "detail_max_tokens": 512},
-    "new": {"timeout_seconds": 20, "max_tokens": 512,
-            "chat_timeout_seconds": 60, "chat_max_tokens": 512, "detail_max_tokens": 2048},
-}
+# 每版使用相同传输参数，只覆盖评测进程的配置。
+EVAL_OPTIONS = {"timeout_seconds": 20, "max_tokens": 512, "chat_timeout_seconds": 60,
+                "chat_max_tokens": 512, "detail_max_tokens": 2048}
 SECRET_PATTERN = re.compile(r"sk-[A-Za-z0-9]{8,}|api[_-]?key|Bearer\s", re.I)
 EFFORT_CHOICES = ("default",) + tuple(real_llm.REASONING_EFFORTS)
 
@@ -108,22 +102,20 @@ def validate_cases(data):
     return problems
 
 
-def detail_hints():
+def detail_hints(source):
     """从插件源码取 DETAIL_HINTS 字面量，避免导入插件（插件会加载生产 GROUP_LORE）。"""
-    tree = ast.parse((ROOT / "plugins" / "mention_chat" / "__init__.py").read_text(encoding="utf-8"))
+    tree = ast.parse(source)
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "DETAIL_HINTS" for t in node.targets):
             return ast.literal_eval(node.value)
-    raise RuntimeError("插件中找不到 DETAIL_HINTS")
+    return ()
 
 
 def snapshot_for(case, day):
-    def iso(value):
-        return value
     return SimpleNamespace(
-        speaker_name=case["speaker"], day=day, current=case["current"],
-        messages=[{"received_at": iso(row["t"]), "text": row["text"]} for row in case.get("previous", [])],
-        group_messages=[{"received_at": iso(row["t"]), "speaker": "wxid_fake_" + str(index),
+        room="eval@chatroom", speaker_name=case["speaker"], day=day, current=case["current"],
+        messages=[{"received_at": row["t"], "text": row["text"]} for row in case.get("previous", [])],
+        group_messages=[{"received_at": row["t"], "speaker": "wxid_fake_" + str(index),
                          "speaker_name": row["name"], "text": row["text"]}
                         for index, row in enumerate(case.get("group_recent", []))],
         history=[{"bot_generated": row["role"] == "assistant", "text": row["text"],
@@ -138,42 +130,34 @@ def knowledge_for(case):
 
 # ---------- 隔离加载两版源码 ----------
 
-def read_sources(version):
-    if version == "old":
-        texts = {}
-        for path in SOURCES:
-            result = subprocess.run(["git", "show", f"{OLD_COMMIT}:{path}"], cwd=ROOT,
-                                    capture_output=True, check=True)
-            texts[path] = result.stdout.decode("utf-8-sig")
-        return texts
-    return {path: (ROOT / path).read_text(encoding="utf-8-sig") for path in SOURCES}
-
-
-def load_version(version, group_lore, texts):
-    """在独立包名下执行两份源码：相对导入指向真实工具模块，只有 lore 换成虚构设定。"""
+def load_version(version, group_lore, root, ref=None):
+    """为每版配置独立的模块路径，让相对导入使用同一版本的源码。"""
+    label = str(root)
+    package_path = str(root / "wxbot_framework")
+    plugin_path = "plugins/mention_chat/__init__.py"
+    if ref:
+        label = subprocess.check_output(
+            ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=ROOT, text=True).strip()
+        archive = subprocess.check_output(
+            ["git", "archive", "--format=zip", label, "wxbot_framework", "plugins/mention_chat"], cwd=ROOT)
+        path = OUTPUT_ROOT / f"{label}-{os.getpid()}.zip"
+        OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(archive)
+        package_path = str(path) + "/wxbot_framework"
+        with ZipFile(io.BytesIO(archive)) as files:
+            texts = {name: files.read(name).decode("utf-8-sig") for name in (*SOURCES, plugin_path)}
+    else:
+        texts = {name: (root / name).read_text(encoding="utf-8-sig") for name in (*SOURCES, plugin_path)}
     pkg = f"_mq_eval_{version}"
-    for name in (pkg, pkg + ".conversation", pkg + ".integrations", pkg + ".messaging"):
-        module = types.ModuleType(name)
-        module.__path__ = []
-        sys.modules[name] = module
+    package = types.ModuleType(pkg)
+    package.__path__ = [package_path]
     lore = types.ModuleType(pkg + ".lore")
     lore.GROUP_LORE = group_lore
-    aliases = {pkg + ".lore": lore, pkg + ".integrations.llm": real_llm, pkg + ".timeutil": real_timeutil,
-               pkg + ".messaging.mentions": real_mentions, pkg + ".commands": real_commands,
-               pkg + ".conversation.members": real_members}
-    sys.modules.update(aliases)
-    loaded = {}
-    for path, short in zip(SOURCES, ("dialogue", "personality")):
-        name = f"{pkg}.conversation.{short}"
-        module = types.ModuleType(name)
-        module.__package__ = pkg + ".conversation"
-        module.__file__ = f"<{version}:{path}>"
-        sys.modules[name] = module
-        exec(compile(texts[path], module.__file__, "exec"), module.__dict__)
-        loaded[short] = module
-    if "wxbot_framework.lore" in sys.modules:
-        raise RuntimeError("评测进程不应加载生产 GROUP_LORE")
-    return loaded["dialogue"], loaded["personality"]
+    sys.modules[pkg] = package
+    sys.modules[pkg + ".lore"] = lore
+    dialogue = importlib.import_module(pkg + ".conversation.dialogue")
+    personality = importlib.import_module(pkg + ".conversation.personality")
+    return dialogue, personality, texts, label, detail_hints(texts[plugin_path])
 
 
 # ---------- 请求记录 ----------
@@ -257,17 +241,18 @@ def format_checks(case, reply):
 
 # ---------- 运行 ----------
 
-def build_dialogue(version, dialogue_mod, personality_mod, client):
+def build_dialogue(dialogue_mod, personality_mod, client):
     state = personality_mod.PersonalityState(room="eval@chatroom")
-    wrapped = personality_mod.PersonalityLLM(client, state, current=lambda: True)
+    options = {"for_reply": True} if "for_reply" in inspect.signature(personality_mod.PersonalityLLM).parameters else {}
+    wrapped = personality_mod.PersonalityLLM(client, state, current=lambda: True, **options)
     return dialogue_mod.Dialogue(wrapped, display_timezone="Asia/Shanghai")
 
 
-def reply_kwargs(version, case, hints):
+def reply_kwargs(dialogue_mod, case, hints):
     kwargs = {"knowledge": knowledge_for(case)}
     if case.get("speaker_profile"):
         kwargs["speaker_profile"] = case["speaker_profile"]
-    if version == "new" and any(hint in case["current"] for hint in hints):
+    if any(hint in case["current"] for hint in hints) and "detail" in inspect.signature(dialogue_mod.Dialogue.reply).parameters:
         kwargs["detail"] = True
     return kwargs
 
@@ -295,7 +280,7 @@ def run_one(dialogue, personality_mod, case, day, kwargs):
 
 def render_all(data, versions):
     day = data["day"]
-    for version, (dialogue_mod, personality_mod) in versions.items():
+    for version, (dialogue_mod, personality_mod, _, _, hints) in versions.items():
         captured = []
 
         class Capture:
@@ -303,9 +288,9 @@ def render_all(data, versions):
                 captured.append((system, user, options))
                 return "（离线渲染，未调用模型）"
 
-        dialogue = build_dialogue(version, dialogue_mod, personality_mod, Capture())
+        dialogue = build_dialogue(dialogue_mod, personality_mod, Capture())
         for case in data["cases"]:
-            dialogue.reply(snapshot_for(case, day), **reply_kwargs(version, case, detail_hints()))
+            dialogue.reply(snapshot_for(case, day), **reply_kwargs(dialogue_mod, case, hints))
         system_len = len(captured[0][0])
         details = sum(1 for _, _, options in captured if options.get("detail"))
         print(f"[{version}] 渲染 {len(captured)} 条，system {system_len} 字符，detail={details} 条，未联网")
@@ -319,24 +304,23 @@ def run_batch(data, versions, config_path, selected):
     out.mkdir(parents=True, exist_ok=False)
     (out / "cases.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     meta = {"started_at": datetime.now().isoformat(timespec="seconds"), "model": config.get("model"),
-            "old_commit": OLD_COMMIT, "new": "working tree",
+            "versions": {version: label for version, (_, _, _, label, _) in versions.items()},
             "source_sha256": {version: {path: hashlib.sha256(text.encode("utf-8")).hexdigest()
                                         for path, text in texts.items()}
-                              for version, (_, _, texts) in versions.items()},
-            "options": VERSION_OPTIONS, "group_lore": "fixtures 虚构设定", "retries": 0,
+                              for version, (_, _, texts, _, _) in versions.items()},
+            "options": EVAL_OPTIONS, "group_lore": "fixtures 虚构设定", "retries": 0,
             "hard_limit_seconds": HARD_LIMIT_SECONDS, "cases": [case["id"] for case in selected]}
     (out / "versions.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    hints = detail_hints()
-    clients = {version: real_llm.LLMClient({**config, **VERSION_OPTIONS[version]}) for version in versions}
+    clients = {version: real_llm.LLMClient({**config, **EVAL_OPTIONS}) for version in versions}
     recorder = Recorder()
     results = []
     with mock.patch.object(real_llm, "urlopen", recorder), \
             open(out / "results.jsonl", "w", encoding="utf-8") as stream:
         for case in selected:
-            for version, (dialogue_mod, personality_mod, _) in versions.items():
+            for version, (dialogue_mod, personality_mod, _, _, hints) in versions.items():
                 before = len(recorder.calls)
-                kwargs = reply_kwargs(version, case, hints)
-                dialogue = build_dialogue(version, dialogue_mod, personality_mod, clients[version])
+                kwargs = reply_kwargs(dialogue_mod, case, hints)
+                dialogue = build_dialogue(dialogue_mod, personality_mod, clients[version])
                 outcome = run_one(dialogue, personality_mod, case, data["day"], kwargs)
                 calls = recorder.calls[before:]
                 row = {"id": case["id"], "defect": case["defect"], "version": version,
@@ -459,7 +443,7 @@ def write_compare(out, model, selected, results, efforts):
 
 def run_effort_batch(data, version, config_path, selected, efforts):
     """同一批样本按每个思考强度各跑一遍，只走工作区版提示词链路。"""
-    dialogue_mod, personality_mod, texts = version
+    dialogue_mod, personality_mod, texts, _, hints = version
     config = json.loads(Path(config_path).read_text(encoding="utf-8-sig"))
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
     out = OUTPUT_ROOT / stamp
@@ -469,10 +453,9 @@ def run_effort_batch(data, version, config_path, selected, efforts):
             "old_commit": None, "new": "working tree", "mode": "efforts", "efforts": efforts,
             "source_sha256": {"new": {path: hashlib.sha256(text.encode("utf-8")).hexdigest()
                                       for path, text in texts.items()}},
-            "options": VERSION_OPTIONS["new"], "group_lore": "fixtures 虚构设定", "retries": 0,
+            "options": EVAL_OPTIONS, "group_lore": "fixtures 虚构设定", "retries": 0,
             "hard_limit_seconds": HARD_LIMIT_SECONDS, "cases": [case["id"] for case in selected]}
     (out / "versions.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    hints = detail_hints()
     base = {key: value for key, value in config.items()
             if key not in ("reasoning_effort", "chat_reasoning_effort")}
     recorder = Recorder()
@@ -482,10 +465,10 @@ def run_effort_batch(data, version, config_path, selected, efforts):
         for case in selected:
             for effort in efforts:
                 overrides = {} if effort == "default" else {"reasoning_effort": effort, "chat_reasoning_effort": effort}
-                client = real_llm.LLMClient({**base, **VERSION_OPTIONS["new"], **overrides})
+                client = real_llm.LLMClient({**base, **EVAL_OPTIONS, **overrides})
                 before = len(recorder.calls)
-                kwargs = reply_kwargs("new", case, hints)
-                dialogue = build_dialogue("new", dialogue_mod, personality_mod, client)
+                kwargs = reply_kwargs(dialogue_mod, case, hints)
+                dialogue = build_dialogue(dialogue_mod, personality_mod, client)
                 outcome = run_one(dialogue, personality_mod, case, data["day"], kwargs)
                 calls = recorder.calls[before:]
                 row = {"id": case["id"], "defect": case["defect"], "version": "new", "effort": effort,
@@ -516,7 +499,14 @@ def main(argv=None):
     parser.add_argument("--limit", type=int, help="只取前 N 条样本")
     parser.add_argument("--efforts", help="逗号分隔的思考强度（default 表示不发送该字段），给出时只跑工作区版")
     parser.add_argument("--fixtures", default=str(FIXTURES), help=argparse.SUPPRESS)
+    baseline = parser.add_mutually_exclusive_group()
+    baseline.add_argument("--baseline-ref", help="Git 提交、分支或标签")
+    baseline.add_argument("--baseline-worktree", type=Path, help="基线源码工作树")
     args = parser.parse_args(argv)
+    if args.efforts and (args.baseline_ref or args.baseline_worktree):
+        parser.error("--efforts 只运行当前工作区")
+    if args.run and not (args.efforts or args.baseline_ref or args.baseline_worktree):
+        parser.error("双版本在线评测需指定基线")
 
     efforts = None
     if args.efforts:
@@ -539,12 +529,14 @@ def main(argv=None):
     if args.limit:
         selected = selected[:args.limit]
 
+    if not selected:
+        parser.error("选中的样本为空")
     versions = {}
-    for version in (("new",) if efforts else ("old", "new")):
-        texts = read_sources(version)
-        dialogue_mod, personality_mod = load_version(version, data["group_lore"], texts)
-        versions[version] = (dialogue_mod, personality_mod, texts)
-    render_all({**data, "cases": selected}, {key: value[:2] for key, value in versions.items()})
+    if args.baseline_ref or args.baseline_worktree:
+        versions["old"] = load_version("old", data["group_lore"],
+                                       (args.baseline_worktree or ROOT).resolve(), args.baseline_ref)
+    versions["new"] = load_version("new", data["group_lore"], ROOT)
+    render_all({**data, "cases": selected}, versions)
     if not args.run:
         print("未指定 --run：未调用模型。")
         return 0

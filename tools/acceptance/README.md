@@ -31,7 +31,9 @@ python -B -X utf8 -m tools.acceptance.run `
 
 ## 看结果
 
-`report/paired.tsv` 逐条列出入站、首条和最后一条发送确认、进度提示以及缺项。`report/report.json` 还包含排队、模型、语音处理、发送等分段、代码版本、实际路由、Token 用量和费用来源。未得到答复的案例保留在表里。两版都有发送确认的样本另算配对统计。
+`report/paired.tsv` 逐条列出入站、首条和最后一条发送确认、进度提示以及缺项。`report/report.json` 还包含排队、模型、语音处理、发送等分段、代码版本、实际路由、Token 用量和费用来源。未得到答复的案例保留在表里。两版都有发送确认且无已知错答的样本另算配对统计。逐案的 `answer_correct` 单独记录已核对的正确性，空值表示尚未核对。耗时列含中位数、P90、P95 和最慢值。
+
+每案的 `calls` 保留请求阶段、失败和尝试次数。`accounting` 单列准备、失败、重试、回退与后台记忆，这些栏目可能重叠。整批总数以 `foreground` 和 `background_memory` 为准。读取量缺失时，全部调用的未缓存总量留空，另保留已知小计和未知调用数。普通前台回放未运行后台记忆，背景用量须由自己的事件提供。重用 helper HTTP 会话标识只反映 helper 请求，同一原生会话是否续接要另查网关证据。
 
 回放的起点是测试入口，终点是隔离收件端的发送确认。上线验收按仓库规定的微信与后台证据执行。读取已有后台确认日志时可用 `tools.acceptance.backend` 转成同格式事件。
 
@@ -54,10 +56,19 @@ python -B -X utf8 -m tools.acceptance.series --out .runtime/mention-series-hydro
 
 ### 旧版前缀及冻结语料验收
 
-在基线 `add19add9afa841d57fab7d4ca4ce6063f1b3d13` 直接运行原始前缀检查，重复输入、固定规则改写、问题变化、时钟变化、换群隔离 5 项通过。更换提问人、群风格变化和滚动历史 3 项失败，验收套件将它们登记为已知失败。落实公共开头后移除这三项的 `expectedFailure`。
+在基线 `add19add9afa841d57fab7d4ca4ce6063f1b3d13` 直接运行原始前缀检查，重复输入、固定规则改写、问题变化、时钟变化、换群隔离 5 项通过。更换提问人、群风格变化和滚动历史 3 项失败，公共开头落实后，Windows CI 从 `tests` 实际发现测试，并核对 `tests/offline-required.txt` 中每项恰好执行一次且正常通过。
 
 ```powershell
-python -B -m unittest discover -s tests -p 'test_acceptance*.py' -v
+python -B -m tools.offline_ci
+```
+
+默认离线校验质量、规划和人格样本。指定基线 ref 或隔离工作树时，质量评测并排渲染同一批虚构样本。人格评测另可加 `--split development` 或 `--split holdout`。
+
+```powershell
+python -B -X utf8 tools/evaluate_mention_quality.py
+python -B -X utf8 tools/evaluate_mention_quality.py --baseline-ref add19ad
+python -B -X utf8 tools/evaluate_mention_planning.py
+python -B -X utf8 tools/evaluate_personality.py
 ```
 
 原有冻结清单在本机 `D:/git-repo/helper/.runtime/reply-acceptance-20261205/manifest.json`，SHA-256 为 `ed4272be90d5a095eec00b30e8429fa1b87d33f1333bca6d1b3a332adc89f9b8`。该清单的 50 条抽样和 8 条历史使用录制正文离线重放，原文、生成的子清单和日志都留在本机 `.runtime`。两类用例在配对表中各自标记。

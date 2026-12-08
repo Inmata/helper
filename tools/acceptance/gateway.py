@@ -147,7 +147,10 @@ def monitor_gateway(stack, events, current_case, anchors, *, route=None):
                     evidence.update(http_request=json.loads(request.data), http_response=result or None,
                                     http_session_headers={key.lower(): value for key, value in request.header_items()
                                                           if key.lower() in session_headers})
+                session = next((value for name, value in request.header_items()
+                                if name.lower() in ("x-magpie-session", "x-magpie-conversation")), None)
                 events.emit(key, "model", start_ns=start, provider=events.gateway_name, model=model,
+                            _request_session=session,
                             served_model=result.get("model"), response_id=result.get("id"),
                             purpose=(budget.stage if budget is not None else None) or kind,
                             usage=usage, usage_source=events.gateway_usage, fixture=events.capture_http and events.gateway_usage == "fixture",

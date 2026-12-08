@@ -135,6 +135,9 @@ class Events:
         self.gateway_name = "本机 HTTP 替身" if offline_gateway else "Magpie"
         self.gateway_usage = "fixture" if offline_gateway else "live"
         self.write_models = {key: [] for key in self.cases}
+        self.model_attempts = {}
+        self.model_sessions = set()
+        self.writing_started = set()
         self.lock = Lock()
         self.answers = {key: [] for key in self.cases}
         self.blocked = {key: set() for key in self.cases}
@@ -146,9 +149,27 @@ class Events:
             self._emit(key, kind, **fields)
 
     def _emit(self, key, kind, **fields):
-        if self.capture_http and kind == "model" and fields["purpose"] == "写回复":
-            fields["write_attempt"] = len(self.write_models[key]) + 1
-            self.write_models[key].append(fields)
+        if kind == "model":
+            purpose = fields.get("purpose")
+            session = fields.pop("_request_session", None)
+            prior = (key, purpose, fields.get("model"))
+            attempt, previous_failed, previous_reused = self.model_attempts.get(prior, (0, False, False))
+            reused = session is not None and session in self.model_sessions
+            if session is not None:
+                self.model_sessions.add(session)
+            if purpose == "写回复":
+                self.writing_started.add(key)
+            phase = "writing" if purpose == "写回复" else (
+                "review" if key in self.writing_started else "preparation")
+            attempt_kind = phase
+            if previous_failed:
+                attempt_kind = "fallback" if previous_reused and not reused else "retry"
+            fields.update(attempt=attempt + 1, phase=phase, attempt_kind=attempt_kind,
+                          helper_session_reused=reused if session is not None else None)
+            self.model_attempts[prior] = (attempt + 1, fields.get("status") == "failed", reused)
+            if self.capture_http and purpose == "写回复":
+                fields["write_attempt"] = len(self.write_models[key]) + 1
+                self.write_models[key].append(fields)
         self.stream.write(json.dumps({
             "case_id": key, "cohort": self.cases[key]["cohort"], "source": "offline",
             "kind": kind, "at_ns": monotonic_ns(), **fields,

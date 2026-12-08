@@ -85,7 +85,13 @@ def model_call(event, source):
                 tier_sent=event.get("tier_sent"), tier_served=event.get("tier_served"),
                 gateway_tries=event.get("gateway_tries"),
                 purpose=event.get("purpose"), evidence=evidence, usage_source=declared,
-                usage_present=bool(payload or event.get("usageMetadata")), cost_usd=amount,
+                response_id=event.get("response_id"), start_ns=event.get("start_ns"),
+                end_ns=event.get("at_ns"), status=event.get("status"), error=event.get("error"),
+                attempt=event.get("attempt"), attempt_kind=event.get("attempt_kind"), phase=event.get("phase"),
+                helper_session_reused=event.get("helper_session_reused"),
+                accounting_scope=event.get("accounting_scope"),
+                usage_present=any(usage[key] is not None for key in ("input_tokens", "output_tokens",
+                                  "cache_read_tokens", "cache_write_tokens")), cost_usd=amount,
                 cost_source=event.get("cost_source"), price_source=event.get("price_source"), **usage)
 
 
@@ -111,6 +117,10 @@ def cache_summary(calls):
                 paired_calls=len(paired), inconsistent_calls=len(both) - len(paired),
                 cache_token_numerator=numerator, cache_token_denominator=denominator,
                 cache_token_rate=numerator / denominator if denominator else None,
+                known_uncached_input_tokens=denominator - numerator if denominator is not None else None,
+                uncached_input_unknown_calls=len(calls) - len(paired),
+                uncached_input_tokens=(denominator - numerator
+                                       if paired and len(paired) == len(calls) else None),
                 cost_known_calls=len(priced), cost_unknown_calls=len(calls) - len(priced),
                 known_cost_usd=fsum(c["cost_usd"] for c in priced) if priced else None,
                 cost_source_known_calls=sum(bool(c["cost_source"]) for c in priced),
@@ -124,6 +134,25 @@ def cache_groups(calls):
         groups[tuple(call[key] for key in keys)].append(call)
     return [dict(zip(keys, key), **cache_summary(group))
             for key, group in sorted(groups.items(), key=lambda item: str(item[0]))]
+
+
+def account_calls(calls):
+    foreground = []
+    background = []
+    for call in calls:
+        if call["accounting_scope"] == "background_memory":
+            background.append(call)
+        else:
+            foreground.append(call)
+    return {
+        "foreground": cache_summary(foreground),
+        "background_memory": cache_summary(background),
+        "preparation": cache_summary([call for call in foreground if call["phase"] == "preparation" or call["attempt_kind"] == "preparation"]),
+        "failures": cache_summary([call for call in foreground if call["error"]
+                                   or call["status"] in ("failed", "blocked")]),
+        "retries": cache_summary([call for call in foreground if call["attempt_kind"] == "retry"]),
+        "fallbacks": cache_summary([call for call in foreground if call["attempt_kind"] == "fallback"]),
+    }
 
 
 def union_ns(intervals):
@@ -257,7 +286,13 @@ def analyze_case(events, plan):
     text_check = {key: closing[key] for key in ("text_matches_fixture", "historical_text_parts",
                                                 "actual_text_parts", "historical_answer_roles_known")
                   if key in closing}
+    correctness = closing.get("answer_correct", plan.get("answer_correct"))
+    if correctness is None:
+        correctness = text_check.get("text_matches_fixture")
+    if type(correctness) is not bool:
+        correctness = None
     return dict(source=source, cohort=cohort, expectation=expected, reported_status=reported_status,
+                answer_correct=correctness,
                 reasons=closing.get("reasons", []), text_check=text_check, state=state, gaps=sorted(set(gaps)),
                 ingress_ns=start, end_ns=end,
                 first_answer_ns=first, final_answer_ns=final,
@@ -273,13 +308,17 @@ def analyze_case(events, plan):
                 confirmed_answers=len(answers), unknown_receipts=len(unknown), unverified_receipts=len(unverified),
                 late_receipts=late, first_answer_coverage=coverage(valid, start, first),
                 final_answer_coverage=coverage(valid, start, final),
-                calls=calls, model_cache=cache_groups(calls))
+                calls=calls, model_cache=cache_groups(calls), accounting=account_calls(calls),
+                preparation_coverage=coverage(valid, start, min(
+                    (call["start_ns"] for call in calls if call["purpose"] == "写回复"
+                     and type(call["start_ns"]) is int and start is not None and call["start_ns"] >= start),
+                    default=None)))
 
 
 def quantiles(values):
     ordered = sorted(value for value in values if value is not None)
-    return dict(n=len(ordered), p50=median(ordered), p95=ordered[ceil(.95 * len(ordered)) - 1],
-                worst=ordered[-1]) if ordered else dict(n=0, p50=None, p95=None, worst=None)
+    return dict(n=len(ordered), p50=median(ordered), p90=ordered[ceil(.90 * len(ordered)) - 1], p95=ordered[ceil(.95 * len(ordered)) - 1],
+                worst=ordered[-1]) if ordered else dict(n=0, p50=None, p90=None, p95=None, worst=None)
 
 
 def variant_summary(rows):
@@ -296,7 +335,13 @@ def variant_summary(rows):
                             first_backend_answer_ms=quantiles(row["first_backend_answer_ms"] for row in group),
                             first_answer_ms=quantiles(row["first_answer_ms"] for row in passed),
                             final_answer_ms=quantiles(row["final_answer_ms"] for row in passed),
-                            model_cache=cache_groups(calls)))
+                            model_cache=cache_groups(calls), accounting=account_calls(calls),
+                            correct_answer_accounting=account_calls([
+                                call for row in passed if row["answer_correct"] is True for call in row["calls"]
+                            ]),
+                            answer_correct=sum(row["answer_correct"] is True for row in group),
+                            answer_incorrect=sum(row["answer_correct"] is False for row in group),
+                            answer_correctness_unknown=sum(row["answer_correct"] is None for row in group)))
     return reports
 
 
@@ -307,6 +352,7 @@ def build_report(baseline, candidate, manifest=None):
         before = analyze_case(baseline.get(case_id, []), manifest.get(case_id, {}))
         after = analyze_case(candidate.get(case_id, []), manifest.get(case_id, {}))
         comparable = (before["state"] == after["state"] == "passed"
+                      and False not in (before["answer_correct"], after["answer_correct"])
                       and before["source"] == after["source"] and before["cohort"] == after["cohort"])
         first_before, first_after = before["first_answer_ms"], after["first_answer_ms"]
         final_before, final_after = before["final_answer_ms"], after["final_answer_ms"]

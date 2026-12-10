@@ -292,7 +292,7 @@ class ConversationHistory:
             return members.connection().execute("""SELECT id,received_at FROM messages WHERE account=? AND room=?
                 AND sender_id=? AND session_id=? AND sequence=? AND text=? ORDER BY id DESC LIMIT 1""",
                 (members.account, message.chat_id, message.sender_id, message.session_id,
-                 message.sequence, message.text)).fetchone()
+                 message.sequence, message.text if getattr(message,"source_text",None) is None else message.source_text)).fetchone()
 
     def message_id(self, message):
         row = self._message_row(message)

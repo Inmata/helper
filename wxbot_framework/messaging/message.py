@@ -41,6 +41,8 @@ class Message:
     # 进程内接收序号；框架入口分配，原生 sequence 仍保留用于桥接诊断。
     dispatch_sequence: int = 0
     dispatch_epoch: str = ""
+    # A mixed request can project a new question. The DB still looks up its actual incoming text.
+    source_text: str | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     @property
     def is_image(self):

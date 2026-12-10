@@ -64,6 +64,18 @@ class RecoveryTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertEqual(calls, ["一组","二组","三组"])
 
+    def test_mixed_request_writer_only_gets_new_question(self):
+        plugin, ctx = self.chat("今天九点关门。")
+        first = chat.mention("先把刚才那条再发一遍，然后告诉我今天几点关门。")
+        def answer(system,user,**kw):
+            ctx.last_user=user
+            return ("八点开门。今天九点关门。" if "再发一遍" in user else "今天九点关门。")
+        ctx.client.complete_text = Mock(side_effect=answer)
+        plugin.on_message(first,ctx)
+        self.assertNotIn("再发一遍",ctx.last_user)
+        self.assertIn("今天几点关门",ctx.last_user)
+        self.assertEqual(ctx.sent,[("reply_at","今天九点关门。")])
+
     def test_image_query_recovers_original_job(self):
         case = images.ImageGenerationTests()
         case.setUp()

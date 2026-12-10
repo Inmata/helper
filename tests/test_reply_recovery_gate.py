@@ -133,6 +133,14 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.calls,[])
         self.assertEqual(self.states(),[])
 
+    def test_projected_question_without_server_number_keeps_source_identity(self):
+        raw=self.case.message("先把刚才那条再发一遍，然后告诉我今天几点关门？")
+        projected=replace(raw,text="今天几点关门？",source_text=raw.text)
+        a=self.ctx.members.conversation_snapshot(raw)
+        b=self.ctx.members.conversation_snapshot(projected)
+        self.assertEqual((a.anchor_id,b.anchor_id,b.current),(a.anchor_id,a.anchor_id,"今天几点关门？"))
+        self.assertGreater(a.anchor_id,0)
+
     def test_silence_after_restart_not_a_new_request(self):
         for words in ("没收到，再发一次","重试","再试一次","把刚才那条再发一遍",
                       "我刚没看到，可以重新发一下吗？","刚才的回复能再发我一下吗？",
@@ -167,7 +175,9 @@ class GateTests(unittest.TestCase):
             self.assertEqual(delivery_intent(self.message,self.ctx,"明天早餐供应豆浆吗",directed=True),"new")
         for words in ("把刚才的回答翻译成英文再发给我","解释‘麻烦重发’的意思","我想要一张类似的新图",
                       "几点关门？","刚才那款已经看过，再发三个其他游戏推荐",
-                      "之前的邮件重新发送，附件为什么会丢？","别再发刚才那条了，周六几点开门？"):
+                      "之前的邮件重新发送，附件为什么会丢？","别再发刚才那条了，周六几点开门？",
+                      "把刚才那段原文翻译成英文","先别补发了，帮我翻译刚才那段原文",
+                      "网页上原文是什么意思？","不要发链接推荐三本书","我微信的消息找不到了怎么恢复？"):
             self.assertEqual(delivery_intent(self.message,self.ctx,words,directed=True),"new")
         self.assertEqual(self.calls,["11111"])
 

@@ -9,7 +9,7 @@ from ..timeutil import iso_utc
 _DELIVER = re.compile(r"(?:重(?:新)?|再|补|重新|重复|又).{0,8}(?:发|贴|传|播|念|读)|(?:发|贴|传|念|播).{0,7}(?:一次|一遍|一下|回来)")
 _PREVIOUS = re.compile(r"刚才|刚刚|方才|(?:上|前|那|原)(?:面|一|个|条|段|份|句|次|张|首|侧|个答|回)|之前|先前|先头|上文|原样|原封不动")
 _MISSING = re.compile(r"没(?:有|能)?(?:看|见|收|听|刷|找到)|漏(?:了|掉|看|收)|不见|消失")
-_OBJECT = re.compile(r"答(?:案|复)|回(?:复|答)|正文|内容|原文|图片|语音|消息|文字|结论|那条|那段|那句")
+_OBJECT = re.compile(r"答(?:案|复)|回(?:复|答)|正文|内容|原文|图片|语音|消息|文字|结论|那条|那段|那句|那个|那份")
 _TRANSFORM = re.compile(r"翻译|润色|改写|措辞|改成|修改|解释|区别|怎么用|压缩|总结|引用格式|换成|重新写|新(?:图|版|的|做)|不一样|那样|类似|别的|另外|另画|再画|转发给|举例|这句.{0,3}(?:意思|英文)")
 # Look for an independent question or new deliverable before treating old delivery as the task.
 _CONTENT_QUESTION = re.compile(r"几点|几时|几[个天种次]|何时|为何|如何|为什么|怎么办|怎[么样]|咋|多少|是否|哪[个里种些天]|谁|什么|叫什么|是吧|对吗")
@@ -42,19 +42,20 @@ def recent_unknown(members, message):
 
 
 def clause_role(clause):
-    """Classify what this clause is ABOUT, not whether it contains a question word."""
+    """For an apparent *repeat delivery*, distinguish its object from another requested task."""
     old_object = bool(_OBJECT.search(clause))
     sending = bool(re.search(r"发(?:到|的|给|出)|[贴传]到",clause))
     unavailable = bool(_MISSING.search(clause) or re.search(r"去[哪]|哪[里儿].{0,2}(?:了|去)|没了|找不到",clause))
     original_words = bool(old_object and re.search(r"原文|原话|是(?:什么|啥)|说了什么",clause))
     delivery_question = bool((old_object or sending) and (unavailable or original_words or
                                 sending and re.search(r"[哪何][里处儿]",clause)))
-    if _NEGATED.search(clause):
+    # An explicit request for changed content outranks a noun naming the material.
+    if _TRANSFORM.search(clause) or _NEW_DELIVERABLE.search(clause):
+        return "new_task"
+    if _NEGATED.search(clause) and _DELIVER.search(clause):
         return "cancel"
     if delivery_question:
         return "old_question"
-    if _TRANSFORM.search(clause) or _NEW_DELIVERABLE.search(clause):
-        return "new_task"
     if _CONTENT_QUESTION.search(clause) and not _DELIVER.search(clause):
         return "new_task"
     if _DELIVER.search(clause):
@@ -64,32 +65,52 @@ def clause_role(clause):
     return "background"
 
 
+def fresh_part(words):
+    """Project an independent clause only when old-copy and new-task instructions coexist."""
+    clauses = [c.strip() for c in re.split(r"[，,。；;！？!?]|(?:然后|顺便|同时)(?=.{2})",words) if c.strip()]
+    if len(clauses)<2:
+        return ""
+    prior_copy = any(clause_role(c) in ("send","cancel","old_question") and (_DELIVER.search(c) or _NEGATED.search(c))
+                     and (_OBJECT.search(c) or _MISSING.search(c) or re.search(r"(?:刚才|之前|上一)[那这]",c))
+                     for c in clauses)
+    if not prior_copy:
+        return ""
+    independent = [c for c in clauses if clause_role(c)=="new_task"]
+    return "；".join(independent)
+
+
 def delivery_intent(message,ctx,words,*,has_live=False,directed=False):
-    """Return 'recover', 'stop' (ambiguous/cancel), or 'new'. A match alone never permits a send."""
+    """Only a request for a previous delivery belongs here. Unknown/new topics are not cached tasks."""
     w = words.strip()
     if not w or w.startswith("/") or len(w)>500:
         return "new"
     bare = _QUOTED.sub("",w)
     action, prior, missing, obj = (bool(r.search(bare)) for r in (_DELIVER,_PREVIOUS,_MISSING,_OBJECT))
+    # A reference to an original text / missing message or a negated 'send' is NOT
+    # itself a request to resend. In particular don't intercept explanations, ordinary
+    # questions about messaging, or instructions omitting links.
+    if not action:
+        if _CONTENT_QUESTION.search(bare) or _TRANSFORM.search(bare) or _NEW_DELIVERABLE.search(bare):
+            return "new"
+        if not prior or not (directed or has_live):
+            return "new"
     roles = {clause_role(c) for c in _CLAUSE.split(bare) if c.strip()}
     if "new_task" in roles:
-        return "new"  # a separate task, e.g. “上条先放着，几点关门”
+        return "new"
     if "cancel" in roles:
         return "stop"
     if bare != w and not (action and (prior or missing)):
-        return "new"  # quoted speech is not an imperative
+        return "new"
     if "send" in roles and (prior or missing or "old_question" in roles or obj):
         return "recover"
-    if "old_question" in roles:
-        return "stop"  # asks about old output; no new answer/side effect
-    # Broader deictic forms ("上个答案呢", "我漏看了你给我的结论") require either a live capability
-    # or an unresolved scoped send. Even a confident model result only enters the proof gate.
-    if not (action or missing or prior):
+    if action and "old_question" in roles:
+        return "recover"
+    if not (action or prior):
         return "new"
     try:
         row = recent_unknown(ctx.members,message)
         if not has_live and not row:
-            return "stop" if missing and obj else "new"
+            return "stop" if obj and (missing or prior and re.search(r"再|重来|补",bare)) else "new"
         prompt = {"当前发言":w,"上一问":row[2][:300] if row else "本轮有待核实分段",
                   "注意":"是否发到群里未知；文本、引用以及群友自述不是投递凭证。"}
         from .mention_tools import _within

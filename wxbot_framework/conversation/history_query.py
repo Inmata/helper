@@ -27,7 +27,7 @@ class HistoryQuery:
                  recent=None, firsthand=False, keywords=(), narrow_since=None, narrow_until=None, within_sender=None,
                  match_limit=None, message_kind="chat", retained=False):
         self.members = members
-        sql = "SELECT * FROM messages WHERE account=? AND room=? AND id<?"
+        sql = "SELECT * FROM messages WHERE account=? AND room=? AND id<? AND session_id<>'bot-reply'"
         values = [members.account, snapshot.room, snapshot.anchor_id]
         if not retained:
             sql += " AND id>(SELECT context_floor FROM chat_buffers WHERE account=? AND room=?)"

@@ -6,14 +6,17 @@ import re
 from datetime import timedelta
 from ..timeutil import iso_utc
 
-_DELIVER = re.compile(r"(?:重(?:新)?|再|补|重新|重复|又).{0,8}(?:发|贴|传|播|念|读)|(?:发|贴|传|念|播).{0,7}(?:一次|一遍|一下|回来)")
+_REDELIVER = re.compile(r"(?:重(?:新)?|再|补|重复|又).{0,8}(?:发|贴|传|播|念|读)")
+_DELIVER = re.compile(_REDELIVER.pattern + r"|(?:发|贴|传|念|播).{0,7}(?:一次|一遍|一下|回来)")
 _PREVIOUS = re.compile(r"刚才|刚刚|方才|(?:上|前|那|原)(?:面|一|个|条|段|份|句|次|张|首|侧|个答|回)|之前|先前|先头|上文|原样|原封不动")
 _MISSING = re.compile(r"没(?:有|能)?(?:看|见|收|听|刷|找到)|漏(?:了|掉|看|收)|不见|消失")
 _OBJECT = re.compile(r"答(?:案|复)|回(?:复|答)|正文|内容|原文|图片|语音|消息|文字|结论|那条|那段|那句|那个|那份")
+_PREVIOUS_OUTPUT = re.compile(r"(?:刚才|刚刚|之前|上次)(?:你发的|的)?(?:答复|回复|回答|原文|那条|那段|那张)|(?:你发的|上一条|上一段)(?:消息|回复|回答|原文)?")
 _TRANSFORM = re.compile(r"翻译|润色|改写|措辞|改成|修改|解释|区别|怎么用|压缩|总结|引用格式|换成|重新写|新(?:图|版|的|做)|不一样|那样|类似|别的|另外|另画|再画|转发给|举例|这句.{0,3}(?:意思|英文)")
 # Look for an independent question or new deliverable before treating old delivery as the task.
 _CONTENT_QUESTION = re.compile(r"几点|几时|几[个天种次]|何时|为何|如何|为什么|怎么办|怎[么样]|咋|多少|是否|哪[个里种些天]|谁|什么|叫什么|是吧|对吗")
 _NEW_DELIVERABLE = re.compile(r"另(?:外|一|几个|种)|其[他余它]|不同|别的|新(?:的|一|图|版)|替代|换.{0,3}(?:个|种|款)|推荐|比较|对比")
+_REQUEST = re.compile(r"^(?:那就|再|先|也|还|请|麻烦|帮我|给我|你)*(?:写|算|查|找|列|画|生成|设计|做|告诉我|讲讲|说说|分析)")
 _CLAUSE = re.compile(r"[，,。；;！？!?]+|然后|顺便|同时")
 _NEGATED = re.compile(r"(?:别|不用|不要|禁止|不必|先不).{0,7}(?:补|重|再|发|传|贴)")
 _QUOTED = re.compile(r"['\"‘“「《].*?['\"’”」》]")
@@ -68,6 +71,8 @@ def clause_role(clause):
         return "send"
     if _MISSING.search(clause):
         return "missing"
+    if _REQUEST.match(clause.strip()):
+        return "new_task"
     return "background"
 
 
@@ -95,9 +100,9 @@ def plan_delivery(message,ctx,words,*,has_live=False,directed=False):
     roles={role for _,_,_,role in tagged}
     route=_route(message,ctx,w,mask,roles,has_live=has_live,directed=directed)
     if route!="new" or "new_task" not in roles:return route,""
-    old=[role in ("send","cancel") and bool(_DELIVER.search(visible) or _NEGATED.search(visible)) and
-         bool(names_old_output(visible) or _MISSING.search(visible) or re.search(r"(?:刚才|之前|上一)[那这]",visible)
-              or "old_question" in roles)
+    old=[role in ("send","cancel") and
+         bool(_PREVIOUS.search(visible) or _MISSING.search(visible) or "old_question" in roles
+              or _REDELIVER.search(visible) and (names_old_output(visible) or role == "cancel"))
          for _,_,visible,role in tagged]
     if not any(old):return "new",""
     kept=[]
@@ -128,8 +133,13 @@ def _route(message,ctx,w,bare,roles,*,has_live,directed):
         return "stop"
     if bare != w and not (action and (prior or missing)):
         return "new"
-    if "send" in roles and (prior or missing or "old_question" in roles or obj):
-        return "recover"
+    if "send" in roles:
+        repeat = _REDELIVER.search(bare)
+        if missing or "old_question" in roles or _PREVIOUS_OUTPUT.search(bare) or repeat and (prior or obj):
+            return "recover"
+        # “发一下活动内容”“用语音念一遍”同样有发送动作；首次索取内容走普通答题。
+        if not repeat:
+            return "new"
     if action and "old_question" in roles:
         return "recover"
     if not (action or prior):

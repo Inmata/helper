@@ -14,6 +14,7 @@ from ..messaging.text_receipts import PendingText, TEXT_RECEIPT_SECONDS, TextNot
 from ..messaging.reply_piece import CURRENT_PIECE, Piece, PreviousPiecePending, piece_scope
 from .members import SnapshotExpired
 from .turns import CLARIFICATION_SECONDS, FOLLOW_SECONDS, judge_turn, turn_key
+from .utterance import Interjected
 
 
 def timeout_reason(stage):
@@ -40,6 +41,7 @@ class SavedText:
     eligible: float
     used: bool = False
     checking: bool = False
+    interjected: bool = False
 
 
 
@@ -137,6 +139,8 @@ class ReplyWait:
             else:
                 return  # a timeout, False, missing report, or user saying “not seen” proves nothing
             saved.used = True
+            saved.interjected = False
+            controls = len(saved.budget.recovery_controls)
         for i, (part, at) in enumerate(saved.parts[start:], start):
             @contextmanager
             def guard():
@@ -161,6 +165,12 @@ class ReplyWait:
                     if i == start and self._valid(key,saved):
                         saved.used = False
                 return
+            except Interjected:
+                with self.lock:
+                    if i == start and self._valid(key,saved):
+                        saved.used = False
+                        saved.interjected = len(saved.budget.recovery_controls) == controls
+                return
             except (SnapshotExpired,RuntimeError,OSError):
                 return  # thrown after crossing the gate may be unknown: no re-entry
             if not result:
@@ -176,7 +186,7 @@ class ReplyWait:
     def _schedule(self, saved):
         key = turn_key(saved.message)
         with self.lock:
-            if (saved.used or saved.checking or not self._valid(key,saved) or
+            if (saved.used or saved.checking or saved.interjected or not self._valid(key,saved) or
                     time.monotonic() < saved.eligible or not isinstance(saved.submission, (PendingText,TextNotSubmitted))
                     or not self.slots.acquire(blocking=False)):
                 return
@@ -209,6 +219,10 @@ class ReplyWait:
             quote = message.data.get("quote") or {}
             if quote and str(quote.get("svrid") or "") != str(saved.message.data.get("native_message_id") or "unmatched"):
                 return True
+        identifier = ctx.members.message_id(message)
+        if identifier:
+            with self.lock:
+                saved.budget.recovery_controls.add(identifier)
         self._resume(key,saved)
         return True
 

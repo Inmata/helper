@@ -48,6 +48,18 @@ FREE_PORTRAIT = re.compile(
     r"(?:吧|就行|也行|可以)?[\s。！!]*")
 
 
+@dataclass(frozen=True)
+class ImageQuestion:
+    wording: str
+    receipt: object
+    sent_at: float = field(default_factory=time.monotonic)
+
+    @property
+    def confirmed_text(self):
+        submitted = self.receipt.confirmed if isinstance(self.receipt, PendingText) else bool(self.receipt)
+        return self.wording if submitted else ""
+
+
 @dataclass
 class ImageJob:
     message: object
@@ -63,7 +75,7 @@ class ImageJob:
     task_id: str = ""
     stage: str = "queued"
     failure: str = ""
-    question_text: str = ""
+    question: ImageQuestion | None = None
     revisions: tuple = ()
     previous_prompt: str = ""
     source_id: int = 0
@@ -75,7 +87,6 @@ class ImageJob:
     material_question: str = ""
     portrait_question: MissingPortrait | None = None
     portrait_answers: dict = field(default_factory=dict)
-    question_sent_at: float = 0
     replacement_role: str = ""
     material_sources: dict = field(default_factory=dict)
     base_reference: str = ""
@@ -95,6 +106,10 @@ class ImageJob:
     feedback_sending: bool = False
     feedback_receipt: PendingText | None = None
     repeat_notice_requested: bool = False
+
+    @property
+    def question_text(self):
+        return self.question.confirmed_text if self.question else ""
 
 
 class ImageReply:
@@ -283,7 +298,8 @@ class ImageReply:
             pending = self._format_questions.get(key)
         if pending is None or message.is_self:
             return None
-        original, prompt, guard, asked_at, asked_text = pending
+        original, prompt, guard, question = pending
+        asked_text = question.confirmed_text
         quote = message.data.get("quote") or {}
         if quote and (ctx.members.account not in (quote.get("fromusr"), quote.get("chatusr"))
                       or strip_at_labels(quote.get("text") or "") != asked_text):
@@ -297,9 +313,11 @@ class ImageReply:
                 with self._lock:
                     self._format_questions.pop(key, None)
             return None
+        if not asked_text:
+            return None
         with self._lock:
             self._format_questions.pop(key, None)
-        if not 0 <= message.received_at - asked_at <= TASK_SECONDS:
+        if not 0 <= message.received_at - question.sent_at <= TASK_SECONDS:
             return None
         try:
             with guard():
@@ -419,10 +437,10 @@ class ImageReply:
         with self._lock:
             job = self._jobs.get(turn_key(message))
         if not (job and job.stage == "needs_input" and job.portrait_question and job.question_text
-                and job.question_sent_at <= message.received_at <= job.clarification_until):
+                and job.question.sent_at <= message.received_at <= job.clarification_until):
             return
         record = RECENT_IMAGES.quoted(message.chat_id, svrid=message.data.get("native_message_id") or "")
-        if not (record and record.sender == message.sender_id and record.seen_at >= job.question_sent_at
+        if not (record and record.sender == message.sender_id and record.seen_at >= job.question.sent_at
                 and record.status == READY and record.path == message.image_path
                 and record not in job.portrait_answers.values()):
             return
@@ -484,9 +502,10 @@ class ImageReply:
                             yield
             text = self._status.compose(message, ctx, {"待确认": "用一句问句请对方从图片、文字两种形式里选一种，带上两个选项"},
                                         personality=personality, guard=guard, choices=("图", "文字"))
-            if text and ctx.reply_at(message, text, delivery_guard=ask_guard):
+            result = ctx.reply_at(message, text, delivery_guard=ask_guard) if text else None
+            if result or isinstance(result, PendingText):
                 with self._lock:
-                    self._format_questions[member] = (message, prompt, guard, time.monotonic(), text)
+                    self._format_questions[member] = (message, prompt, guard, ImageQuestion(text, result))
                     if len(self._format_questions) > 64:
                         self._format_questions.popitem(last=False)
             return
@@ -766,10 +785,9 @@ class ImageReply:
                     text = self._status.compose(job.message, job.ctx, facts,
                                                 personality=job.personality, guard=job.guard)
                 result = job.ctx.reply_at(job.message, text, delivery_guard=job.guard) if text else None
-                if result:
-                    job.question_sent_at = time.monotonic()
-                    job.question_text = text
-                else:
+                if result or isinstance(result, PendingText):
+                    job.question = ImageQuestion(text, result)
+                if not result:
                     reason = ("未取得合格问句" if not text else
                               "等待发送回执" if isinstance(result, PendingText) else "发送未确认")
                     job.ctx.logger.info("生图追问未确认发出：消息=%s 原因=%s", job.source_id, reason)

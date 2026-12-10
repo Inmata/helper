@@ -42,9 +42,8 @@ class OutboundLedger:
     def scrub(self, db, room, old_generations_only=False):
         scope = "account=? AND room=?"
         args = [self.m.account,room]
-        if not old_generations_only:
-            db.execute("DELETE FROM received_images WHERE account=? AND room=?",args)
-            db.execute("DELETE FROM sent_images WHERE account=? AND room=?",args)
+        db.execute("DELETE FROM received_images WHERE account=? AND room=?",args)
+        db.execute("DELETE FROM sent_images WHERE account=? AND room=?",args)
         if old_generations_only:
             scope += " AND generation<>(SELECT generation FROM chat_buffers WHERE account=? AND room=?)"
             args += [self.m.account,room]
@@ -118,7 +117,7 @@ class OutboundLedger:
             result.on_confirmation(lambda: self.finish(attempt, True))
 
     def observe(self, db, room, kind, sender, number, event="", path="", md5=""):
-        """返回 (标准真号,首次出现)。跨重启、清空后重放，都不创造另一条群消息。"""
+        """返回 (标准真号, 首次出现, 属于当前上下文)。"""
         number = native_key(number)
         key = "id:" + number if number else event
         if not key:
@@ -128,22 +127,25 @@ class OutboundLedger:
         prior = db.execute("SELECT * FROM observed_events WHERE account=? AND room=? AND event_key=?",
                            (self.m.account,room,key)).fetchone()
         if prior:
-            if prior["generation"] == gen and prior["kind"] == kind and prior["sender"] == sender and path:
+            current = prior["generation"] == gen and prior["kind"] == kind and prior["sender"] == sender
+            if current and path:
                 db.execute("UPDATE observed_events SET path=?,md5=? WHERE id=?", (str(path), md5, prior["id"]))
-            return number, False
+            return number, False, current
         same_event = db.execute("""SELECT * FROM observed_events WHERE account=? AND room=? AND event_key=?""",
                                 (self.m.account,room,event)).fetchone() if number and event else None
         if same_event:
             # 只有来源自己提供的同一事件键，才能把无号行补成有号。清空前的行不能回到新上下文。
             db.execute("UPDATE observed_events SET event_key=?,native_id=? WHERE id=?", (key,number,same_event["id"]))
             if same_event["generation"] != gen:
-                return number,False
+                return number, False, False
             if path:
                 db.execute("UPDATE observed_events SET path=?,md5=? WHERE id=?", (str(path),md5,same_event["id"]))
         else:
-            if not number and event and db.execute("""SELECT 1 FROM observed_events WHERE account=? AND room=?
-                    AND local_event=? AND native_id<>'' LIMIT 1""",(self.m.account,room,event)).fetchone():
-                return "",False
+            if not number and event:
+                identified = db.execute("""SELECT generation,kind,sender FROM observed_events WHERE account=? AND room=?
+                    AND local_event=? AND native_id<>'' LIMIT 1""", (self.m.account, room, event)).fetchone()
+                if identified:
+                    return "", False, tuple(identified) == (gen, kind, sender)
             db.execute("""INSERT INTO observed_events(account,room,generation,event_key,local_event,native_id,kind,sender,path,md5,created_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?)""", (self.m.account, room, gen, key, event, number, kind, sender, str(path),
                                                  md5, iso_utc(self.m.now())))
@@ -158,7 +160,7 @@ class OutboundLedger:
                 (self.m.account,room,self.m.account,own,self.m.account,room,self.m.account,own,limit))
         if number:
             self.link_observation(db,room,number)
-        return number, True
+        return number, True, True
 
     def link_observation(self, db, room, number):
         if not number:

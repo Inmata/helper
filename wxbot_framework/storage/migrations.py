@@ -214,6 +214,17 @@ def initialize_base_schema(db):
         context_kind, session_id, sequence) WHERE sequence > 0 AND context_message_id IS NULL""")
     db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS messages_by_context ON messages(account, room, context_message_id)
                   WHERE context_message_id IS NOT NULL""")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 1:
+        # 旧微信连接的会话号使用 uuid4().hex；只有这类本账号文本回显曾按正文猜测归属。
+        with db:
+            db.execute("""UPDATE messages AS m SET bot_generated=0
+                WHERE m.bot_generated=1 AND m.is_self=1 AND m.sender_id=m.account AND m.context_kind=''
+                AND length(m.session_id)=32 AND m.session_id NOT GLOB '*[^0-9a-f]*'
+                AND substr(m.session_id,13,1)='4' AND substr(m.session_id,17,1) IN ('8','9','a','b')
+                AND NOT EXISTS (SELECT 1 FROM outbound_attempts a WHERE a.account=m.account AND a.room=m.room
+                    AND a.provider_id=m.context_message_id AND a.provider_id<>'' AND a.native_id=a.provider_id
+                    AND a.state='observed' AND a.kind='text')""")
+            db.execute("PRAGMA user_version=1")
     if "context_floor" not in {row["name"] for row in db.execute("PRAGMA table_info(chat_buffers)")}:
         db.execute("ALTER TABLE chat_buffers ADD COLUMN context_floor INTEGER NOT NULL DEFAULT 0")
     # revision：每次切换生效版（含回退、回基准）单调加一，用来识别 1→2→1 这类往返切换。

@@ -76,6 +76,26 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn("今天几点关门",ctx.last_user)
         self.assertEqual(ctx.sent,[("reply_at","今天九点关门。")])
 
+    def test_first_delivery_and_new_instructions_reach_the_writer(self):
+        cases = (
+            ("帮我发一下今天的活动内容", "今天的活动内容", ""),
+            ("请把下面这段文字用语音念一遍，明天九点集合。", "明天九点集合", ""),
+            ("先把刚才那条再发一遍，再帮我写封请假邮件。", "写封请假邮件", "再发一遍"),
+            ("把刚才那条再发一遍，再算一下 6 × 7。", "6 × 7", "再发一遍"),
+            ("别再发了，帮我写一首关于春天的诗。", "春天的诗", "别再发"),
+        )
+        for question, expected, removed in cases:
+            with self.subTest(question=question):
+                plugin, ctx = self.chat("知道啦。")
+                ctx.client.complete_text = Mock(return_value="知道啦。")
+                plugin.on_message(chat.mention(question), ctx)
+                ctx.client.complete_text.assert_called_once()
+                prompt = ctx.client.complete_text.call_args.args[1]
+                self.assertIn(expected, prompt)
+                if removed:
+                    self.assertNotIn(removed, prompt)
+                self.assertEqual(ctx.sent, [("reply_at", "知道啦。")])
+
     def test_image_query_recovers_original_job(self):
         case = images.ImageGenerationTests()
         case.setUp()

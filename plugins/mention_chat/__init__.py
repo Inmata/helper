@@ -51,7 +51,7 @@ from wxbot_framework.conversation.members import BEIJING, SnapshotExpired
 from wxbot_framework.messaging.mentions import addressed_elsewhere, at_source, bot_names, strip_at_labels, typed_at
 from wxbot_framework.conversation.personality import personality_text
 from wxbot_framework.conversation.reply_voice import reply_in_voice, write_reply
-from wxbot_framework.conversation.utterance import (CHAT, DETAIL, QA, InterjectionGate, SpeakResult, classify_tier,
+from wxbot_framework.conversation.utterance import (CHAT, DETAIL, QA, Interjected, InterjectionGate, SpeakResult, classify_tier,
                                                     interjection_probe, speak)
 from wxbot_framework.commands import IMAGE_COMMAND, command_text, is_control
 
@@ -1318,8 +1318,10 @@ class Plugin:
                         @contextmanager
                         def recovery_guard():
                             with self._delivery_guard(message, ctx.response_guard, snapshot, personality):
-                                if (needs_review is not None and needs_review()) or (gate is not None and gate()):
-                                    raise SnapshotExpired("原回复已有插话或新要求")
+                                if needs_review is not None and needs_review():
+                                    raise SnapshotExpired("原回复已有新要求")
+                                if gate is not None and gate.during_recovery(active_budget.recovery_controls):
+                                    raise Interjected
                                 yield
                         self._wait.keep_text(message, active_budget, revision, recovery_guard,
                             tuple((body, use_at and not plain) for body, use_at in parts), submission)

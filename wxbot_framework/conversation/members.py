@@ -327,10 +327,10 @@ class MemberStore:
             media_kind = {3: "image", 34: "voice", 47: "sticker"}.get(message.type, str(message.type))
             event = f"event:{message.sender_id}:{media_kind}:{message.session_id}:{message.sequence}" if message.session_id and message.sequence else ""
             with self.transaction() as db:
-                self.outbound.observe(db, message.chat_id, media_kind, message.sender_id,
-                                      message.data.get("native_message_id"), event, message.image_path,
-                                      (message.data.get("image_metadata") or {}).get("md5", ""))
-                if message.is_image and not message.is_self and message.image_status == "ready" and message.image_path:
+                _, _, current = self.outbound.observe(
+                    db, message.chat_id, media_kind, message.sender_id, message.data.get("native_message_id"),
+                    event, message.image_path, (message.data.get("image_metadata") or {}).get("md5", ""))
+                if current and message.is_image and not message.is_self and message.image_status == "ready" and message.image_path:
                     self.record_received_image(message)
             return False
         # 落库与计入预算在同一把聊天记录锁内完成：发送守卫持有这把锁，

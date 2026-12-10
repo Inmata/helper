@@ -176,6 +176,9 @@ class InterjectionGate:
     def __call__(self):
         return self._armed and bool(self._probe())
 
+    def during_recovery(self, ignored):
+        return self._armed and bool(self._probe(ignored=ignored))
+
     def wrap(self, guard):
         @contextmanager
         def guarded():
@@ -207,7 +210,7 @@ def interjection_probe(members, room, *, baseline=None):
     if type(baseline) is not int:
         baseline = read_baseline()
 
-    def probe():
+    def probe(*, ignored=()):
         if baseline is None:
             return False
         try:
@@ -221,7 +224,7 @@ def interjection_probe(members, room, *, baseline=None):
             if not isinstance(row, dict) or row.get("bot_generated") or row.get("is_self"):
                 continue
             row_id = row.get("id")
-            if type(row_id) is int and row_id > baseline:
+            if type(row_id) is int and row_id > baseline and row_id not in ignored:
                 return True
         return False
 

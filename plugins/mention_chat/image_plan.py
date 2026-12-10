@@ -77,7 +77,7 @@ class SubjectQuestion:
 
 
 def bounded_create(ctx, job, profiles, *, required_references, missing_reference, edit):
-    # This route may only submit the approved text, never search the room or fetch a portrait.
+    # 这条路径只使用本次委托的原话与已点名要画的本群人物。
     if (edit or required_references or missing_reference or job.previous_prompt or job.quoted_image
             or job.previous_image or job.material_sources):
         return None, "这次需要用哪张图或哪份人物素材？请指明或引用。"
@@ -99,23 +99,40 @@ def bounded_create(ctx, job, profiles, *, required_references, missing_reference
     if names:
         # Use only this verified commission and its corrections, no biographies, other turns or file names.
         # A single result must account for *all* collisions. An uncertain decision cannot attach assets.
+        state = {"本次绘图要求（按先后）": subject, "与群友称呼重名的词": list(names)}
         try:
-            scores = ctx.jev.choice({"本次绘图要求（按先后）": subject, "与群友称呼重名的词": list(names)},
+            scores = ctx.jev.choice(state,
                 "只判断最新有效要求是否依赖这些群友的真实身份、相貌或资料。不把词面相同当作指人。"
                 "分清普通名词、动物、地名、题字、署名、被排除的人和真正要画的人；照片也可以只指写实画风。"
                 "普通词义足以理解且没有指向真人的依据时按普通词义。旧要求被明确纠正时以新要求为准。"
                 "再核对最新整份委托：即使画的不是群友，要求照着未给出的底图画、翻档案或依其他素材时也不能直接画。",
                 {"independent": "所有同名词都无需取用群友素材，只凭原话即可画；或用户已明确允许自创。",
-                 "member": "至少一个对象需要指定群友本人的实际形象或其档案。",
-                 "asset": "除此以外还需要本次没有提供的图片、旧作品或其他外部资料。",
+                 "member": "至少一位群友要按本人的相貌画，其本群形象照就够，且未指定其他素材来源。",
+                 "asset": "要求另给照片、照指定旧作品画、查人物经历或另取其他资料。仅给本群形象照无法完成。",
                  "unknown": "有具体线索同时指向不同主体，或无法判断是否需要群友素材。"}, timeout=2)
         except (JevError, OSError, TimeoutError, ValueError):
             scores = {}
-        decision = next((option for option in ("member", "asset", "independent")
+        decision = next((option for option in ("asset", "member", "independent")
                          if scores.get(option, 0) >= .8), "uncertain" if scores else "unavailable")
         ctx.logger.info("生图同名核对：消息=%s 命中数=%d 结果=%s", job.snapshot.anchor_id, len(names), decision)
         if decision == "member":
-            return None, "已判断需要群友本人素材。确认尚缺的来源，不重复询问是不是指真人。"
+            portraits = names
+            if len(names) > 1:
+                options = {"portrait": "要使用这位群友的实际相貌。", "other": "这个词不需要本人的相貌。",
+                           "unknown": "无法确定是否需要此人的相貌。"}
+                questions = {name: (f"只判断「{name}」在最新有效委托里的用途。", options) for name in names}
+                try:
+                    roles = ctx.jev.choices(state, questions, timeout=2)
+                except (JevError, OSError, TimeoutError, ValueError):
+                    return None, SubjectQuestion(names)
+                if any(max(roles[n]["portrait"], roles[n]["other"]) < .8 for n in names):
+                    return None, SubjectQuestion(names)
+                portraits = tuple(n for n in names if roles[n]["portrait"] >= .8)
+            if not portraits:
+                return None, SubjectQuestion(names)
+            if len(portraits) > MAX_REFERENCES:
+                return None, f"这次点名的人物超过 {MAX_REFERENCES} 位，请先选出这张图要画的人。"
+            return profiles.portraits.apply(ImagePlan(request, ()), portraits, request=request)
         if decision == "asset":
             return None, "补齐指定的参考来源，不能把这次任务当成纯文字绘图。"
         if decision != "independent":

@@ -8,6 +8,7 @@ import hashlib
 import logging
 import uuid
 
+from ..messaging.text_receipts import PendingText, TextNotSubmitted
 from ..plugin_engine.manifest import announcement_text
 from ..timeutil import iso_utc
 
@@ -168,6 +169,20 @@ class AnnouncementQueue:
     def _already_sent(self, notice):
         return self._prior_status(notice) == "sent"
 
+    def _finish_attempt(self, notice, attempt_id, status):
+        k = self.knowledge
+        completed = iso_utc(k.members.now())
+        with k.lock, k.connection() as db:
+            db.execute("UPDATE startup_notice_attempts SET status=?,updated_at=? WHERE id=?",
+                       (status, completed, attempt_id))
+            # 人工重发会追加尝试。旧回执可以补全历史，总状态始终跟随最近一次。
+            db.execute("""UPDATE startup_notices SET status=?,updated_at=?
+                WHERE account=? AND room=? AND notice_id=? AND ?=(
+                    SELECT MAX(a.id) FROM startup_notice_attempts a
+                    WHERE a.account=startup_notices.account AND a.room=startup_notices.room
+                      AND a.notice_id=startup_notices.notice_id)""",
+                (status, completed, k.account, notice["room"], notice["id"], attempt_id))
+
     def pending(self):
         """本次运行是否仍有未确认发送的公告；发送失败待下次启动重试也算。"""
         return any(notice["id"] not in self._successful and not self._already_sent(notice)
@@ -188,11 +203,11 @@ class AnnouncementQueue:
         attempted_at = iso_utc(k.members.now())
         attempt_id = self._record_attempt(notice, "sending", attempted_at)
         status = "unknown"
+        success = None
         logger.info("公告开始发送：%s -> %s（run=%s）", notice["id"], notice["room"], self.run_id)
         try:
             success = self.service.send_text(
                 notice["room"], announcement_text(notice, self.contributors), expected_session=session)
-            from ..messaging.text_receipts import TextNotSubmitted
             status = "sent" if success else ("not_submitted" if isinstance(success,TextNotSubmitted) else "unknown")
             if success:
                 self._successful.add(notice["id"])
@@ -204,13 +219,9 @@ class AnnouncementQueue:
             logger.warning("公告发送失败：%s（%s）", notice["id"], type(error).__name__)
             return False
         finally:
-            completed = iso_utc(k.members.now())
-            with k.lock, k.connection() as db:
-                db.execute("""UPDATE startup_notice_attempts SET status=?,updated_at=?
-                    WHERE id=?""", (status, completed, attempt_id))
-                db.execute("""UPDATE startup_notices SET status=?,updated_at=?
-                    WHERE account=? AND room=? AND notice_id=?""",
-                    (status, completed, k.account, notice["room"], notice["id"]))
+            self._finish_attempt(notice, attempt_id, status)
+            if isinstance(success, PendingText):
+                success.on_confirmation(lambda: self._finish_attempt(notice, attempt_id, "sent"))
 
     def send(self, notice_id=None):
         """一次调用只发送指定公告，或依次发送所有尚未成功的公告。"""

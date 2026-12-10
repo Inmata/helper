@@ -1,11 +1,13 @@
 """Replay group text at application ingress. Only the external semantic/output services are scripted."""
 import unittest
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_image_generation as images
 from wxbot_framework.app.ingress import MessageIngress
 from wxbot_framework.messaging.ordering import MessageWatermarks
+from wxbot_framework.messaging.text_receipts import PendingText
 from wxbot_framework.sdk import Message
 from wxbot_framework.integrations.jev import JevError
 
@@ -23,6 +25,7 @@ class ImageSubjectScope(unittest.TestCase):
                                     is_active=lambda _: False)))
         self.draws, self.judged, self.frames = [], [], []
         self.subject, self.related, self.route = "independent", True, "create"
+        self.portrait_roles = {}
         self.prior = ""
         self.author = "wxid_test"
         self.number = 1200
@@ -34,6 +37,9 @@ class ImageSubjectScope(unittest.TestCase):
             return SimpleNamespace(path=self.output, task_id="")
         self.enterContext(patch.object(f.plugin.image_reply._client, "submit", side_effect=submit))
         def choices(state, questions, **opts):
+            if "与群友称呼重名的词" in state:
+                return {name: {role: float(role == self.portrait_roles.get(name, "unknown")) for role in options}
+                        for name, (_, options) in questions.items()}
             self.frames.append(state)
             result = {}
             for key, (_, options) in questions.items():
@@ -128,7 +134,8 @@ class ImageSubjectScope(unittest.TestCase):
                 self.subject = vote
                 self.send(line, sender="wxid_neg" + str(i))
                 self.assertFalse(self.draws)
-                self.assertIn(self.spoken, self.f.backend.texts[-1][1])
+                expected = "海豹可用的档案照" if vote == "member" else self.spoken
+                self.assertIn(expected, self.f.backend.texts[-1][1])
         self.assertEqual(len(self.judged), 4)
 
     def test_genuine_reference_still_blocks_and_unmatched_subject_is_zero_extra_calls(self):
@@ -159,6 +166,53 @@ class ImageSubjectScope(unittest.TestCase):
         self.assertFalse(self.draws)
         self.assertEqual(len(self.judged), 1)
 
+    def ask_with_delayed_receipt(self):
+        send_at = self.f.backend.send_at_text
+        ticket = PendingText(images.ROOM, self.spoken, (), monotonic())
+
+        def delay_question(room, text, members):
+            result = send_at(room, text, members)
+            if self.spoken not in text:
+                return result
+            return ticket
+
+        with patch.object(self.f.backend, "send_at_text", side_effect=delay_question):
+            self.subject = "unknown"
+            self.send("生成一张鲶鱼照片")
+        self.assertIn(self.spoken, self.f.backend.texts[-1][1])
+        self.assertFalse(next(iter(self.f.plugin.image_reply._jobs.values())).question_text)
+        return ticket
+
+    def test_late_confirmation_resumes_the_current_subject_question(self):
+        ticket = self.ask_with_delayed_receipt()
+        ticket.confirm()
+        self.subject, self.route, self.prior = "independent", "legacy", "生成一张鲶鱼照片"
+        self.send("我要的是水里的那种，不要画成群友")
+        self.assertEqual(len(self.draws), 1)
+        self.assertIn("水里的那种", self.draws[0][0])
+
+    def test_late_confirmation_does_not_revive_replaced_subject_question(self):
+        ticket = self.ask_with_delayed_receipt()
+        self.f.ctx._llm.complete_json = lambda *a, **k: {"绘图指令": "蓝色正方形"}
+        self.send("/生图 蓝色正方形", at=False)
+        ticket.confirm()
+        self.subject, self.route, self.prior = "independent", "legacy", "生成一张鲶鱼照片"
+        self.send("我要的是水里的那种，不要画成群友", at=False)
+        self.assertEqual(len(self.draws), 1)
+        self.assertIn("蓝色正方形", self.draws[0][0])
+
+    def test_format_choice_waits_for_its_own_delayed_receipt(self):
+        f, reply = self.f, self.f.plugin.image_reply
+        self.spoken = "这个故事想看图片，还是想读文字？"
+        original = f.message("@机器人 生成这个故事")
+        ticket = PendingText(images.ROOM, self.spoken, (), monotonic())
+        with patch.object(f.backend, "send_at_text", return_value=ticket):
+            reply.request(original, f.ctx, "生成这个故事", mode="clarify")
+        choice = f.message("图片")
+        self.assertIsNone(reply.format_answer(choice, f.ctx, "图片", ""))
+        ticket.confirm()
+        self.assertEqual(reply.format_answer(choice, f.ctx, "图片", "")[1:], ("生成这个故事", "create"))
+
     def test_followup_adding_a_real_reference_does_not_submit_text_only(self):
         self.subject = "unknown"
         self.send("生成一张鲶鱼照片")
@@ -172,6 +226,33 @@ class ImageSubjectScope(unittest.TestCase):
         self.send("画青柠给群友白露拿着，要保留白露本人的长相")
         self.assertFalse(self.draws)
         self.assertEqual(set(self.judged[-1]["与群友称呼重名的词"]), {"青柠", "白露"})
+
+    def test_named_member_uses_approved_portrait_without_adding_other_homonyms(self):
+        f = self.f
+        lime = f.portrait(f.knowledge.find_entity(images.ROOM, "青柠"))
+        person = f.portrait(f.knowledge.find_entity(images.ROOM, "白露"))
+        self.subject = "member"
+        self.portrait_roles = {"青柠": "other", "白露": "portrait"}
+        self.send("画群友白露手里拿着青柠水果，用白露的档案照画本人")
+        self.assertEqual(len(self.draws), 1)
+        self.assertEqual(self.draws[0][1], (str(person),))
+        self.assertNotIn(str(lime), self.draws[0][1])
+
+    def test_missing_member_portrait_accepts_only_the_requesters_photo(self):
+        f = self.f
+        self.subject = "member"
+        self.send("画群友海豹本人，按他本人的长相画")
+        self.assertIn("海豹可用的档案照", f.backend.texts[-1][1])
+        self.assertFalse(self.draws)
+        for sender in ("wxid_other", self.author):
+            path, data = f.reference_fixture("face-" + sender, sender=sender)
+            f.plugin.on_message(f.message("", sender=sender, type=3, data=data), f.ctx)
+            f.wait_done()
+            if sender != self.author:
+                self.assertFalse(self.draws)
+        self.assertEqual(len(self.draws), 1)
+        self.assertEqual(self.draws[0][1], (str(path),))
+        self.assertIn("海豹本人", self.draws[0][0])
 
     def test_fresh_command_after_subject_question_does_not_inherit_old_picture(self):
         self.subject = "unknown"

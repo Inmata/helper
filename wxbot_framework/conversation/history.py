@@ -44,12 +44,15 @@ class ConversationHistory:
                 return False
             with members.transaction() as db:
                 for room in members.groups:
+                    previous = db.execute("SELECT local_day FROM chat_buffers WHERE account=? AND room=?",
+                                          (members.account, room)).fetchone() if members.daily_clear else None
                     db.execute("""INSERT INTO chat_buffers(account,room,local_day) VALUES(?,?,?)
                         ON CONFLICT(account,room) DO UPDATE SET local_day=excluded.local_day,
                         generation=chat_buffers.generation+? WHERE chat_buffers.local_day<>excluded.local_day""",
                                (members.account, room, day, int(members.daily_clear)))
                     if members.daily_clear:
-                        members.outbound.scrub(db, room, old_generations_only=True)
+                        if previous is not None and day != previous[0]:
+                            members.outbound.scrub(db, room, old_generations_only=True)
                         db.execute("""DELETE FROM messages WHERE account=? AND room=?
                             AND replace(received_at,'+00:00','Z')<?""",
                                    (members.account, room, iso_utc(start)))
@@ -213,8 +216,8 @@ class ConversationHistory:
             import_kind = message.data.get("context_kind", "")
             kind = "voice" if import_kind == "voice" else "text"
             event = f"event:{message.sender_id}:{kind}:{message.session_id}:{message.sequence}" if message.sequence else ""
-            native_id, first_seen = members.outbound.observe(db, message.chat_id, kind, message.sender_id,
-                                                          message.data.get("native_message_id"), event)
+            native_id, first_seen, _ = members.outbound.observe(
+                db, message.chat_id, kind, message.sender_id, message.data.get("native_message_id"), event)
             if native_id and message.sequence:
                 prior = db.execute("""SELECT id,context_message_id FROM messages WHERE account=? AND room=?
                     AND session_id=? AND sequence=? AND sender_id=? AND context_kind=? AND context_message_id IS NULL""",
@@ -450,7 +453,7 @@ class ConversationHistory:
             member = members.resolve(name, room)
             if member.wxid is None:
                 raise MemberError(f"{member.name} 尚未绑定微信 ID")
-            sql = "SELECT * FROM messages WHERE account=? AND room=? AND sender_id=?"
+            sql = "SELECT * FROM messages WHERE account=? AND room=? AND sender_id=? AND session_id<>'bot-reply'"
             values = [members.account, member.room, member.wxid]
             if since is not None:
                 sql += " AND replace(received_at,'+00:00','Z')>=?"

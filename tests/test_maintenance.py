@@ -377,6 +377,31 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(second.resend("retry"))
         self.assertEqual(facade.send_text.call_count, 2)
 
+    def test_late_notice_confirmation_updates_only_its_attempt_and_restores_greeting(self):
+        from time import monotonic
+        from wxbot_framework.messaging.text_receipts import PendingText
+        notice = {"id": "late", "room": ROOM, "text": "本次更新", "plugins": []}
+        tickets = [PendingText(ROOM, "本次更新\n", (), monotonic()) for _ in range(2)]
+        self.backend.send_text = Mock(side_effect=tickets)
+        k = self.kb()
+        queue = AnnouncementQueue(k, self.service, [notice])
+        self.assertFalse(queue.send())
+        self.assertFalse(queue.resend("late"))
+        tickets[0].confirm()
+        self.assertTrue(queue.pending())
+        self.assertEqual(queue.status()["status"], "unknown")
+        history = k.connection().execute(
+            "SELECT status FROM startup_notice_attempts WHERE notice_id='late' ORDER BY id")
+        self.assertEqual([row[0] for row in history], ["sent", "unknown"])
+        tickets[1].confirm()
+        self.assertEqual(queue.status()["status"], "sent")
+        self.assertFalse(queue.pending())
+        next_run = AnnouncementQueue(k, self.service, [notice])
+        greeting = Mock()
+        self.assertTrue(send_startup_messages(next_run, greeting))
+        greeting.send.assert_called_once()
+        self.assertEqual(self.backend.send_text.call_count, 2)
+
     def test_announcement_definitely_not_submitted_can_retry_on_next_run(self):
         from wxbot_framework.messaging.text_receipts import TextNotSubmitted
         notice = {"id":"declined","room":ROOM,"text":"接口未接单","plugins":[]}

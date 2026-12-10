@@ -111,6 +111,32 @@ class GateTests(unittest.TestCase):
         self.assertNotIn(self.key,self.wait.saved_texts)
         self.assertEqual(self.calls,["11111","22222"])
 
+    def test_saved_chat_tail_ignores_its_own_recovery_command_but_not_other_chat(self):
+        self.case.plugin._wait = self.wait
+        self.case.plugin.actions = None
+        self.case.service.outbound = self.ctx.members.outbound
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                question = self.case.message("@机器人\u2005晚安啦",
+                    data={"native_message_id": str(8000 + interrupted),
+                          "is_at_self": True, "at_members": ("wxid_robot",)})
+                proof = PendingText(img.ROOM,"二组",(),time.monotonic())
+                with patch.object(self.ctx._llm, "complete_text", return_value="一组。二组。三组。") as writer, \
+                        patch.object(self.case.backend, "send_text", side_effect=[True, proof, True]) as send:
+                    with self.assertRaises(RuntimeError):
+                        self.case.plugin.on_message(question, self.ctx)
+                    if interrupted:
+                        self.case.message("有人插话", sender="wxid_other")
+                    request = self.case.message("没收到，再发一次")
+                    self.assertGreater(self.ctx.members.message_id(request), self.ctx.members.message_id(question))
+                    proof.confirm()
+                    self.resume()  # 自动核对可能发生在补发请求已落库、尚未分发时。
+                    self.case.plugin.on_message(request, self.ctx)
+                    self.assertEqual(send.call_count, 2 if interrupted else 3)
+                    if not interrupted:
+                        self.assertEqual(send.call_args.args[-1], "三组")
+                    writer.assert_called_once()
+
     def test_progress_status_and_answer_are_distinct_in_both_books(self):
         b = CURRENT.set(self.budget)
         try:
@@ -177,7 +203,8 @@ class GateTests(unittest.TestCase):
                       "几点关门？","刚才那款已经看过，再发三个其他游戏推荐",
                       "之前的邮件重新发送，附件为什么会丢？","别再发刚才那条了，周六几点开门？",
                       "把刚才那段原文翻译成英文","先别补发了，帮我翻译刚才那段原文",
-                      "网页上原文是什么意思？","不要发链接推荐三本书","我微信的消息找不到了怎么恢复？"):
+                      "网页上原文是什么意思？","不要发链接推荐三本书","我微信的消息找不到了怎么恢复？",
+                      "把刚才讨论的活动安排发一下"):
             self.assertEqual(delivery_intent(self.message,self.ctx,words,directed=True),"new")
         self.assertEqual(self.calls,["11111"])
 

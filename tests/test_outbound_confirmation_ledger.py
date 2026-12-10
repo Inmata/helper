@@ -21,6 +21,7 @@ from wxbot_framework.recent_images import RecentImages
 R, S, A, U = "12345@chatroom","23456@chatroom","wxid_bot","wxid_member"
 N, M = "18446744073709551615","18446744073709551614"
 T = "12345678-abcd-4123-8abc-123456789abc"
+NATIVE_SESSION = "12345678abcd41238abc123456789abc"
 
 
 class Scenarios(unittest.TestCase):
@@ -50,10 +51,10 @@ class Scenarios(unittest.TestCase):
         self.images = RecentImages()
         self.images.bind_observer(self.m)
 
-    def group(self,text,*,room=R,sender=U,n="",kind=1,seq=None,**data):
+    def group(self,text,*,room=R,sender=U,n="",kind=1,seq=None,session="offline",**data):
         self.seq += 1
         msg = Message(text,room,sender_id=sender,is_group=True,is_self=sender == self.m.account,
-                      type=kind,sequence=seq or self.seq,session_id="offline",
+                      type=kind,sequence=seq or self.seq,session_id=session,
                       data=dict(native_message_id=n,dispatch_to_plugins=False,**data))
         self.ingress.submit(msg)
         return msg
@@ -250,12 +251,17 @@ class Scenarios(unittest.TestCase):
         root=self.group("几号去？")
         self.ctx.reply(root,"第二天")
         self.assertEqual(self.attempts()[0][1],"submitted")
-        self.group("第二天",sender=A,seq=50)
-        self.group("第二天",sender=A,n=N,seq=50)
+        self.group("第二天",sender=A,seq=50,session=NATIVE_SESSION)
+        self.group("第二天",sender=A,n=N,seq=50,session=NATIVE_SESSION)
         self.assertEqual(self.history()[-1],("第二天",N,1))
         follow=self.group("是周六吗？")
         chain=self.m.reference_chain(self.m.conversation_snapshot(follow),N,"")
         self.assertEqual([row["text"] for row in chain],["几号去？","第二天"])
+        with self.m.transaction() as db:
+            db.execute("PRAGMA user_version=0")
+        self.m.close()
+        self.start()
+        self.assertIn(("第二天",N,1),self.history())
 
     def test_self_message_is_context_not_permission(self):
         from plugins.mention_chat.conversation_frame import has_anchor,build_scene
@@ -325,12 +331,62 @@ service.send_text('12345@chatroom','马上来')
         self.assertEqual(self.sql("SELECT native_id FROM observed_events"),[(N,)])
 
     def test_existing_legacy_bot_reply_is_not_represented_as_verified(self):
+        from wxbot_framework.conversation.authorship import ACCOUNT, quote_role
+        from wxbot_framework.conversation.evidence_tools import ConversationEvidence
         self.m.rollover()
         with self.m.transaction() as db:
+            db.execute("PRAGMA user_version=0")
             db.execute('''INSERT INTO messages(account,room,sender_id,text,received_at,session_id,sequence,
                 is_self,bot_generated) VALUES(?,?,?,?,?,'bot-reply',0,1,1)''',(A,R,A,"旧版只收到提交",self.m.now().isoformat()))
-        self.assertEqual(self.history(),[])
+            db.execute('''INSERT INTO messages(account,room,sender_id,text,received_at,session_id,sequence,
+                is_self,bot_generated,context_message_id) VALUES(?,?,?,?,?,?,1,1,1,?)''',
+                       (A,R,A,"旧版看到本账号发言",self.m.now().isoformat(),NATIVE_SESSION,N))
+            db.executemany('''INSERT INTO messages(account,room,sender_id,text,received_at,session_id,sequence,
+                is_self,bot_generated,context_kind) VALUES(?,?,?,?,?,?,0,1,1,?)''',
+                [(A,S,sender,text,self.m.now().isoformat(),session,kind) for sender,text,session,kind in (
+                    (A,"语音",NATIVE_SESSION,"voice"),(A,"非原生","imported",""),(U,"其他账号",NATIVE_SESSION,""))])
+        self.m.close()
+        self.start()
+        current = self.group("你之前说了什么")
+        snapshot = self.m.conversation_snapshot(current)
+        evidence = ConversationEvidence(self.m,None,snapshot,current)
+        self.assertEqual(evidence.search_messages(speaker="bot",limit=10)["消息"],[])
+        self.assertEqual(quote_role(self.m,R,{"chatusr":A,"svrid":N},snapshot.anchor_id),ACCOUNT)
+        history = evidence.search_messages(speaker="any",limit=10)["消息"]
+        self.assertEqual([row["内容"] for row in history],["旧版看到本账号发言"])
+        self.assertEqual(self.sql("SELECT bot_generated FROM messages WHERE room=? ORDER BY id",S),[(1,),(1,),(1,)])
+        self.assertEqual(self.sql("PRAGMA user_version"),[(1,)])
         self.assertEqual(self.sql("SELECT count(*) FROM messages WHERE text='旧版只收到提交'"),[(1,)])
+
+    def test_member_image_can_finish_downloading_but_cannot_return_after_clear(self):
+        path = self.base / "member-picture.png"
+        path.write_bytes(b"offline picture")
+        digest = "a"*32
+        self.group("图片",kind=3,n=N,seq=90,image_status="pending")
+        def ready(number):
+            self.group("图片",kind=3,n=number,seq=90,image_status="ready",
+                       image_path=str(path),image_metadata={"md5":digest})
+        ready(N)
+        self.assertEqual(self.images.quoted(R,md5=digest,members=self.m).path,str(path))
+        self.m.clear(R)
+        ready(N)
+        ready("")
+        self.assertIsNone(self.images.quoted(R,md5=digest,members=self.m))
+        self.assertEqual(self.sql("SELECT native_id,path FROM received_images"),[])
+
+    def test_daily_clear_expires_member_picture_md5_lookup(self):
+        from datetime import timedelta
+        now = self.m.now()
+        self.m._clock = lambda: now
+        self.m.daily_clear = True
+        path = self.base / "member-picture.png"
+        path.write_bytes(b"offline picture")
+        digest = "a"*32
+        self.group("图片",kind=3,n=N,image_status="ready",
+                   image_path=str(path),image_metadata={"md5":digest})
+        self.assertIsNotNone(self.images.quoted(R,md5=digest,members=self.m))
+        now += timedelta(days=1)
+        self.assertIsNone(self.images.quoted(R,md5=digest,members=self.m))
 
     def test_unknown_self_message_can_be_seen_but_is_not_evidence_for_learning(self):
         from wxbot_framework.memory.worker import MemoryWorker

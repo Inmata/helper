@@ -41,9 +41,15 @@ def recent_unknown(members, message):
     return row if row and row[1] in ("unknown","not_submitted","conflict") else None
 
 
+def names_old_output(clause):
+    # “只回复名字”约束答题格式，其中的“回复”是动词。保留其后的“原文”等宾语。
+    without_format_verb = re.sub(r"(?:只|仅)(?:需|要)?(?:回复|回答|答复)", "", clause)
+    return bool(_OBJECT.search(without_format_verb))
+
+
 def clause_role(clause):
     """For an apparent *repeat delivery*, distinguish its object from another requested task."""
-    old_object = bool(_OBJECT.search(clause))
+    old_object = names_old_output(clause)
     sending = bool(re.search(r"发(?:到|的|给|出)|[贴传]到",clause))
     unavailable = bool(_MISSING.search(clause) or re.search(r"去[哪]|哪[里儿].{0,2}(?:了|去)|没了|找不到",clause))
     original_words = bool(old_object and re.search(r"原文|原话|是(?:什么|啥)|说了什么",clause))
@@ -90,7 +96,7 @@ def plan_delivery(message,ctx,words,*,has_live=False,directed=False):
     route=_route(message,ctx,w,mask,roles,has_live=has_live,directed=directed)
     if route!="new" or "new_task" not in roles:return route,""
     old=[role in ("send","cancel") and bool(_DELIVER.search(visible) or _NEGATED.search(visible)) and
-         bool(_OBJECT.search(visible) or _MISSING.search(visible) or re.search(r"(?:刚才|之前|上一)[那这]",visible)
+         bool(names_old_output(visible) or _MISSING.search(visible) or re.search(r"(?:刚才|之前|上一)[那这]",visible)
               or "old_question" in roles)
          for _,_,visible,role in tagged]
     if not any(old):return "new",""
@@ -106,7 +112,8 @@ def delivery_intent(message,ctx,words,*,has_live=False,directed=False):
 
 
 def _route(message,ctx,w,bare,roles,*,has_live,directed):
-    action, prior, missing, obj = (bool(r.search(bare)) for r in (_DELIVER,_PREVIOUS,_MISSING,_OBJECT))
+    action, prior, missing = (bool(r.search(bare)) for r in (_DELIVER,_PREVIOUS,_MISSING))
+    obj = names_old_output(bare)
     # A reference to an original text / missing message or a negated 'send' is NOT
     # itself a request to resend. In particular don't intercept explanations, ordinary
     # questions about messaging, or instructions omitting links.

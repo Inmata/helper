@@ -64,7 +64,7 @@ class DailySummaryTests(unittest.TestCase):
         self.ctx = PluginContext("summary", {}, self.service, [], member_store=self.store,
                                  knowledge_store=self.knowledge)
         self.calls = []
-        self.ctx._llm = Mock(complete_json=self.model)
+        self.ctx._llm = Mock(complete_json=self.model, complete_text=Mock(side_effect=DailySummaryTests.voice_model))
         self.plugin = SummaryPlugin()
         self.plugin.on_load(self.ctx)
         self.clear_plugin = ClearPlugin()
@@ -89,6 +89,17 @@ class DailySummaryTests(unittest.TestCase):
     def model(self, system, user):
         self.calls.append(json.loads(user))
         return {"summary": "讨论了晚餐和明天的安排。"}
+
+    @staticmethod
+    def voice_model(system, user, **options):
+        state = json.loads(user)["程序已确认的事实"]
+        if "选择结果" in state:
+            return "这个名字我没对上，得让管理员看一下。"
+        if state.get("可总结条数") == 0:
+            return "这一段没找到能捋的聊天。"
+        if state.get("状态"):
+            return "格式得改一下，照下面发。"
+        return "没能把这段捋出来，晚点再试试。"
 
     def snapshot(self):
         return self.store.today_snapshot("测试成员", ROOM)
@@ -161,9 +172,9 @@ class DailySummaryTests(unittest.TestCase):
 
     def test_unknown_member_and_no_chat_do_not_call_model(self):
         self.plugin.on_message(self.message("/总结 未绑定"), self.ctx)
-        self.assertIn("人物绑定请由管理员维护", self.backend.sent[-1][1])
+        self.assertIn("得让管理员看一下", self.backend.sent[-1][1])
         self.plugin.on_message(self.message("/总结 测试成员"), self.ctx)
-        self.assertIn("没有可总结", self.backend.sent[-1][1])
+        self.assertIn("没找到能捋的聊天", self.backend.sent[-1][1])
         self.assertEqual(self.calls, [])
 
     def test_summary_and_clear_validate_commands_and_ignore_private_chats(self):
@@ -248,10 +259,11 @@ class DailySummaryTests(unittest.TestCase):
 
     def test_llm_error_returns_short_message_and_preserves_records(self):
         self.store.record(self.message("原始聊天"))
-        self.ctx._llm = Mock(complete_json=Mock(side_effect=LLMError("模拟超时")))
+        self.ctx._llm = Mock(complete_json=Mock(side_effect=LLMError("模拟超时")),
+                             complete_text=Mock(side_effect=self.voice_model))
         self.plugin.on_load(self.ctx)
         self.plugin.on_message(self.message("/总结 测试成员"), self.ctx)
-        self.assertIn("暂时无法生成", self.backend.sent[-1][1])
+        self.assertIn("没能把这段捋出来", self.backend.sent[-1][1])
         self.assertEqual(len(self.snapshot().messages), 1)
 
     def test_malformed_summary_is_rejected(self):
@@ -329,7 +341,7 @@ class DailySummaryTests(unittest.TestCase):
             self.store.record(self.message(text))
         self.plugin.on_message(self.message("/总结群聊"), self.ctx)
         self.assertEqual(self.calls, [])
-        self.assertIn("没有可总结", self.backend.sent[-1][1])
+        self.assertIn("没找到能捋的聊天", self.backend.sent[-1][1])
 
     def test_group_command_requires_exact_command_no_argument_and_group_context(self):
         self.plugin.on_message(self.message("/总结群聊 测试成员"), self.ctx)
@@ -472,10 +484,11 @@ class DailySummaryTests(unittest.TestCase):
     def test_group_llm_error_preserves_all_people_records(self):
         self.store.record(self.message("测试成员今天的话"))
         self.store.record(self.message("别人今天的话", sender=OTHER))
-        self.ctx._llm = Mock(complete_json=Mock(side_effect=LLMError("模拟群聊总结失败")))
+        self.ctx._llm = Mock(complete_json=Mock(side_effect=LLMError("模拟群聊总结失败")),
+                             complete_text=Mock(side_effect=self.voice_model))
         self.plugin.on_load(self.ctx)
         self.plugin.on_message(self.message("/总结群聊"), self.ctx)
-        self.assertIn("暂时无法生成", self.backend.sent[-1][1])
+        self.assertIn("没能把这段捋出来", self.backend.sent[-1][1])
         self.assertEqual(len(self.store.today_group_snapshot(ROOM).messages), 2)
 
     def test_runtime_rollover_runs_without_new_messages(self):

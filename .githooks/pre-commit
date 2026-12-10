@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+script=$(git show :tools/reply_voice_gate.py) || {
+    echo "VOICE gate script missing from the staged snapshot" >&2
+    exit 1
+}
+printf '%s\n' "$script" | "${HELPER_REPLY_VOICE_PYTHON:-python}" -I -X utf8 -B - --staged

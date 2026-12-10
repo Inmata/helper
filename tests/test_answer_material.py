@@ -704,7 +704,7 @@ class ChatEvidenceTests(unittest.TestCase):
         self.fixture.message("今天走北门。", sender="wxid_qing")
         message = self.fixture.message("详细分析阿青这个人")
         ack_delivered = threading.Event()
-        ack = "我去翻翻群里的旧记录。"
+        ack = "行，我翻一下以前咋说的。"
         answer = "翻了下没找到够下结论的记录。"
         model = self.ctx._llm = Mock()
 
@@ -715,7 +715,9 @@ class ChatEvidenceTests(unittest.TestCase):
             return {"完成": True}
 
         def fake_text(system, user, **kw):
-            self.assertNotIn("本群取材受理", user)
+            if "本群取材受理" in user:
+                self.assertIn("程序已确认的事实", user)
+                return ack
             return answer
 
         send_text = self.fixture.backend.send_text

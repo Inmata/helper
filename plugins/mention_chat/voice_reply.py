@@ -7,6 +7,7 @@ from threading import Lock
 
 from wxbot_framework.conversation.personality import DEFAULT_VOICE, VOICE_FEATURE, room_voice, voice_self_name
 from wxbot_framework.conversation.members import MemberError
+from wxbot_framework.conversation.reply_voice import reply_in_voice
 from wxbot_framework.integrations.voice_synth import synthesize_voice
 from wxbot_framework.integrations.voice_local import LocalVoice
 from wxbot_framework.integrations.voice_trace import parent_trace, trace_context, voice_event, voice_phase
@@ -157,7 +158,10 @@ class VoiceReply:
         if probability < READ_REVIEW_THRESHOLD:
             return
         ctx.room_state.put(message.chat_id, READ_PAUSE_FEATURE, {"until": time() + READ_PAUSE_SECONDS})
-        ctx.reply(message, "这条语音被判定为不当，本群普通成员的 /语音 已暂停一小时。管理员仍可使用，到期自动恢复。")
+        reply_in_voice(ctx, message, intent="通知普通成员的原文朗读已暂停",
+                       facts={"功能": "/语音", "原因": "本条语音发送后审核判定不当",
+                              "普通成员停用分钟数": READ_PAUSE_SECONDS // 60,
+                              "管理员可用": True, "到期自动恢复": True}, required=("/语音",))
 
     def reply_command(self, message, ctx, args):
         room = message.chat_id

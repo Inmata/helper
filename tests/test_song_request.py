@@ -57,6 +57,9 @@ class SongTests(unittest.TestCase):
         self.service.bind(self.backend)
         self.addCleanup(self.service.close)
         self.ctx = PluginContext("mention_chat", {}, self.service, {"voice.send"}, member_store=self.members)
+        self.writer = Mock(return_value="这是模型写的点歌回复。")
+        self.ctx._llm = Mock(complete_text=self.writer)
+        self.ctx._llm.complete_json.return_value = {}
         self.plugin = Plugin()
         self.plugin.members = self.members
         self.plugin.room_state = None
@@ -68,6 +71,9 @@ class SongTests(unittest.TestCase):
                 out.setparams((2, 2, 44100, 0, "NONE", ""))
                 out.writeframes(b"\x01\x10\xff\x0f" * frames)
         self.write_songs(["雨爱"])
+
+    def reply_facts(self):
+        return json.loads(self.writer.call_args.args[1])["程序已确认的事实"]
 
     def write_songs(self, titles):
         rows = [{"title": title, "artist": "杨丞琳" if title == "雨爱" else "孙燕姿",
@@ -110,7 +116,7 @@ class SongTests(unittest.TestCase):
 
     def test_plain_title_delivers_when_bot_cannot_load_the_audio_decoder(self):
         self.set_route([0.99, 0.01, 0.01])
-        self.ctx._llm = Mock()
+        self.ctx._llm = Mock(complete_text=self.writer)
         self.ctx._llm.complete_json.side_effect = TimeoutError
         with (patch.dict(sys.modules, {"miniaudio": None, "numpy": None}),
               self.assertLogs(self.ctx.logger, "WARNING")):
@@ -125,7 +131,7 @@ class SongTests(unittest.TestCase):
                  "audio": "确认稿.wav", "vocalAudio": "人声.wav"} for name in ("甲", "乙")]
         (self.root / "曲库.json").write_text(json.dumps({"songs": rows}), "utf-8")
         self.set_route([0.99, 0.01, 0.01])
-        self.ctx._llm = Mock()
+        self.ctx._llm = Mock(complete_text=self.writer)
         self.ctx._llm.complete_json.side_effect = TimeoutError
         with self.assertLogs(self.ctx.logger, "WARNING"):
             self.post("@A姐 唱Tomorrow!")
@@ -147,29 +153,32 @@ class SongTests(unittest.TestCase):
     def test_missing_duplicate_admin_and_fulfilled(self):
         self.set_route([0.99, 0.01, 0.01])
         self.post("A姐，唱《遇见》")
+        self.assertEqual(self.reply_facts()["结果"], "本次已新增")
         self.post("A姐，唱孙燕姿的《遇见》", room=OTHER)
-        self.assertIn("已加入", self.backend.texts[0])
-        self.assertIn("已经在", self.backend.texts[1])
+        self.assertEqual(self.reply_facts()["结果"], "此前已登记")
+        self.assertEqual(self.backend.texts[:2], [self.writer.return_value] * 2)
         self.post("/想听清单")
         self.assertNotIn("遇见", self.backend.texts[-1])
         self.post("/想听清单", sender="wxid_admin")
         self.assertEqual(self.backend.texts[-1].count("《遇见》"), 1)
         self.write_songs(["雨爱", "遇见"])
         self.post("/想听清单", sender="wxid_admin")
-        self.assertIn("没有待补录", self.backend.texts[-1])
+        self.assertEqual(self.reply_facts(), {"待补录歌曲数": 0})
+        self.assertEqual(self.backend.texts[-1], self.writer.return_value)
         self.post("A姐，唱孙燕姿的《遇见》")
         self.assertEqual(len(self.backend.voices), 1)
 
     def test_distinct_performers_and_versions_stay_pending(self):
         for artist, version in [("甲", "录音室版"), ("乙", ""), ("甲", "现场版")]:
             Songbook.register(self.ctx, "遇见", artist, version)
-        self.assertIn("已经在", Songbook.register(self.ctx, "遇见", "甲", "现场版"))
+        self.assertEqual(Songbook.register(self.ctx, "遇见", "甲", "现场版"), "existing")
         self.post("/想听清单", sender="wxid_admin")
-        self.assertEqual(self.backend.texts, ["待补录的歌\n甲的《遇见》（录音室版）\n乙的《遇见》\n甲的《遇见》（现场版）"])
+        self.assertEqual(self.backend.texts, [self.writer.return_value +
+                                             "\n甲的《遇见》（录音室版）\n乙的《遇见》\n甲的《遇见》（现场版）"])
         (self.root / "曲库.json").write_text(json.dumps({"songs": [
             {"title": "遇见（现场版）", "artist": "甲", "audio": "确认稿.wav"}]}), "utf-8")
         self.post("/想听清单", sender="wxid_admin")
-        self.assertEqual(self.backend.texts[-1], "待补录的歌\n甲的《遇见》（录音室版）\n乙的《遇见》")
+        self.assertEqual(self.backend.texts[-1], self.writer.return_value + "\n甲的《遇见》（录音室版）\n乙的《遇见》")
 
     def test_quoted_song_selection_and_playback_share_the_catalog_snapshot(self):
         self.set_route([0.99, 0.01, 0.01])
@@ -192,11 +201,13 @@ class SongTests(unittest.TestCase):
         self.set_route([0.99, 0.01, 0.01])
         (self.root / "曲库.json").write_text("{}", "utf-8")
         self.post("A姐，唱《遇见》")
-        self.assertIn("读不到曲库", self.backend.texts[-1])
+        self.assertEqual(self.reply_facts(), {"曲库可读": False})
+        self.assertEqual(self.backend.texts[-1], self.writer.return_value)
         self.write_songs(["雨爱"])
         (self.root / "人声.wav").write_bytes(b"damaged")
         self.post("A姐，唱《雨爱》")
-        self.assertIn("播不了", self.backend.texts[-1])
+        self.assertEqual(self.reply_facts(), {"可播放片段": 0})
+        self.assertEqual(self.backend.texts[-1], self.writer.return_value)
         self.assertEqual(self.members.connection().execute("SELECT count(*) FROM song_wishes").fetchone()[0], 0)
 
     def test_failed_registration_and_unconfirmed_voice(self):
@@ -205,7 +216,8 @@ class SongTests(unittest.TestCase):
                                           "SELECT RAISE(FAIL,'write failed'); END")
         with self.assertLogs(self.ctx.logger, "ERROR"):
             self.post("A姐，唱《遇见》")
-        self.assertIn("没记上", self.backend.texts[-1])
+        self.assertEqual(self.reply_facts()["结果"], "本次未写入")
+        self.assertEqual(self.backend.texts[-1], self.writer.return_value)
         self.backend.voice_result = False
         self.post("A姐，唱《雨爱》")
         self.assertEqual(len(self.backend.voices), 1)
@@ -243,7 +255,8 @@ class SongTests(unittest.TestCase):
         (self.root / "曲库.json").write_text(json.dumps({"songs": rows}), "utf-8")
         self.post("/点歌")
         self.post("/点歌 遇见")
-        self.assertIn("清唱版还没录好", self.backend.texts[-1])
+        self.assertFalse(self.reply_facts()["清唱版本可用"])
+        self.assertEqual(self.backend.texts[-1], self.writer.return_value + "\n/点歌 伴奏 遇见")
         self.post("/点歌 伴奏 遇见")
         self.assertEqual([prepare_voice(v)[1] for _, v in self.backend.voices], [500, 1000])
         self.assertEqual(self.members.connection().execute("SELECT count(*) FROM song_wishes").fetchone()[0], 0)

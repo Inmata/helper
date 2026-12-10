@@ -132,6 +132,9 @@ class ImageModels:
     def complete_text(self, system, user, **options):
         payload, _ = json.JSONDecoder().raw_decode(user)
         self.calls.append(payload)
+        if "程序已确认的事实" in payload:
+            facts = payload["程序已确认的事实"]
+            return "，".join(value for value in facts.values() if isinstance(value, str))
         return "，".join(payload["实际状态"].values())
 
 

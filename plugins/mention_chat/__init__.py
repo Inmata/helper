@@ -50,6 +50,7 @@ from wxbot_framework.integrations.llm import LLMConnectionError, LLMContentBlock
 from wxbot_framework.conversation.members import BEIJING, SnapshotExpired
 from wxbot_framework.messaging.mentions import addressed_elsewhere, at_source, bot_names, strip_at_labels, typed_at
 from wxbot_framework.conversation.personality import personality_text
+from wxbot_framework.conversation.reply_voice import reply_in_voice, write_reply
 from wxbot_framework.conversation.utterance import (CHAT, DETAIL, QA, InterjectionGate, SpeakResult, classify_tier,
                                                     interjection_probe, speak)
 from wxbot_framework.commands import IMAGE_COMMAND, command_text, is_control
@@ -444,7 +445,10 @@ class Plugin:
                     turns.claim(message)
                     self._answer_input(message,ctx,message.text,frame,snap,turns)
                 else:
-                    ctx.reply(message,"这条命令是在引用里回复的。如果要实际执行，请单独发送。",delivery_guard=lambda:self._delivery_guard(message,ctx.response_guard,snap,ctx.personality(message)))
+                    reply_in_voice(ctx, message, intent="解释什么样的输入才会执行命令",
+                                   facts={"当前命令": "在引用中出现，未作为实际命令执行",
+                                          "下一步": "如要实际执行就单独发送完整命令"},
+                                   delivery_guard=lambda: self._delivery_guard(message, ctx.response_guard, snap, ctx.personality(message)))
                 return
         if is_control(message.text) and not cold_at_receipt:
             parts = command_text(message.text).split(maxsplit=1)
@@ -501,14 +505,20 @@ class Plugin:
             self._reply_when_cold(message, ctx, None)
             return
         if not text:
-            ctx.reply(message, "用法：/语音 要念的原文，无需艾特。普通成员发送后判断内容；不当时全群普通成员停用一小时，管理员豁免。")
+            reply_in_voice(ctx, message, intent="告诉对方怎么让机器人照原文朗读，并说明现行审核规则",
+                           facts={"输入": "用 /语音 加上要念的原文，不用艾特",
+                                  "审核": "普通成员发送后判断内容；不当时全群普通成员停用一小时；管理员豁免"},
+                           required=("/语音",))
             return
         if "voice.send" not in getattr(ctx, "capabilities", ()):
-            ctx.reply(message, "当前微信连接不支持发送语音。")
+            reply_in_voice(ctx, message, intent="告知语音暂不能发送", facts={"能力": "当前微信连接不支持发送语音"})
             return
         paused = self.voice_reply.read_pause_seconds(message, ctx)
         if paused:
-            ctx.reply(message, f"本群普通成员的 /语音 暂停中，约 {(paused + 59) // 60} 分钟后恢复。管理员仍可使用。")
+            reply_in_voice(ctx, message, intent="如实说明全群普通成员朗读暂停的范围和恢复时间",
+                           facts={"暂停范围": "本群普通成员的 /语音，管理员仍可使用",
+                                  "约几分钟后恢复": (paused + 59) // 60},
+                           required=("/语音",))
             return
         personality = ctx.personality(message)
         sent_parts = []
@@ -636,9 +646,12 @@ class Plugin:
                         self._answer_input(message,ctx,clean_query,frame_plan,snapshot,turns)
                         return
                     if frame_plan.mode in ("song","edit","create","clarify"):
-                        def reply_question(body):
-                            ctx.reply(message,body,delivery_guard=lambda:self._delivery_guard(
-                                message,ctx.response_guard,snapshot,ctx.personality(message)))
+                        def reply_question(needed):
+                            reply_in_voice(ctx, message, intent="只问一个澄清问题，不执行或许诺操作",
+                                           facts={"需要澄清": needed},
+                                           required=tuple(re.findall(r"《[^《》]{1,40}》", needed)),
+                                           delivery_guard=lambda: self._delivery_guard(
+                                               message, ctx.response_guard, snapshot, ctx.personality(message)))
                         if frame_plan.mode=="song":
                             target=current_song
                             if not target:
@@ -673,9 +686,9 @@ class Plugin:
                             if frame_plan.mode=="edit" and ((scene.scoped_quote and not own_photo)
                                     or (not own_photo and not (recent and previous_prompt and source!="contextual"))
                                     or (source=="contextual" and not previous_prompt)):
-                                reply_question("你要改哪张图，按什么要求改？请引用那张图。")
+                                reply_question("要改的是哪张图、需要怎样改；让对方引用目标图")
                             elif frame_plan.mode=="create" and source=="contextual":
-                                reply_question("你是想让我现在画一张图吗？")
+                                reply_question("对方是在讨论，还是明确要我现在画一张新图")
                             else:
                                 # Keep the latest request authoritative; no other member's free text is forwarded.
                                 materials=[body for _,body in frame_plan.materials if not body.startswith("[图片")]
@@ -683,7 +696,7 @@ class Plugin:
                                         if materials else clean_query)
                                 raw_create=frame_plan.mode=="create"
                                 if raw_create and len(clean_query)>190:
-                                    reply_question("能把本轮绘图要求简短列一下吗？")
+                                    reply_question("当前要求太长；请对方把本轮需要画的内容简短列一下")
                                     return
                                 if raw_create:
                                     # Use only the requester's source messages selected as belonging to this task.
@@ -694,7 +707,7 @@ class Plugin:
                                 self.image_reply.request(message,ctx,prompt,mode=frame_plan.mode,
                                     previous_prompt=previous_prompt if frame_plan.mode=="edit" else "",cold=self.cold, **({"raw_create":True} if raw_create else {}))
                             return
-                        reply_question(frame_plan.question or "你指的是刚才哪一项？")
+                        reply_question(frame_plan.question or "对方指的是刚才哪一项")
                         return
                 else:
                     frame_plan=None
@@ -830,7 +843,9 @@ class Plugin:
     def _decision_pause(self,message,ctx,snapshot):
         # Never dispatch a tool or improvise a false capability claim when the scoped model is unavailable.
         ctx.logger.warning("上下文决策暂不可用；本条未执行")
-        ctx.reply(message,"刚才没能确认这条请求，我没有执行。请稍后再发一次。",delivery_guard=lambda:self._delivery_guard(message,ctx.response_guard,snapshot,ctx.personality(message)))
+        reply_in_voice(ctx, message, intent="说明本轮没有执行，并请对方稍后重发",
+                       facts={"原因": "目前无法确认这条请求", "结果": "没有执行", "建议": "稍后再发一次"},
+                       delivery_guard=lambda: self._delivery_guard(message, ctx.response_guard, snapshot, ctx.personality(message)))
 
     def _context_judge(self,ctx):
         from wxbot_framework.integrations.jev import JevClient
@@ -859,12 +874,18 @@ class Plugin:
                 atoms=re.findall(r"「([^「」]{1,90})」|“([^“”]{1,90})”|《([^《》]{1,90})》",current)
                 quoted=[next(x for x in group if x) for group in atoms]
                 value=quoted[0] if len(quoted)==1 else current
-                out="关于「"+question[:110]+"」，收到你的答复：「"+value+"」。这条只确认内容，不当成开工指令。"
+                out = write_reply(ctx, message, intent="确认收到了被指定者提供的字段，仅确认内容，不授权任何操作",
+                                  facts={"待补字段": question[:110], "状态": "已收到字段值，不表示开始制作"},
+                                  verbatim=(f"「{value}」",), delivery_guard=guard)
+                if not out:
+                    return
             if not isinstance(out,str) or not out or len(out)>950:raise ValueError("bad text response")
             with guard():pass
             if ctx.reply(message,out,delivery_guard=guard) and turn:turns.sent(turn,out)
         except (LLMError,ValueError,TypeError,AttributeError):
-            ctx.reply(message,"这次没能整理好这段文字，可以重发一下原句吗？",delivery_guard=guard)
+            reply_in_voice(ctx, message, intent="说明没有整理好文字，向对方索取可重新处理的原句",
+                           facts={"结果": "没有完成这段文字的整理", "需要": "重发原句"},
+                           delivery_guard=guard)
         finally:
             if turn:turns.close(turn)
 

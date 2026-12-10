@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from wxbot_framework.conversation.mention_tools import _within
+from wxbot_framework.conversation.reply_voice import reply_in_voice, write_reply
 from wxbot_framework.conversation.tool_router import ActionDecision
 from wxbot_framework.integrations.llm import LLMError
 from wxbot_framework.integrations.voice_encode import song_voice_clip
@@ -47,6 +48,19 @@ TARGET_PROMPT = """从当前点歌、明确引用与同一人的相关往来提�
 只要求随便唱一首时任选为 true，即使指定了要不要伴奏，歌名仍留空。点了具体歌曲、歌手或指代某首时任选为 false。
 引用与历史只用于辨认歌曲。指代优先看明确引用，其次看最近实际唱过的歌；新点一首不继承唱法。指代不清或多首无法选定时歌名留空。缺少的字符串留空。"""
 SONG_TARGET_SECONDS = 20
+_SONG_PAGE_BYTES = 640
+
+
+def _song_pages(entries, separator):
+    """Keep data intact; leave room for the model's short introduction."""
+    page = []
+    for entry in entries:
+        if page and len(separator.join((*page, entry)).encode("utf-8")) > _SONG_PAGE_BYTES:
+            yield separator.join(page)
+            page = []
+        page.append(entry)
+    if page:
+        yield separator.join(page)
 
 
 def follow_song(text, transcript):
@@ -192,45 +206,67 @@ class Songbook:
         return result
 
     def respond(self, message, ctx, action, guard, send_guard, stopped):
-        def reply(text):
-            return text if ctx.reply(message, text, delivery_guard=send_guard) else ""
+        def reply(intent, facts, *, verbatim=()):
+            text = write_reply(ctx, message, intent=intent, facts=facts, verbatim=verbatim, delivery_guard=guard)
+            return text if text and ctx.reply(message, text, delivery_guard=send_guard) else ""
+
+        def list_songs(intent, entries):
+            last = ""
+            pages = tuple(_song_pages(entries, "、"))
+            for index, page in enumerate(pages, 1):
+                delivered = reply(intent, {"条目数": len(entries), "本页": index, "总页数": len(pages)},
+                                  verbatim=(page,))
+                if not delivered:
+                    break
+                last = delivered
+            return last
 
         try:
             songs = self.catalog()
         except (OSError, ValueError, TypeError, KeyError) as exc:
             ctx.logger.warning("点歌读取正式曲库失败：%s", exc)
-            return reply("这会儿读不到曲库，等会儿再点一下吧。")
+            return reply("说明本次未能读取曲库", {"曲库可读": False})
         if action.song_evidence:
             action = resolve_song_request(ctx, action, songs, stopped)
         if action.mode == "song_list":
-            return reply("现在能唱这些歌：" + "、".join(label(s.title, "", s.version) for s in songs)
-                         if songs else "曲库现在还是空的。")
+            if not songs:
+                return reply("说明曲库现在没有可选歌曲", {"曲库条目数": 0})
+            return list_songs("告诉对方下列是曲库现有歌曲", [label(s.title, "", s.version) for s in songs])
         if action.mode == "song_any":
             pool = [s for s in songs if s.vocal_audio] if action.a_cappella else songs
             if songs and not pool:
-                return reply("曲库里暂时还没有录好的清唱版。")
+                return reply("说明本次不能随机播放清唱", {"清唱条目数": 0, "曲库条目数": len(songs)})
             candidates = random.sample(pool, len(pool))
         else:
             if not action.title:
                 if action.error == "song_target_unavailable":
-                    return reply("这次没能识别点歌要求。可以直接发 /点歌 歌名。")
-                return reply("你想听哪首歌？")
+                    return reply("说明本次未能识别点歌要求，指向所附用法",
+                                 {"已识别歌曲": False}, verbatim=("/点歌 歌名",))
+                return reply("请对方指定一首歌", {"已识别歌曲": False})
             title, version = title_version(action.title, action.version)
             candidates = [s for s in songs if s.matches(title, action.artist, version)]
             if not candidates:
                 with guard():
-                    text = self.register(ctx, title, action.artist, version)
-                return reply(text)
+                    result = self.register(ctx, title, action.artist, version)
+                return reply("告知库外点歌的登记结果",
+                             {"请求歌曲": label(title, action.artist, version),
+                              "结果": {"added": "本次已新增", "existing": "此前已登记",
+                                     "failed": "本次未写入"}[result],
+                              "状态": "待管理员录入" if result != "failed" else "登记失败"})
             if len(candidates) > 1:
-                return reply("你想听哪个版本？" + "、".join(label(s.title, s.artist, s.version) for s in candidates))
+                return list_songs("请对方从所附同名歌曲中选择一个版本",
+                                  [label(s.title, s.artist, s.version) for s in candidates])
         if not candidates:
-            return reply("曲库现在还是空的。")
+            return reply("说明曲库现在没有可选歌曲", {"曲库条目数": 0})
         if "voice.send" not in ctx.capabilities:
-            return reply("这会儿微信语音条发不出去，等会儿再点吧。")
+            return reply("说明本次不能播放微信语音条", {"连接支持发语音": False})
         for song in candidates:
             audio = song.vocal_audio if action.a_cappella else song.audio
             if not audio:
-                return reply(f"《{song.title}》的清唱版还没录好。想听带伴奏版，可以发 /点歌 伴奏 {song.title}")
+                return reply("说明清唱版未录好，指向所附的伴奏点歌命令",
+                             {"歌曲": label(song.title, song.artist, song.version),
+                              "清唱版本可用": False, "曲库登记了伴奏片段": True},
+                             verbatim=(f"/点歌 伴奏 {song.title}",))
             try:
                 clip = song_voice_clip(audio)
             except (OSError, ValueError, ImportError, RuntimeError) as exc:
@@ -241,7 +277,7 @@ class Songbook:
             submitted = ctx.reply_voice(message, clip, transcript=transcript, delivery_guard=send_guard)
             ctx.logger.info("点歌原生语音：曲名=%s 提交=%s", song.title, submitted)
             return transcript if submitted else ""
-        return reply("录好的片段这会儿播不了，等会儿再点吧。")
+        return reply("说明录好的歌曲片段本次未能播放", {"可播放片段": 0})
 
     @staticmethod
     def register(ctx, title, artist, version):
@@ -262,9 +298,8 @@ class Songbook:
                                "VALUES(?,?,?,?,?,?)", (title_key, artist_key, version_key, title, artist, version))
         except sqlite3.Error:
             ctx.logger.exception("点歌写入想听清单失败")
-            return "这次没记上，等会儿再点一次吧。"
-        name = label(title, artist, version)
-        return f"{name}已加入想听清单，等管理员录入。" if added else f"{name}已经在想听清单里了，等管理员录入。"
+            return "failed"
+        return "added" if added else "existing"
 
     def show_wishes(self, message, ctx):
         if not ctx.members.is_admin(message.sender_id):
@@ -282,16 +317,14 @@ class Songbook:
                         pending.append(label(title, artist, version))
         except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
             ctx.logger.exception("点歌查询待补录清单失败")
-            ctx.reply(message, "这会儿查不到想听清单，等会儿再试吧。")
+            reply_in_voice(ctx, message, intent="说明本次未能读取想听清单", facts={"清单可读": False})
             return
         if not pending:
-            ctx.reply(message, "想听清单里暂时没有待补录的歌。")
+            reply_in_voice(ctx, message, intent="说明想听清单没有待补录歌曲", facts={"待补录歌曲数": 0})
             return
-        page = "待补录的歌"
-        for name in pending:
-            if len((page + "\n" + name).encode("utf-8")) > 900:
-                if not ctx.reply(message, page):
-                    return
-                page = "待补录的歌（续）"
-            page += "\n" + name
-        ctx.reply(message, page)
+        pages = tuple(_song_pages(pending, "\n"))
+        for index, page in enumerate(pages, 1):
+            if not reply_in_voice(ctx, message, intent="把所附的待补录曲目报给管理员",
+                                  facts={"待补录歌曲数": len(pending), "本页": index, "总页数": len(pages)},
+                                  verbatim=(page,)):
+                return

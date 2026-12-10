@@ -530,6 +530,8 @@ class MemoryTests(unittest.TestCase):
     def test_unknown_image_command_suggests_the_supported_command(self):
         plugin = KnowledgePlugin()
         plugin.on_load(self.ctx)
+        self.ctx._llm.complete_text.side_effect = lambda system, user, **options: (
+            "这条没对上，试试下面的命令。")
         self.addCleanup(plugin.on_unload, self.ctx)
         for text in ("/画图 画一只橘猫", "@机器人\u2005/画图 画一只橘猫"):
             with self.subTest(text=text):
@@ -537,21 +539,23 @@ class MemoryTests(unittest.TestCase):
                 plugin.on_message(self.record(text, sender=OTHER), self.ctx)
                 self.assertEqual(len(self.backend.sent), 1)
                 self.assertEqual(self.backend.sent[0][1],
-                                 "你是不是想用 /生图？改好命令再发，原来的描述和引用照旧。")
+                                 "这条没对上，试试下面的命令。\n/生图")
 
     def test_unknown_command_uses_help_when_no_unique_visible_match(self):
         plugin = KnowledgePlugin()
         plugin.on_load(self.ctx)
+        self.ctx._llm.complete_text.side_effect = lambda system, user, **options: (
+            "这条没对上，试试下面的命令。")
         self.addCleanup(plugin.on_unload, self.ctx)
         for text in ("/语色", "/绑定人 小明", "/foobar"):
             with self.subTest(text=text):
                 self.backend.sent.clear()
                 plugin.on_message(self.record(text, sender=OTHER), self.ctx)
                 self.assertEqual(len(self.backend.sent), 1)
-                self.assertEqual(self.backend.sent[0][1], "这个命令我没认出来。发 /help 看看我支持哪些命令。")
+                self.assertEqual(self.backend.sent[0][1], "这条没对上，试试下面的命令。\n/help")
         self.backend.sent.clear()
         plugin.on_message(self.record("/绑定人 小明"), self.ctx)
-        self.assertIn("你是不是想用 /绑定？", self.backend.sent[0][1])
+        self.assertTrue(self.backend.sent[0][1].endswith("\n/绑定"))
 
     def test_command_help_leaves_known_commands_and_non_commands_to_existing_handlers(self):
         plugin = KnowledgePlugin()

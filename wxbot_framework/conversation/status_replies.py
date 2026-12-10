@@ -9,6 +9,7 @@ from ..integrations.reply_budget import CURRENT, ReplyBudget
 from ..integrations.reply_measure import DELIVERY_PURPOSE
 from .members import SnapshotExpired
 from .mention_tools import strip_links
+from .reply_voice import write_reply
 from .slow_replies import SlowReplies
 
 
@@ -67,7 +68,15 @@ class StatusReplies:
         try:
             if not callable(facts) and facts.keys() == {"本群取材受理"}:
                 with guard():
-                    return "" if self.queue.stopped.is_set() else "我去翻翻群里的旧记录。"
+                    if self.queue.stopped.is_set():
+                        return ""
+                token = CURRENT.set(budget)
+                try:
+                    text = write_reply(ctx, message, intent="应声告诉群友你正在翻本群旧记录；不说已查到，不承诺时间。",
+                                       facts=facts, personality=personality, delivery_guard=guard, max_bytes=360)
+                    return text if budget.clock() < budget.deadline else ""
+                finally:
+                    CURRENT.reset(token)
             model = ctx.llm_for(message, personality=personality, for_reply=True)
             for prompt in prompts:
                 with guard():

@@ -290,7 +290,8 @@ class FixedPersonalityTests(unittest.TestCase):
         self.assertEqual(self.ctx._magpie.mock_calls, [])
 
     def test_read_voice_review_waits_for_all_parts_then_pauses_group_and_exempts_admin(self):
-        plugin, provider = self.setup_fixed_voice()
+        wording = "这下戳过头了，普通群友的 /语音 停一小时；管理员照常，到点自己恢复。"
+        plugin, provider = self.setup_fixed_voice(wording)
         self.ctx._jev = Mock()
         text = "甲" * 80 + "乙" * 80 + "丙" * 5
 
@@ -305,19 +306,25 @@ class FixedPersonalityTests(unittest.TestCase):
         with patch("plugins.mention_chat.voice_reply.time", return_value=1000):
             plugin.on_message(self.message("/语音 " + text, sender=OTHER), self.ctx)
             self.assertEqual(self.store.room_state.get(ROOM, READ_PAUSE_FEATURE), {"until": 4600})
-            self.assertIn("暂停一小时", self.backend.sent[-1][1])
+            provider.assert_called_once()
+            self.assertEqual(self.backend.sent[-1][1], wording)
+            facts = json.loads(provider.call_args.args[1])["程序已确认的事实"]
+            self.assertEqual(facts, {"功能": "/语音", "原因": "本条语音发送后审核判定不当",
+                                     "普通成员停用分钟数": 60, "管理员可用": True, "到期自动恢复": True})
             for sender in (OTHER, "wxid_another"):
                 plugin.on_message(self.message("/语音 还想念", sender=sender), self.ctx)
-                self.assertIn("暂停中", self.backend.sent[-1][1])
+                self.assertEqual(self.backend.sent[-1][1], wording)
+                pause = json.loads(provider.call_args.args[1])["程序已确认的事实"]
+                self.assertIn(60, pause.values())
             self.assertEqual(self.backend.send_voice.call_count, 3)
             plugin.on_message(self.message("/语音 管理员照常使用", sender=CAT), self.ctx)
             self.assertEqual(self.backend.send_voice.call_count, 4)
             self.ctx._jev.noul.assert_called_once()
             self.assertEqual(self.store.room_state.get(ROOM, READ_PAUSE_FEATURE), {"until": 4600})
-        provider.assert_not_called()
 
     def test_read_voice_pause_survives_reopening_is_room_scoped_and_expires(self):
-        plugin, _ = self.setup_fixed_voice()
+        wording = "再等一小会儿，普通群友的 /语音 快恢复了。"
+        plugin, provider = self.setup_fixed_voice(wording)
         self.ctx._jev = Mock()
         self.ctx._jev.noul.return_value = [0.01, 0.01, 0.01]
         self.store.room_state.put(ROOM, READ_PAUSE_FEATURE, {"until": 4600})
@@ -326,7 +333,9 @@ class FixedPersonalityTests(unittest.TestCase):
         with patch("plugins.mention_chat.voice_reply.time", return_value=4599):
             plugin.on_message(self.message("/语音 被暂停", sender=OTHER), self.ctx)
             self.backend.send_voice.assert_not_called()
-            self.assertIn("1 分钟", self.backend.sent[-1][1])
+            self.assertEqual(self.backend.sent[-1][1], wording)
+            pause = json.loads(provider.call_args.args[1])["程序已确认的事实"]
+            self.assertIn(1, pause.values())
             plugin.on_message(self.message("/语音 其他群照常", sender=OTHER, room=daily.OTHER_ROOM), self.ctx)
             self.backend.send_voice.assert_called_once_with(daily.OTHER_ROOM, b"audio")
         with patch("plugins.mention_chat.voice_reply.time", return_value=4600):
@@ -412,10 +421,12 @@ class FixedPersonalityTests(unittest.TestCase):
         provider.assert_not_called()
 
     def test_read_voice_command_usage_capability_and_message_scope(self):
-        plugin, provider = self.setup_fixed_voice()
+        usage = "发 /语音 加上你要我念的原话就行。"
+        plugin, provider = self.setup_fixed_voice(usage)
         for text in ("/语音", "/语音   \n"):
             plugin.on_message(self.message(text, sender=OTHER), self.ctx)
-            self.assertIn("用法：/语音", self.backend.sent[-1][1])
+            self.assertEqual(self.backend.sent[-1][1], usage)
+            self.assertEqual(json.loads(provider.call_args.args[1])["正文须保留的词"], ["/语音"])
         self.assertIn("/语音", COMMANDS)
         self.assertIn("/语音 原文", help_text(False))
         before = len(self.backend.sent)
@@ -427,10 +438,16 @@ class FixedPersonalityTests(unittest.TestCase):
             plugin.on_message(message, self.ctx)
         self.assertEqual(len(self.backend.sent), before)
         self.ctx.capabilities = frozenset()
+        self.ctx._llm.complete_text.reset_mock()
+        wording = "这回发不了语音条。"
+        self.ctx._llm.complete_text.return_value = wording
         plugin.on_message(self.message("/语音 原文", sender=OTHER), self.ctx)
-        self.assertIn("不支持发送语音", self.backend.sent[-1][1])
+        self.assertEqual(self.backend.sent[-1][1], wording)
+        args = json.loads(provider.call_args.args[1])
+        self.assertIn("语音", args["这条回复需完成"])
+        self.assertIn("不支持发送语音", args["程序已确认的事实"]["能力"])
         plugin.voice_reply._local.synthesize.assert_not_called()
-        provider.assert_not_called()
+        provider.assert_called_once()
 
     def test_read_voice_command_failure_returns_only_unsent_text_with_byte_splitting(self):
         plugin, provider = self.setup_fixed_voice()

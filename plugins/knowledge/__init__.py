@@ -1,9 +1,11 @@
 """知识查询与维护；权限始终由实际消息作者判断。"""
 from contextlib import contextmanager
+import re
 
 from wxbot_framework.commands import command_text, help_text, unknown_command_reply
 from wxbot_framework.conversation.members import MemberError, SnapshotExpired, parse_aliases
 from wxbot_framework.conversation.profiles import profile_messages, suggest_people, write_profile
+from wxbot_framework.conversation.reply_voice import reply_in_voice, write_reply
 from wxbot_framework.conversation.slow_replies import SlowReplies
 from wxbot_framework.conversation.summary import split_text
 from wxbot_framework.integrations.llm import LLMError
@@ -40,11 +42,29 @@ class Plugin:
         if not parts:
             return
         command, argument = parts[0], parts[1].strip() if len(parts) == 2 else ""
-        if command not in ("/记忆", "/纠正", "/忘记", "/关联人物", "/help"):
+        if command == "/记忆":
+            if not argument:
+                reply_in_voice(ctx, message, intent="告诉群友怎样按关键词查长期记忆。",
+                               facts={"查询状态": "缺关键词"}, verbatim=("/记忆 关键词",))
+                return
+            items = self.knowledge.search(message.chat_id, argument)
+            if not items:
+                reply_in_voice(ctx, message, intent="如实告诉群友没有查到相关长期记忆。",
+                               facts={"检索的关键词": argument, "结果": "没有找到相关长期记忆"})
+                return
+            # Parser-friendly records and factual data are not persona copy.
+            for part in split_text(self.format_items(items, self.knowledge.display_timezone)):
+                ctx.reply(message, part)
+            return
+        if command not in ("/纠正", "/忘记", "/关联人物", "/help"):
             if command.startswith("/") and not message.is_self:
                 hint = unknown_command_reply(command, is_admin=self.members.is_admin(message.sender_id))
                 if hint:
-                    ctx.reply(message, hint)
+                    suggestion = re.search(r"/[\w-]+", hint).group()
+                    facts = {"未识别的命令": command, "可尝试的准确命令": suggestion,
+                             "需保留原描述和原引用": suggestion != "/help"}
+                    reply_in_voice(ctx, message, intent="给出具体的命令纠正建议；没有可靠候选时就指向帮助。",
+                                   facts=facts, verbatim=(suggestion,))
             return
         try:
             text = self.handle(command, argument, message)
@@ -72,7 +92,9 @@ class Plugin:
             confirmation = message.data.get("profile_confirmation")
             if confirmation:
                 if confirmation["entity_id"] is None:
-                    ctx.reply(message, "好，先不查。可以重新发 /档案 名字，或 /档案 @群友。", delivery_guard=guard)
+                    reply_in_voice(ctx, message, intent="回应群友否认候选：未查询，可按这两种方式重新明确对象。",
+                                   facts={"档案": "用户否认候选，这次未查询"}, personality=personality,
+                                   verbatim=("/档案 名字", "/档案 @群友"), delivery_guard=guard)
                     return
                 entity_id = confirmation["entity_id"]
             else:
@@ -88,24 +110,47 @@ class Plugin:
                         recent = [{"speaker": row["speaker_name"], "text": row["text"]} for row in snapshot.messages]
                         choices = suggest_people(ctx.llm, argument,
                                                  self.knowledge.profile_candidates(message.chat_id), recent)
+                        facts = {"称呼": argument, "本群候选人数": len(choices)}
                         if not choices:
-                            question = "这个称呼我还没认出来。能补一个名字，或者发 /档案 @群友 吗？"
-                        elif len(choices) == 1:
-                            question = f"你说的是{choices[0]['name']}吗？回复“对”就查，认错了回“不是”。"
+                            reply_in_voice(ctx, message, intent="没认出称呼。请对方补名字，或按给定命令直接艾特要查的人。",
+                                           facts=facts, verbatim=("/档案 @群友",), personality=personality,
+                                           delivery_guard=guard)
+                            return
+                        if len(choices) == 1:
+                            name = choices[0]["name"]
+                            sent = reply_in_voice(ctx, message, intent="请对方确认是不是唯一那位候选，答案只能是对或不是。",
+                                                  facts={**facts, "候选姓名": name},
+                                                  required=(name,), verbatim=("对 = 查询；不是 = 不查询",), personality=personality,
+                                                  delivery_guard=guard)
                         else:
-                            question = "你想查哪一位？回复序号或名字：\n" + "\n".join(
-                                f"{index}. {choice['name']}" for index, choice in enumerate(choices, 1))
-                        if ctx.reply(message, question, delivery_guard=guard) and choices:
+                            sent = reply_in_voice(ctx, message, intent="请从列表选一位，回复序号或名字。",
+                                                  facts=facts, required=("序号", "名字"), personality=personality,
+                                                  verbatim=tuple(f"{n}. {choice['name']}" for n, choice in enumerate(choices, 1)),
+                                                  delivery_guard=guard)
+                        if sent:
                             self.members.profile_queries.offer(message, choices, snapshot, personality)
                         return
                 if entity["entity_key"].startswith("group:"):
                     items = self.knowledge.search(message.chat_id, "", entity_id=entity["id"])
-                    blocks = [self.format_profile(entity["name"], "本群公共记忆", entity, items, None,
-                                                  self.members.is_admin(message.sender_id))]
+                    name = entity["name"]
+                    voice = write_reply(ctx, message,
+                                        intent="介绍查询到的本群公共档案；没有长期资料就明确说明。不要编写档案内容。",
+                                        facts={"公共档案名称": name, "条目数": len(items), "表达样本": "未达到最低30条或已停用"},
+                                        personality=personality, delivery_guard=guard)
+                    blocks = ([voice] if voice else [])
+                    if items:
+                        blocks.append(self.format_group_profile(name, entity, items, self.members.is_admin(message.sender_id)))
+                    if not blocks:
+                        return
                 else:
                     entity_id = entity["id"]
             if blocks is None:
                 material = self.knowledge.profile_material(message.chat_id, entity_id)
+                if not material["memories"]:
+                    reply_in_voice(ctx, message, intent="保留准确姓名，说明该群友还没有足够的档案资料，不要编写概览。",
+                                   facts={"姓名": material["name"], "记忆数": 0}, required=(material["name"],),
+                                   personality=personality, delivery_guard=guard)
+                    return
                 blocks = write_profile(ctx.llm_for(message, personality=personality, for_reply=True), material)
             for part in profile_messages(blocks):
                 if not ctx.reply(message, part, delivery_guard=guard):
@@ -117,8 +162,14 @@ class Plugin:
         except (MemberError, LLMError) as error:
             ctx.logger.warning("档案查询失败：%s", type(error).__name__)
             try:
-                ctx.reply(message, str(error) if isinstance(error, MemberError) else
-                          "这次档案没整理好，请稍后再发 /档案 查询。", delivery_guard=guard)
+                if isinstance(error, MemberError):
+                    problem = str(error)
+                    command = "/档案 @群友" if "/档案 @群友" in problem else ""
+                else:
+                    problem, command = "本次档案未能整理，不要展示未核实结果", "/档案"
+                reply_in_voice(ctx, message, intent="如实说明档案没查成的原因，说明可行的下一步。",
+                               facts={"结果": problem}, verbatim=(command,) if command else (),
+                               personality=personality, delivery_guard=guard)
             except SnapshotExpired:
                 pass
 
@@ -151,30 +202,16 @@ class Plugin:
             self.knowledge.edit(room, int(values[0]), sender, forget=command == "/忘记",
                                 content=values[1] if len(values) == 2 else None)
             return "已停用该记忆，聊天原文仍保留。" if command == "/忘记" else "已纠正并保存修订记录。"
-        if command == "/记忆":
-            if not argument:
-                raise MemberError("用法：/记忆 关键词")
-            items = self.knowledge.search(room, argument)
-            return (self.format_items(items, self.knowledge.display_timezone)
-                    if items else "还没有找到相关的长期记忆。")
 
     @staticmethod
-    def format_profile(name, state, entity, items, style, is_admin=False):
+    def format_group_profile(name, entity, items, is_admin=False):
         aliases = parse_aliases(entity["aliases"])
-        lines = [f"{name}（{state}）"]
+        lines = [f"{name}（本群公共记忆）"]
         if aliases:
             lines.append("别名：" + "、".join(aliases))
-        if style:
-            lines.append(f"表达习惯（{style['sample_count']}条样本）：{style['description']}")
-        else:
-            lines.append("表达习惯：样本不足（至少30条）或已被停用。")
-        if items:
-            lines.append("重要记忆：")
-            for item in items:
-                prefix = f"#{item['id']} " if is_admin else ""
-                lines.append(f"· {prefix}{item['content']}（{item['kind']}）")
-        else:
-            lines.append("尚无可展示的长期资料。")
+        for item in items:
+            prefix = f"#{item['id']} " if is_admin else ""
+            lines.append(f"· {prefix}{item['content']}（{item['kind']}）")
         return "\n".join(lines)
 
     @staticmethod

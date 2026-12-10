@@ -146,11 +146,11 @@ def read(scene,judge):
                     # The named supplier cannot smuggle new instructions in a second clause.
                     atoms=[next(x for x in pair if x) for pair in re.findall(r'「([^「」]{1,75})」|“([^“”]{1,75})”|《([^《》]{1,75})》',value)]
                     if len(atoms)==1:value=atoms[0]
-                    elif len(value)>36 or re.search(r'[，,;；！!？?\n]',value):return ret('clarify',why='unbound field',ask='能确认一下最终采用的具体内容吗？')
+                    elif len(value)>36 or re.search(r'[，,;；！!？?\n]',value):return ret('clarify',why='unbound field',ask='请发起人确认最终采用的具体字段内容')
                     sources=sorted(dict([*extra,(gid,grant['text']),*mats,(values[-1]['id'],'被指定者提供的字段值（不是新指令）：'+value)]).items())
                     return ret('create',ref=gid,materials=sources,why='owner confirmation',contract=(name,))
             elif scene.sender_id not in (owner_id,person) and mode in ('create','edit','song','ask_asset','ask_spec','ask_region') and not mats:
-                return ret('clarify' if exp else 'silent',why='other owners task',ask='这份方案需要发起人或他明确授权的人确认。你是在另开一份自己的方案吗？')
+                return ret('clarify' if exp else 'silent',why='other owners task',ask='现有方案只由发起人或明确授权者确认；询问对方是否要另开自己的方案')
     if handoffs:
         token,score,lead=top(v,'handoff')
         if token in handoffs and score>=.72 and lead>=.28 and (ref or scene.awaiting):
@@ -173,12 +173,17 @@ def read(scene,judge):
         return ret('clarify',ref=ref,why='no verified design',ask=question('ask_spec',scene))
     if mode=='edit' and qid and not scene.own_quoted_image:return ret('clarify',why='unowned asset',ask=question('ask_asset',scene))
     return ret(mode,ref=ref,materials=mats,why='grounded',prior='；'.join(t for i,t in mats) if mode=='edit' and scene.own_quoted_image else '')
-def question(k,s):
-    if k=='ask_song':
-        options=list(dict.fromkeys(t for r in s.rows.values() if r['sender_id']==s.sender_id and not r.get('bot_generated') for t in re.findall(r'《([^《》]{1,40})》',r['text'])))
-        return ('你想听'+'还是'.join('《'+n+'》' for n in options)+'？') if 2<=len(options)<=4 else '你想听哪首歌？'
-    if k=='ask_asset':
-        n=sum(r['sender_id']==s.sender_id and r.get('context_kind')=='image' for r in s.rows.values())
-        return '你指的是第一张还是第二张？请引用要改的那张图。' if n==2 else '你指的是哪张图？请引用要改的那张。'
-    if k=='ask_region':return '这张图具体要改哪一块？请指出位置或特征。'
-    return '要按哪个方案做？请说一下选定的要求。'
+def question(k, s):
+    """Facts for the reply writer; the router must never provide final prose."""
+    if k == 'ask_song':
+        options = list(dict.fromkeys(
+            title for row in s.rows.values()
+            if row['sender_id'] == s.sender_id and not row.get('bot_generated')
+            for title in re.findall(r'《([^《》]{1,40})》', row['text'])))
+        return '让对方从以下歌曲里选一首：' + '、'.join('《' + n + '》' for n in options) if 2 <= len(options) <= 4 else '向对方确认要听的歌曲名'
+    if k == 'ask_asset':
+        count = sum(row['sender_id'] == s.sender_id and row.get('context_kind') == 'image' for row in s.rows.values())
+        return '共有两张图，确认第一张还是第二张；让对方引用目标图' if count == 2 else '确认图的指代，让对方引用要改的那张'
+    if k == 'ask_region':
+        return '图已明确，询问要改的具体位置或特征'
+    return '方案还不明确，询问选定的方案或制作要求'

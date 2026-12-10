@@ -32,6 +32,21 @@ class FixtureClient:
                 "sections": [{"title": "那把一直惦记的吉他", "body": "群里的吉他手，常聊练琴的经历。",
                               "source_ids": [data["memories"][0]["id"]]}]}
 
+    def complete_text(self, system, user, **options):
+        state = json.loads(user)["程序已确认的事实"]
+        count = state.get("本群候选人数")
+        if count == 1:
+            return f"我猜是{state['候选姓名']}，你确认一下？"
+        if count == 2:
+            return "你要找哪位？回序号或者名字就行。"
+        if count == 0:
+            return "这个称呼我没对上，能换个名字吗？"
+        if "姓名" in state:
+            return f"{state['姓名']}的档案还没攒够资料。"
+        if state.get("档案"):
+            return "那先不查这位，换个名字再来。"
+        return "这回没把档案整理出来。"
+
 
 class ProfileTests(unittest.TestCase):
     new_store = daily.DailySummaryTests.new_store
@@ -81,7 +96,8 @@ class ProfileTests(unittest.TestCase):
     def test_unknown_nickname_confirms_then_queries_without_changing_identity(self):
         before = self.knowledge.profile_candidates(daily.ROOM)
         self.send("/档案 陈大山")
-        self.assertIn("你说的是陈俊山吗", self.text())
+        self.assertIn("我猜是陈俊山", self.text())
+        self.assertIn("对 = 查询；不是 = 不查询", self.text())
         self.assertEqual(len(self.client.calls), 1)
         accepted = self.send("对")
         self.assertEqual(accepted.data["profile_confirmation"]["entity_id"], self.person["id"])
@@ -131,17 +147,17 @@ class ProfileTests(unittest.TestCase):
         self.assertIn("2. 陈小山", self.text())
         self.send("2")
         self.assertIn("陈小山", self.backend.sent[-1][1])
-        self.assertIn("没有足够资料", self.backend.sent[-1][1])
+        self.assertIn("档案还没攒够资料", self.backend.sent[-1][1])
 
     def test_empty_or_foreign_candidate_never_creates_person(self):
         before = self.knowledge.profile_candidates(daily.ROOM)
         self.client.candidates = []
         self.send("/档案 完全未知")
-        self.assertIn("补一个名字", self.text())
+        self.assertIn("能换个名字吗", self.text())
         foreign = self.knowledge.entity(daily.OTHER_ROOM, "外群人物", pinned=True)
         self.client.candidates = [foreign["id"]]
         self.send("/档案 完全未知")
-        self.assertIn("没整理好", self.backend.sent[-1][1])
+        self.assertIn("没把档案整理出来", self.backend.sent[-1][1])
         self.assertEqual(self.knowledge.profile_candidates(daily.ROOM), before)
 
     def test_profile_reads_more_than_eight_items_and_preserves_source_types(self):

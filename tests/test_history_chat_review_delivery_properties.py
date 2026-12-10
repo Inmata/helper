@@ -79,7 +79,7 @@ class ReviewDeliveryProperties(unittest.TestCase):
                     evidence.fixture.members.register("阿青", fixtures.ROOM, "wxid_qing")
                     evidence.fixture.message("今天走北门。", sender="wxid_qing")
                     message = evidence.fixture.message("查旧记录，详细分析阿青的理由")
-                    acknowledgement = "我去翻翻群里的旧记录。"
+                    acknowledgement = "我看下群里前面咋聊的。"
                     model = evidence.ctx._llm = Mock()
                     original_send = evidence.fixture.backend.send_text
 
@@ -110,7 +110,8 @@ class ReviewDeliveryProperties(unittest.TestCase):
                         return original_compose(message, ctx, facts, **options)
 
                     model.complete_json.side_effect = plan
-                    model.complete_text.return_value = "阿青说今天走北门。<依据>E1</依据>"
+                    model.complete_text.side_effect = lambda system, user, **options: (
+                        acknowledgement if "本群取材受理" in user else "阿青说今天走北门。<依据>E1</依据>")
                     judge = evidence.ctx._jev = Mock()
                     judge.choices.return_value = {
                         "scope": {"recent": 0, "profile": 1, "fact": 0, "research": 0, "other": 0},

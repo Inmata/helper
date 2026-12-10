@@ -1,0 +1,514 @@
+[
+  {
+    "fingerprint": "b17bc345307d0278f36dfa440be4b259a6d1a632533c9d529eea0ffc65fa7972",
+    "path": "plugins/_template/__init__.py",
+    "scope": "Plugin.on_message",
+    "text": "你好，插件正在运行 🌸",
+    "reason": "未加载的开发样例",
+    "count": 1
+  },
+  {
+    "fingerprint": "e2f0e9116830096601eef0d554a6b768ae6ec6f87fa571cf1e923c3da0014aaf",
+    "path": "plugins/chat_records/__init__.py",
+    "scope": "Plugin.on_message",
+    "text": "用法：/清空",
+    "reason": "管理命令：重置及其反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "8b008262679ae1c078041aaee30c9683565cb2af5502045802ea1438335a0432",
+    "path": "plugins/chat_records/__init__.py",
+    "scope": "Plugin.on_message",
+    "text": "已重置本群对话上下文，待发旧回复已取消；聊天原文和长期知识仍保留。",
+    "reason": "管理命令：重置及其反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "5cce97627e5a57b380bf56f6a65a97481477e7d2a1091ebb5b4ad3967d2d5edf",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._assist",
+    "text": "本局两次提示已经用完，还可以试试“接龙换题”。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "8fe8138073ea9c865875100afef048baf0480ef1156d9680bcd698850fa697e5",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._assist",
+    "text": "本地词库里没有可用提示，可以换题或发送“接龙认输”结束本局。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "a43a4e1f7393cc6ed4651be0471cd9c5877f92f0586fa19db5b8b04bdbfe8bb1",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._assist",
+    "text": "本局换题机会已经用完，可以试试“接龙提示”。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "810d1ebe787715b7c01a1af77d970c22ef112a1ed3561e317d83ba73e0801433",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._assist",
+    "text": "没有其他符合规则的题目，这次不扣换题机会。可以提示或认输。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "04d09ff22ce674a292e5d481db519bef17e988a491172a0d041c872615c11447",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._assist",
+    "text": "给你留点发挥空间：{…}□{…}",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "9d0ac341fd9596a926ceae320e6c65f4ac6fb1589ebe634c3e4ef5ef9fc85917",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._assist",
+    "text": "给你留点发挥空间：{…}□□{…}",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "d754c0a6b1dca1ee20da49b6601768875aa9cffc49d99a503dd165a26418c368",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._assist",
+    "text": "换一道，已经接对的次数保留！",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "097b5ad21eb127968fa8d534c544c8ce6fd6385d6d0bfb4d54c12c271fdaff8a",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "本局结束，下局再战！",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "40b3d8ac2f323e363130a92524dfe2c3328d63e7e2a508910bc8c8c40ea4d4c1",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "已退出接龙。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "47456360d33bc8a7ecb3a045dbc0079c595e0b16506a52fc29c665a6e6f6ba01",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "已退出接龙。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "957328e585092682c11a727ad942dbab02ff4a11384428be8f11d3e05ef0eea5",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "本局结束，下局再战！",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "9ea0cb14f6f92e76af4322e011f952be5e92eb2fa258f34a67fadec6fd045143",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "已退出接龙。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "b01bc4a5380c6d8ea3a2493a40630591417ab78f82bbb06463fd7627ef6412e3",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "本局结束，下局再战！",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "c25682397503b20ae5fd6787ef41b0505f4094b628afc5bb907c7b0f157e0454",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "已退出接龙。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "ff4a62ce6f4c3eb5ee31ca9de553b5b455b50a33b19bc9e023928cd2081f630a",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "本局结束，下局再战！",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "598c337e0e029b0323ae6b926045752e8149bca4cdaaaf9e45fc7977223daf03",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "当前成语：{…}，请接以“{…}”开头的四字成语。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 2
+  },
+  {
+    "fingerprint": "67d70e32c04e8cd5b7575102c7c719a646c097032cb1904961e36a1cfdf97a7d",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "全群一起上！接对 {…} 次就通关，答错可以重试。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "d950ce01d07b19bf8d25f0166c4c2d71514351277fc4978220c0979a2861f13e",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "请先发送“成语接龙”。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 2
+  },
+  {
+    "fingerprint": "ec2dae21cf46ba9ead2e39703a1bea0bb14096397abcd13862c0bb7afcefff70",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "大模型暂时无法判定，请稍后重试。当前成语：{…}",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "b30f5066164115deb71bb9061e0a371411e70bfe37549fa23592ec8278bfc9d5",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "不扣进度，换一个再试。全群进度 {…}/{…} · {…} 人参与",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "40ad90bb9f7e127cb197f465485cfb6b480d7bdeb6d1930a4efa86edd4758555",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "这个字我接不上，换个开头接着来，进度保留！",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "50829450e3f96aba461f387e5b0283a8c59c737b8a124955b3f79c738677226d",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "这个字我接不上，换个开头接着来，进度保留！",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "1d37329892995215a84194335dbcaa900bc4d163c3b28bae47aab3e66a935341",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "绝杀！这局你们赢了。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "4c01b7d5e23ef58819df95ea28a83006ab0bd89325c374d60929671906909d1a",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "全群通关！这局是你们赢了。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "72725cbbde0fb40faafae57b2e384cf8a379c26d90f7ef163ab552cef928ae8d",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "已经过半，继续！",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "75f8c76ba5d74413d23db36a5a3470b6b649914f63b3d81e2534e3bcec2c6823",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "绝杀！这局你们赢了。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "85dc7c964d88672241ee9ca0111b44baa89dee2b5f85ab9a64d98c2ee47d1b4a",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "绝杀！这局你们赢了。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "a97e548b3106aee3a5beab1bfec294a256c7d8f44b929cc40e9c63784a9c815a",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "全群通关！这局是你们赢了。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "c73399c59fa5c88980e9e7d438588d1a0e5e2bd8d70f4c7deac3ed2fe6db6505",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "全群通关！这局是你们赢了。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "da0ce1eca4d1b4c329d3593e7aecf9616db0b02af678362259978db1a4b812ce",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "绝杀！这局你们赢了。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "e445014df0079543b0852dd8411eee4ea7cd9627366f3e05dfd051d6a57dfd4c",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "本轮 +1，你已贡献 {…} 次。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "ee6af4aa1c3dc5ac4fd6338eefc24f5dde1009f19e27c91b8350f06c873fb9e9",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "最后一棒！再接对一次就通关。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "f9e70a73b6f87ded3aeedfcf86685d5d3997e8d7bbe315dc838e55f068297b9d",
+    "path": "plugins/idiom_chain/__init__.py",
+    "scope": "Plugin._handle",
+    "text": "全群通关！这局是你们赢了。",
+    "reason": "既有成语接龙规则与反馈",
+    "count": 1
+  },
+  {
+    "fingerprint": "455c2293ebd7189016c1852acc3271e4d3ae17d6640d698f48a01eeeec414b98",
+    "path": "plugins/member_identity/__init__.py",
+    "scope": "Plugin.on_message",
+    "text": "群友微信昵称已自动识别，无需自助绑定；人物身份请由管理员使用 /绑定 指定。",
+    "reason": "管理命令：绑定权限、语法与回执",
+    "count": 1
+  },
+  {
+    "fingerprint": "5fd6c5589aef3444f1cd68e5b12706a1ce5c08ba1b6c5c5c88785d3942c20d82",
+    "path": "plugins/member_identity/__init__.py",
+    "scope": "Plugin.on_message",
+    "text": "用法：/绑定 <@群友|M序号|微信昵称|wxid> <人物名>",
+    "reason": "管理命令：绑定权限、语法与回执",
+    "count": 1
+  },
+  {
+    "fingerprint": "f11f69bb7dff4acc1600f12ecc78885139a9aadb6f215122ba9fb2caac04fee1",
+    "path": "plugins/member_identity/__init__.py",
+    "scope": "Plugin.on_message",
+    "text": "已绑定：{…} → #{…} {…}。",
+    "reason": "管理命令：绑定权限、语法与回执",
+    "count": 1
+  },
+  {
+    "fingerprint": "83fadb1d1ab89d03d9ecb54998f268a9acc2ca119554f3d36343d0ecd31f61fd",
+    "path": "plugins/member_identity/__init__.py",
+    "scope": "Plugin.on_message",
+    "text": "已绑定：{…} → #{…} {…}。",
+    "reason": "管理命令：绑定权限、语法与回执",
+    "count": 1
+  },
+  {
+    "fingerprint": "46f739d535db98b8f9dd14319dd5e66df26a68633d07440695564101bfc319f1",
+    "path": "plugins/mention_chat/cold_reply.py",
+    "scope": "ColdReply.command",
+    "text": "仅维护者可以使用 {…}。",
+    "reason": "管理命令：冷处理",
+    "count": 1
+  },
+  {
+    "fingerprint": "37d7c55cdea6388cec3049b809e80e0759a7b11e1d4acd3d81c292854079ba4a",
+    "path": "plugins/mention_chat/cold_reply.py",
+    "scope": "ColdReply.command",
+    "text": "用法：/冷处理 <@群友|M序号|微信ID> <30m|2h|0m>",
+    "reason": "管理命令：冷处理",
+    "count": 3
+  },
+  {
+    "fingerprint": "341a59b89416d9e7a6902da836df9445fe6ea84c670179f1baa73767089a02ea",
+    "path": "plugins/mention_chat/cold_reply.py",
+    "scope": "ColdReply.command",
+    "text": "请从微信成员列表艾特一位群友，或填写微信 ID、M序号。",
+    "reason": "管理命令：冷处理",
+    "count": 1
+  },
+  {
+    "fingerprint": "99ff2b8f0b14fb3673c79002b7fdff32c8663dc29dcf9ad6bdc930a9da846a0b",
+    "path": "plugins/mention_chat/cold_reply.py",
+    "scope": "ColdReply.command",
+    "text": "不能对机器人自己设置冷处理。",
+    "reason": "管理命令：冷处理",
+    "count": 1
+  },
+  {
+    "fingerprint": "585486826febcf954a18ca9de37c28d3c38c3860f232259fa2896ad2aa0008da",
+    "path": "plugins/mention_chat/cold_reply.py",
+    "scope": "ColdReply.command",
+    "text": "本群冷处理已设置，持续 {…}。",
+    "reason": "管理命令：冷处理",
+    "count": 1
+  },
+  {
+    "fingerprint": "d665bb6095827d79273762475dc98d4ea16215213997403b074f81b1772b2fbc",
+    "path": "plugins/mention_chat/cold_reply.py",
+    "scope": "ColdReply.command",
+    "text": "本群冷处理已解除。",
+    "reason": "管理命令：冷处理",
+    "count": 1
+  },
+  {
+    "fingerprint": "3ab9d42be7b56870df8b5849853a1eada3310f6fed7a0d806cf740e00284404e",
+    "path": "plugins/mention_chat/voice_reply.py",
+    "scope": "VoiceReply.reply_command",
+    "text": "本群固定语音：{…}。",
+    "reason": "固定语音与音色设置；含权限控制",
+    "count": 1
+  },
+  {
+    "fingerprint": "712bd3b4268ae6e3fdf08288712dc2f4303e751477c7b5d7100391a779c3089a",
+    "path": "plugins/mention_chat/voice_reply.py",
+    "scope": "VoiceReply.reply_command",
+    "text": "本群固定语音：、。",
+    "reason": "固定语音与音色设置；含权限控制",
+    "count": 1
+  },
+  {
+    "fingerprint": "cd4dad604bb3a3f096a469123263eadbb3b4745181dfc5a1d1311609bb13c805",
+    "path": "plugins/mention_chat/voice_reply.py",
+    "scope": "VoiceReply.reply_command",
+    "text": "本群固定语音：暂无。",
+    "reason": "固定语音与音色设置；含权限控制",
+    "count": 1
+  },
+  {
+    "fingerprint": "09711468cca5c984ba0bbf4d3af628e4ed7a5b0510febc0c711affa202582d4f",
+    "path": "plugins/mention_chat/voice_reply.py",
+    "scope": "VoiceReply.reply_command",
+    "text": "只有管理员能设置固定语音，发 /语音回复 可以查看。",
+    "reason": "固定语音与音色设置；含权限控制",
+    "count": 1
+  },
+  {
+    "fingerprint": "42e0dbb14bb51554d5c74e96aba84cc05af52990c3462c15537da65c4325fedb",
+    "path": "plugins/mention_chat/voice_reply.py",
+    "scope": "VoiceReply.reply_command",
+    "text": "用法：/语音回复 <@群友|M序号|昵称|微信ID> [开启|关闭]；省略目标查看本群设置。",
+    "reason": "固定语音与音色设置；含权限控制",
+    "count": 1
+  },
+  {
+    "fingerprint": "d49bd3946a34b27dccded47657744b483e0966b6644e65c6e8302b4515911e67",
+    "path": "plugins/mention_chat/voice_reply.py",
+    "scope": "VoiceReply.reply_command",
+    "text": "请指定一位群友。",
+    "reason": "固定语音与音色设置；含权限控制",
+    "count": 1
+  },
+  {
+    "fingerprint": "bb1657d6bcd2dc1b0e524d765b47ad5e8427638340040a5555d47c3ecf6419c7",
+    "path": "plugins/mention_chat/voice_reply.py",
+    "scope": "VoiceReply.reply_command",
+    "text": "本群对{…}的固定语音已关闭。",
+    "reason": "固定语音与音色设置；含权限控制",
+    "count": 1
+  },
+  {
+    "fingerprint": "ef9a1995fcd5f2b415cd2aeee1890008296776b11f6e9c1615c588c10112bb05",
+    "path": "plugins/mention_chat/voice_reply.py",
+    "scope": "VoiceReply.reply_command",
+    "text": "本群对{…}的固定语音已开启。",
+    "reason": "固定语音与音色设置；含权限控制",
+    "count": 1
+  },
+  {
+    "fingerprint": "733ce5dc1014e5b7a339ea53272ca806cf525d1a550b1bd1d22aca65fd0543cd",
+    "path": "plugins/mention_chat/voice_reply.py",
+    "scope": "VoiceReply.command",
+    "text": "当前音色：{…}，自称{…}。可选：{…}。",
+    "reason": "固定语音与音色设置；含权限控制",
+    "count": 1
+  },
+  {
+    "fingerprint": "994ae079689a93faf5e0d9c4c3d74cd9c05605ae3d4a3d2da5b4d320d055263a",
+    "path": "plugins/mention_chat/voice_reply.py",
+    "scope": "VoiceReply.command",
+    "text": "当前音色：{…}，自称{…}。可选：、。",
+    "reason": "固定语音与音色设置；含权限控制",
+    "count": 1
+  },
+  {
+    "fingerprint": "e7ea516016fa56efe3101140d7f90ddfa8f751b8e0718ea179ca523fd8a2c577",
+    "path": "plugins/mention_chat/voice_reply.py",
+    "scope": "VoiceReply.command",
+    "text": "当前音色：{…}，自称{…}。可选：未安装角色音色。",
+    "reason": "固定语音与音色设置；含权限控制",
+    "count": 1
+  },
+  {
+    "fingerprint": "d849edcc444606b9b3d7d71403fc6550b91be062f69e708b62d77437b221ce16",
+    "path": "plugins/mention_chat/voice_reply.py",
+    "scope": "VoiceReply.command",
+    "text": "只有管理员能改音色，发 /音色 可以查看。",
+    "reason": "固定语音与音色设置；含权限控制",
+    "count": 1
+  },
+  {
+    "fingerprint": "28b4523445c1e2540fb76407bc52b86b5ffdf764a04352779a8001c9546f149d",
+    "path": "plugins/mention_chat/voice_reply.py",
+    "scope": "VoiceReply.command",
+    "text": "当前可用音色：无。用法：/音色 名称。",
+    "reason": "固定语音与音色设置；含权限控制",
+    "count": 1
+  },
+  {
+    "fingerprint": "51aabe593e7478991d9047c15fdf6f6a86a84b2ac533ffaf7b1867aa498268ef",
+    "path": "plugins/mention_chat/voice_reply.py",
+    "scope": "VoiceReply.command",
+    "text": "当前可用音色：、。用法：/音色 名称。",
+    "reason": "固定语音与音色设置；含权限控制",
+    "count": 1
+  },
+  {
+    "fingerprint": "b44ca339d027dae353d341287cbf1292090641da39154894bc579eaaa2baba3a",
+    "path": "plugins/mention_chat/voice_reply.py",
+    "scope": "VoiceReply.command",
+    "text": "当前可用音色：{…}。用法：/音色 名称。",
+    "reason": "固定语音与音色设置；含权限控制",
+    "count": 1
+  },
+  {
+    "fingerprint": "dbd4d8110182eab60c5360752343ed5be6633f408c81a7697d40e91500703bc0",
+    "path": "plugins/mention_chat/voice_reply.py",
+    "scope": "VoiceReply.command",
+    "text": "本群音色已切换为{…}，现在自称{…}。",
+    "reason": "固定语音与音色设置；含权限控制",
+    "count": 1
+  },
+  {
+    "fingerprint": "6919f19d5fce423db9b211cc1e8379a3ea527c2c9f2907cbcc41857e14ffc49f",
+    "path": "plugins/mention_chat/song_request.py",
+    "scope": "Songbook.show_wishes",
+    "text": "想听清单由管理员查看。想听哪首可以直接叫我唱。",
+    "reason": "管理命令：限制想听清单查看对象",
+    "count": 1
+  },
+  {
+    "fingerprint": "aecb0cbfa37923f171e97465924e7dff378cab4770264837d68146b5cf5cc2e2",
+    "path": "plugins/personality/__init__.py",
+    "scope": "Plugin.on_message",
+    "text": "当前人格：{…}",
+    "reason": "管理命令：人格查询和切换",
+    "count": 1
+  }
+]

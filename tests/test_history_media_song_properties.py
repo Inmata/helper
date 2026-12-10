@@ -15,7 +15,7 @@ class SongProperties(unittest.TestCase):
         self.addCleanup(self.scene.doCleanups)
         self.scene.setUp()
         self.scene.set_route([0.99, 0.01, 0.01])
-        self.scene.ctx._llm = Mock()
+        self.scene.ctx._llm = Mock(complete_text=self.scene.writer)
         self.scene.ctx._llm.complete_json.side_effect = TimeoutError
 
     def catalog(self, entries):

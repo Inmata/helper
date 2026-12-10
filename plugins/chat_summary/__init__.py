@@ -3,6 +3,7 @@ from dataclasses import replace
 from wxbot_framework.commands import command_text, effective_text
 from wxbot_framework.integrations.llm import LLMError
 from wxbot_framework.conversation.members import MemberError, SnapshotExpired
+from wxbot_framework.conversation.reply_voice import reply_in_voice
 from wxbot_framework.conversation.summary import ChatSummarizer, split_text
 from wxbot_framework.timeutil import format_local
 
@@ -60,16 +61,24 @@ class Plugin:
             else:
                 snapshot = self.members.recent_snapshot(message.chat_id, name=name, limit=count, before_id=anchor)
         except MemberError as error:
-            ctx.reply(message, str(error) + ("。人物绑定请由管理员维护。" if str(error) != USAGE else ""))
+            if str(error) == USAGE:
+                reply_in_voice(ctx, message, intent="说明该总结指令用法不对，准确保留两个可用命令和范围。",
+                               facts={"状态": "命令参数无效或缺失"}, verbatim=(USAGE,))
+            else:
+                reply_in_voice(ctx, message, intent="如实说明无法选择总结对象，人物绑定须由管理员维护。",
+                               facts={"选择结果": str(error), "谁能维护人物绑定": "管理员"}, required=("管理员",))
             return
         rows = snapshot.messages
         personality = ctx.personality(message)
         guard = lambda: ctx.response_guard(snapshot, personality)
         try:
             if not rows:
-                ctx.reply(message, "所选范围内没有可总结的聊天记录。", delivery_guard=guard)
+                reply_in_voice(ctx, message, intent="告诉群友所选范围没有可总结的原话，不编内容。",
+                               facts={"范围": "今天" if scope == "today" else "最近",
+                                      "要求条数": count if scope == "recent" else None, "可总结条数": 0},
+                               personality=personality, delivery_guard=guard)
                 return
-            summarizer = ChatSummarizer(ctx.llm_for(message, personality=personality),
+            summarizer = ChatSummarizer(ctx.llm_for(message, personality=personality, for_reply=True),
                                        chunk_chars=self.chunk_chars,
                                        display_timezone=ctx.display_timezone)
             summary = summarizer.summarize(snapshot, rows,
@@ -89,6 +98,8 @@ class Plugin:
         except LLMError as error:
             ctx.logger.warning("聊天总结失败：%s", error)
             try:
-                ctx.reply(message, "暂时无法生成聊天总结，请稍后重试。", delivery_guard=guard)
+                reply_in_voice(ctx, message, intent="说明这次总结没有生成，可以稍后发起新的总结，不承诺结果。",
+                               facts={"总结状态": "失败，尚无已核实结果"}, personality=personality,
+                               delivery_guard=guard)
             except SnapshotExpired:
                 pass

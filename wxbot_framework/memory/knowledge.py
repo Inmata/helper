@@ -588,11 +588,11 @@ class KnowledgeStore(KnowledgeAdminMixin):
         rows = db.execute("""SELECT m.id,m.text,m.sender_id FROM knowledge_sources s
             JOIN knowledge_items i ON i.id=s.item_id
             JOIN messages m ON m.id=s.message_id AND m.account=i.account AND m.room=i.room
-            WHERE s.item_id=:item AND m.bot_generated=0 AND m.context_kind<>'forwarded'
+            WHERE s.item_id=:item AND m.bot_generated=0 AND m.is_self=0 AND m.context_kind<>'forwarded'
             AND NOT EXISTS (
                 SELECT 1 FROM messages earlier
                 WHERE earlier.account=m.account AND earlier.room=m.room AND earlier.id<m.id
-                AND earlier.bot_generated=0 AND earlier.context_kind<>'forwarded'
+                AND earlier.bot_generated=0 AND earlier.is_self=0 AND earlier.context_kind<>'forwarded'
                 AND trim(earlier.text,:padding)=trim(m.text,:padding)
             )""", {"item": item_id, "padding": whitespace + "\u3000"})
         return {row["id"]: row["sender_id"] for row in rows if effective_text(row["text"])}

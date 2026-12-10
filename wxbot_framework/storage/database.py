@@ -43,6 +43,11 @@ class Database:
         return self._lock
 
     @property
+    def in_transaction(self):
+        with self._lock:
+            return self._depth > 0
+
+    @property
     def closed(self):
         return self._closed
 

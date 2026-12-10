@@ -2,6 +2,7 @@
 import json
 import threading
 import time
+from support.observed_reply import observed_reply
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,7 +40,7 @@ class ChatEvidenceTests(unittest.TestCase):
     def test_short_disagreement_checks_updated_public_status_and_blocks_stale_draft(self):
         self.plugin.tools = read_tool_options({})
         self.fixture.message("听说某公开公司的 CEO 已经卸任？")
-        self.fixture.members.record_bot_reply(ROOM, "没走，他还是 CEO。")
+        observed_reply(self.fixture.members, ROOM, "没走，他还是 CEO。")
         message = self.fixture.message("走了好几天了")
         answers = ["他没走，仍然是 CEO。", "公司11月12日的公告确认他已卸任，财务主管暂代。"]
 
@@ -234,8 +235,8 @@ class ChatEvidenceTests(unittest.TestCase):
         self.assertFalse(result.confirmed)
         reports.echo(ROOM, result.content, [request.sender_id])
         reports.echo(ROOM, result.content, [request.sender_id])
-        self.assertEqual(receipts(), [(source, "submitted", "两组浪向相交。")])
-        self.assertEqual(db.execute("SELECT count(*) FROM messages WHERE bot_generated=1").fetchone()[0], 1)
+        self.assertEqual(receipts(), [(source, "unconfirmed", "")])
+        self.assertEqual(db.execute("SELECT count(*) FROM messages WHERE bot_generated=1").fetchone()[0], 0)
         path = self.fixture.root / "late.json"
         item = reports.add(ROOM, result.content, [request.sender_id], time.monotonic(), {"report_path": str(path)})
         reports.echo(ROOM, result.content, [request.sender_id])
@@ -326,10 +327,10 @@ class ChatEvidenceTests(unittest.TestCase):
                     mapped = receiver.raw._map_message(echo)
                     self.assertEqual(bool(mapped.get("bot_generated")), event != "reconnect")
                     members.record(Message.from_native(11046, mapped, receiver.session_id))
-                expected = [unconfirmed[0], (ids[1], "submitted", body)] if event == "expired" else unconfirmed
+                expected = unconfirmed
                 self.assertEqual(receipts(), expected)
-                self.assertEqual(linked_replies(), [ids[1]] if event == "expired" else [])
-                self.assertEqual([item.confirmed for item in pending], [False, event == "expired"])
+                self.assertEqual(linked_replies(), [])
+                self.assertEqual([item.confirmed for item in pending], [False, False])
             if event in ("expired", "reconnect"):
                 return
             for index, path in enumerate(paths):
@@ -341,7 +342,7 @@ class ChatEvidenceTests(unittest.TestCase):
                 expected = [(source, "submitted", body) if i <= index and event not in ("reset", "clear") else unconfirmed[i]
                             for i, source in enumerate(ids)]
                 self.assertEqual(receipts(), expected)
-            self.assertEqual(linked_replies(), ids if event == "reports" else [])
+            self.assertEqual(linked_replies(), [])
 
     def test_manual_resend_skips_a_late_confirmed_part_and_respects_clear(self):
         waiter = ReplyWait(self.plugin._status)
@@ -359,6 +360,9 @@ class ChatEvidenceTests(unittest.TestCase):
             if clear:
                 self.fixture.members.clear(ROOM)
             reports.echo(ROOM, proof.content, [request.sender_id])
+            self.assertFalse(proof.confirmed)
+            # 本次请求自己的报告确认提交，避免手动补发重复提交第一段。
+            proof.confirm()
             resend = self.fixture.message("没收到，再发一次")
             before = list(self.fixture.backend.texts)
             self.assertTrue(waiter.resend(resend, self.ctx, resend.text))
@@ -421,17 +425,18 @@ class ChatEvidenceTests(unittest.TestCase):
                         pending.check_report()
                     else:
                         clear = "clear" in events
-                        cleared_before_confirmation = clear and events[0] == "clear"
-                        self.assertEqual(receipt(), ("unconfirmed", "") if cleared_before_confirmation
-                                         else ("submitted", first))
+                        reported = events.index("report") < events.index("resend") and (not clear or events.index("report") < events.index("clear"))
+                        self.assertEqual(receipt(), ("submitted", first) if reported else ("unconfirmed", ""))
                         resend = self.fixture.message("没收到，再发一次")
                         self.assertTrue(waiter.resend(resend, self.ctx, resend.text))
                         self.assertTrue(waiter.resend(resend, self.ctx, resend.text))
-                expected = [(ROOM, wire)] if clear else [(ROOM, wire), (ROOM, last)]
+                before_manual = events.index("report") < events.index("resend")
+                expected = [(ROOM, wire)] if clear else ([(ROOM, wire), (ROOM, last)] if before_manual else
+                                                         [(ROOM, wire),(ROOM, wire),(ROOM,last)])
                 self.assertEqual(self.fixture.backend.texts[before:], expected)
                 rows = db.execute("SELECT text FROM messages WHERE bot_generated=1 AND text IN (?, ?)",
                                   (first, last)).fetchall()
-                self.assertCountEqual([row[0] for row in rows], [] if clear else [first, last])
+                self.assertEqual(rows, [])
 
     def test_public_reviewer_outage_does_not_create_a_claim_about_missing_sources(self):
         self.plugin.tools = read_tool_options({})
@@ -484,7 +489,7 @@ class ChatEvidenceTests(unittest.TestCase):
         self.fixture.members.register("阿青", ROOM, "wxid_qing")
         self.fixture.message("我周末常去看展。", sender="wxid_qing", data={"sender_wechat_name": "确实"})
         self.fixture.message("他喜欢去打猎。", sender="wxid_other")
-        self.fixture.members.record_bot_reply(ROOM, "我没找到阿青的记录。")
+        observed_reply(self.fixture.members, ROOM, "我没找到阿青的记录。")
         message = self.fixture.message("他的微信昵称叫确实，按他自己的聊天记录分析。")
         prompts = []
 

@@ -150,7 +150,7 @@ def linked(k,room,r,a,v,claim):
         if abbr(a,cleaned) and re.search(r'照旧|原来的|不变|没变',cleaned):return True
     # Rephrased objects omitted in a later corroboration must have two independent native explicit antecedents.
     if (abbr(v,cleaned) and re.search(r'(?:坏的|用过的|用完的|旧的|新的|那些|这些|它们|剩下的)(?:就|要|都|仍|还|照旧|还是|直接)?(?:进|收|还|归|装|放|存|送|拿|交|在)',cleaned)):
-        history=[dict(x) for x in k.connection().execute("SELECT * FROM messages WHERE account=? AND room=? AND id<? AND bot_generated=0 AND context_kind<>'forwarded' ORDER BY id DESC LIMIT 48",(k.account,room,r['id']))]
+        history=[dict(x) for x in k.connection().execute("SELECT * FROM messages WHERE account=? AND room=? AND id<? AND bot_generated=0 AND is_self=0 AND context_kind<>'forwarded' ORDER BY id DESC LIMIT 48",(k.account,room,r['id']))]
         receipts=[x for x in private(k,room,history) if vote(x['text'],a,v,claim)]
         return len({x['sender_id'] for x in receipts})>=2 and len({q.norm(x['text']) for x in receipts})>=2
     return False

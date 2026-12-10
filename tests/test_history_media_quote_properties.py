@@ -35,7 +35,7 @@ class QuoteProperties(unittest.TestCase):
 
         spoken = (
             ("12345678901234567890", "12345678-abcd-4123-8abc-123456789abc", "今晚十点南门集合。"),
-            ("86234678901234567890", "87654321-dcba-4123-8abc-123456789abc", "我先去吃饭。"),
+            ("16234678901234567890", "87654321-dcba-4123-8abc-123456789abc", "我先去吃饭。"),
         )
         for order in ((0, 1), (1, 0)):
             with self.subTest(order=order):

@@ -67,7 +67,7 @@ def save_basis(db,id,p):
     if id and (p.about or p.answer_word):
         schema(db);db.execute("INSERT OR IGNORE INTO q4_basis VALUES(?,?,?)",(id,p.about,p.answer_word))
 def nearby(k,room,r):
-    return [dict(x) for x in k.connection().execute("""SELECT * FROM messages WHERE account=? AND room=? AND id<? AND bot_generated=0 AND context_kind<>'forwarded' ORDER BY id DESC LIMIT 3""",(k.account,room,r['id']))]
+    return [dict(x) for x in k.connection().execute("""SELECT * FROM messages WHERE account=? AND room=? AND id<? AND bot_generated=0 AND is_self=0 AND context_kind<>'forwarded' ORDER BY id DESC LIMIT 3""",(k.account,room,r['id']))]
 def direct_or_linked(k,room,r,a,v):
     if vote(r['text'],a,v):return True
     if _BAD.search(r['text']) or not _CONFIRM.search(r['text']):return False
@@ -77,7 +77,7 @@ def direct_or_linked(k,room,r,a,v):
         return bool(prev and vote(prev[0]['text'],a,v) and (tokenfit(a,r['text']) or tokenfit(v,r['text']) or re.search(r'^(?:我也)?(?:确认|同意|核对无误)[。！!]?$',r['text'])))
     if (tokenfit(v,r['text']) and re.search(r'(?:坏的|用过的|用完的|旧的|新的|那些|这些|它们|剩下的)(?:就|要|都|仍|还|照旧|还是|直接)?(?:进|收|还|归|装|放|存|送|拿|交|在)',r['text'])):
         # For nonadjacent short references, require two genuine local receipts, independently worded, from two senders.
-        history=k.connection().execute("SELECT text,sender_id FROM messages WHERE account=? AND room=? AND id<? AND bot_generated=0 AND context_kind<>'forwarded' ORDER BY id DESC LIMIT 48",(k.account,room,r['id'])).fetchall()
+        history=k.connection().execute("SELECT text,sender_id FROM messages WHERE account=? AND room=? AND id<? AND bot_generated=0 AND is_self=0 AND context_kind<>'forwarded' ORDER BY id DESC LIMIT 48",(k.account,room,r['id'])).fetchall()
         distinct=[x for x in history if vote(x['text'],a,v)]
         if len({x['sender_id'] for x in distinct})>=2 and len({norm(x['text']) for x in distinct})>=2:return True
     if not prev:return False
@@ -95,7 +95,7 @@ def group_sources(k,room,e,refs,about,answer,ceiling,*,repair,claim=""):
     if repair:
         # Original transcript is a source of possible votes, not a source of independent extra model counts.
         # Scan bounded backlog only; cannot read future, blocked user, commands/bot/forwarded or revoked epochs.
-        for r in k.connection().execute("""SELECT * FROM messages WHERE account=? AND room=? AND id<=? AND id>? AND bot_generated=0 AND context_kind<>'forwarded' ORDER BY id DESC LIMIT 80""",(k.account,room,ceiling,e['learning_floor'])):
+        for r in k.connection().execute("""SELECT * FROM messages WHERE account=? AND room=? AND id<=? AND id>? AND bot_generated=0 AND is_self=0 AND context_kind<>'forwarded' ORDER BY id DESC LIMIT 80""",(k.account,room,ceiling,e['learning_floor'])):
             ids.setdefault(r['id'],dict(r))
     from . import claimcheck as cc
     return [r for r in private(k,room,list(ids.values())) if not r['text'].lstrip().startswith('/') and r['id']>e['learning_floor'] and (cc.linked(k,room,r,about,answer,claim) if r['id'] in {x['id'] for x in refs} or r.get('reply_to') else cc.vote(r['text'],about,answer,claim))]

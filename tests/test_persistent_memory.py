@@ -314,7 +314,8 @@ class MemoryTests(unittest.TestCase):
     def test_worker_does_not_learn_control_or_robot_output(self):
         kb = self.kb()
         self.record("@机器人\u2005/绑定 新名字")
-        self.store.record(self.message("机器人自己编的话", data={"bot_generated": True}))
+        from support.observed_reply import observed_reply
+        observed_reply(self.store, ROOM, "机器人自己编的话")
         client = Mock()
         worker = MemoryWorker(kb, client)
         worker.process(ROOM, kb.batch(ROOM))

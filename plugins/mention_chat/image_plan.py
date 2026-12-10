@@ -343,7 +343,7 @@ class ImageEvidence:
                                                   since=evidence.now - timedelta(days=14))
             if not source or keyword and keyword.casefold() not in source[0]["text"].casefold():
                 continue
-            result.append({"图片编号": self._add(item["path"]), "发出时间": item["created_at"],
+            result.append({"图片编号": self._add(item["path"]), "本地提交时间（非群内送达证明）": item["created_at"],
                            "原请求": evidence.messages(self.ctx.members.label_speakers(source, evidence.room))[0]})
             if len(result) >= 5:
                 break

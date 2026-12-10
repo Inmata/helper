@@ -2,6 +2,7 @@
 import io
 import json
 import logging
+from support.observed_reply import observed_reply
 import unittest
 from contextlib import contextmanager
 from dataclasses import replace
@@ -624,7 +625,9 @@ class PlusOneTests(unittest.TestCase):
         self.speaker.planner.decide.assert_not_called()
         self.assertEqual(self.calls, [])
         saved = self.store.recent_rows(daily.ROOM, limit=1, include_bot=True)[0]
-        self.assertEqual((saved["text"], saved["bot_generated"]), (text, 1))
+        self.assertEqual((saved["text"], saved["bot_generated"]), (text, 0))
+        self.assertEqual(self.store.connection().execute("SELECT count(*) FROM messages WHERE bot_generated=1").fetchone()[0],0)
+        self.assertEqual(self.store.connection().execute("SELECT state FROM outbound_attempts ORDER BY id DESC LIMIT 1").fetchone()[0],"submitted")
         self.assertEqual(self.speaker.budget.count(daily.ROOM), 1)
 
     def test_same_member_different_text_and_bot_separator_do_not_repeat(self):
@@ -633,7 +636,7 @@ class PlusOneTests(unittest.TestCase):
         self.assertEqual(self.consider_due(), [False])
         self.enqueue("换个话题", daily.OTHER)
         self.assertEqual(self.consider_due(), [False])
-        self.store.record_bot_reply(daily.ROOM, "好耶")
+        observed_reply(self.store, daily.ROOM, "好耶")
         self.enqueue("好耶", daily.OTHER)
         self.assertEqual(self.consider_due(), [False])
         self.assertEqual(self.speaker.planner.decide.call_count, 3)

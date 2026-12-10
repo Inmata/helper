@@ -126,7 +126,7 @@ class MemoryWorker:
             rows = self.learning.batch(room, self.batch_size)
             if not rows:
                 continue
-            qualified = [row for row in rows if not row["bot_generated"] and effective_text(row["text"])]
+            qualified = [row for row in rows if not row["bot_generated"] and not row.get("is_self") and effective_text(row["text"])]
             if qualified and len(qualified) < self.batch_size and not immediate:
                 # 使用持久化的收取时间，不因为重启或上一次扫空而重置等待。
                 oldest = min(parse_utc(row["received_at"]) for row in qualified)
@@ -191,7 +191,7 @@ class MemoryWorker:
         with self.knowledge.lock:
             snapshot = self.learning.snapshot(room)
             epochs = snapshot["epochs"]
-            rows = [row for row in raw_rows if not row["bot_generated"] and effective_text(row["text"])]
+            rows = [row for row in raw_rows if not row["bot_generated"] and not row.get("is_self") and effective_text(row["text"])]
             rows = rc.eligible(self.knowledge,room,rows)
             fresh = {r['id'] for r in rows}
             earlier = rc.prior(self.knowledge,room,rows) if rows else []
@@ -341,7 +341,7 @@ class MemoryWorker:
             context_floor = db.execute("SELECT context_floor FROM chat_buffers WHERE account=? AND room=?",
                                        (members.account, room)).fetchone()[0]
             authors = [row[0] for row in db.execute(
-                """SELECT sender_id FROM messages WHERE account=? AND room=? AND id>? AND bot_generated=0
+                """SELECT sender_id FROM messages WHERE account=? AND room=? AND id>? AND bot_generated=0 AND is_self=0
                    AND context_kind<>'forwarded'
                    GROUP BY sender_id HAVING COUNT(*)>=30""",
                 (members.account, room, context_floor))]

@@ -208,6 +208,8 @@ class MemberStore:
         from .room_state import RoomStateStore
         from .turns import ConversationTurns
         from .profile_queries import ProfileQueries
+        from .outbound import OutboundLedger
+        self.outbound = OutboundLedger(self)
         self.transcript = ConversationHistory(self)
         self.room_state = RoomStateStore(self)
         self.turns = ConversationTurns()
@@ -318,9 +320,18 @@ class MemberStore:
         return self.transcript.reference_chain(snapshot, native_id, text)
 
     def record(self, message):
-        if message.is_image:
-            if message.is_group and not message.is_self and message.image_status == "ready" and message.image_path:
-                self.record_received_image(message)
+        if message.type != 1:
+            if (not message.is_group or not self.outbound.enabled(message.chat_id) or
+                    message.data.get("self_wxid", self.account) != self.account):
+                return False
+            media_kind = {3: "image", 34: "voice", 47: "sticker"}.get(message.type, str(message.type))
+            event = f"event:{message.sender_id}:{media_kind}:{message.session_id}:{message.sequence}" if message.session_id and message.sequence else ""
+            with self.transaction() as db:
+                self.outbound.observe(db, message.chat_id, media_kind, message.sender_id,
+                                      message.data.get("native_message_id"), event, message.image_path,
+                                      (message.data.get("image_metadata") or {}).get("md5", ""))
+                if message.is_image and not message.is_self and message.image_status == "ready" and message.image_path:
+                    self.record_received_image(message)
             return False
         # 落库与计入预算在同一把聊天记录锁内完成：发送守卫持有这把锁，
         # 守卫内发出的消息与随后到达的群友消息，在预算里的先后顺序与落库一致。
@@ -357,17 +368,14 @@ class MemberStore:
         return self.transcript.recent_rows(room, **options)
 
     def record_sent_image(self, room, path, md5, source_id=0):
-        with self.transaction() as db:
-            db.execute("""INSERT INTO sent_images(account,room,md5,path,created_at,source_id) VALUES(?,?,?,?,?,?)
-                ON CONFLICT(account,room,md5) DO UPDATE SET path=excluded.path,
-                created_at=excluded.created_at,source_id=excluded.source_id""",
-                (self.account, room, md5, str(path), self.now().isoformat(), source_id or 0))
+        # 兼容旧调用：只保留文件属于哪次本地请求；同一文件可被两个请求分别提交。
+        attempt = self.outbound.prepare(room, "image", str(path), source_id)
+        self.outbound.finish(attempt, True)
 
     def record_received_image(self, message):
         from ..recent_images import GROUP_IMAGES_PER_ROOM
-        native_id = str(message.data.get("native_message_id") or "")
-        if native_id == "0":
-            native_id = ""
+        from .outbound import native_key
+        native_id = native_key(message.data.get("native_message_id"))
         md5 = ((message.data.get("image_metadata") or {}).get("md5") or "").lower()
         if not (native_id or md5):
             return
@@ -383,18 +391,23 @@ class MemberStore:
     def received_image(self, room, native_id, md5):
         with self.database.lock:
             rows = self.connection().execute("""SELECT * FROM received_images WHERE account=? AND room=? AND
-                ((native_id<>'' AND native_id=?) OR (md5<>'' AND md5=?))
+                ((native_id<>'' AND native_id=?) OR (?='' AND md5<>'' AND md5=?))
                 ORDER BY (native_id<>'' AND native_id=?) DESC,id DESC""",
-                (self.account, room, native_id, md5, native_id))
+                (self.account, room, native_id, native_id, md5, native_id))
             return next((dict(row) for row in rows if Path(row["path"]).is_file()), None)
 
     def sent_images(self, room):
-        with self.database.lock:
-            return [dict(row) for row in self.connection().execute(
-                """SELECT * FROM sent_images WHERE account=? AND room=? AND source_id > COALESCE(
-                    (SELECT context_floor FROM chat_buffers WHERE account=sent_images.account AND room=sent_images.room),0)
-                    ORDER BY created_at DESC LIMIT 64""",
-                (self.account, room))]
+        """本地生成且尝试提交的文件，不证明消息送达。保留旧版的文件记录供查素材。"""
+        if not self.outbound.enabled(room):
+            return []
+        with self.transaction() as db:
+            gen = self.outbound.generation(db, room)
+            return [dict(row) for row in db.execute("""SELECT body AS path,'' AS md5,created_at,source_id
+                FROM outbound_attempts WHERE account=? AND room=? AND generation=? AND kind='image' AND body<>''
+                AND source_id>0 UNION ALL SELECT path,md5,created_at,source_id FROM sent_images
+                WHERE account=? AND room=? AND source_id>COALESCE((SELECT context_floor FROM chat_buffers
+                WHERE account=? AND room=?),0) ORDER BY created_at DESC LIMIT 64""",
+                (self.account,room,gen,self.account,room,self.account,room))]
 
     def label_speakers(self, rows, room):
         return self.transcript.label_speakers(rows, room)
@@ -410,6 +423,8 @@ class MemberStore:
 
     def close(self):
         """关闭共用连接；由装配方在停止流程末尾调用。"""
+        from ..recent_images import RECENT_IMAGES
+        RECENT_IMAGES.unbind_observer(self)
         self.database.close()
 
     def history(self, name, room=None, *, limit=100, since=None):

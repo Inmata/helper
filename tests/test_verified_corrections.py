@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 from contextlib import nullcontext
 import json
+from support.observed_reply import observed_reply
 import unittest
 from unittest.mock import Mock, patch
 
@@ -114,7 +115,7 @@ class VerifiedCorrectionTests(unittest.TestCase):
         return self.store.record(ROOM, {**payload, **changes}, 1)
 
     def test_message_learns_from_fetched_primary_source_then_answers_another_member_after_clear(self):
-        self.members.record_bot_reply(ROOM, "黄仁勋仍是英伟达CEO。")
+        observed_reply(self.members, ROOM, "黄仁勋仍是英伟达CEO。")
         with (patch.object(MentionTools, "search", return_value=ToolResult("search", True, "SEC 8-K " + URL)) as search,
               patch.object(self.fixture.magpie, "fetch", return_value=MagpieResult(SOURCE)) as fetch):
             self.send("你搞错了，黄仁勋已经辞职了。")
@@ -142,7 +143,7 @@ class VerifiedCorrectionTests(unittest.TestCase):
         self.seed(subject="英伟达", subject_key="英伟达", relation="临时ceo", kind="状态", names=("英伟达", "Colette Kress"),
                   phrases=("谁接班", "后来谁掌舵"), statement="2026年11月17日，Colette Kress仍是英伟达临时CEO。")
         anchor = self.fixture.message("英伟达高管离任后的安排有什么变化？")
-        self.members.record_bot_reply(ROOM, "公司有临时安排。", source_id=self.members.message_id(anchor))
+        observed_reply(self.members, ROOM, "公司有临时安排。", source_id=self.members.message_id(anchor))
         self.fixture.message("待会儿点什么外卖？", sender="wxid_other")
         self.model.replies = ["Colette Kress当时担任临时CEO。"]
         self.send("那接他班的是谁？", sender="wxid_next",
@@ -172,7 +173,7 @@ class VerifiedCorrectionTests(unittest.TestCase):
     def test_bound_members_can_correct_their_own_preference(self):
         today = self.members.now().date().isoformat()
         self.members.register("阿青", ROOM, "wxid_qing")
-        self.members.record_bot_reply(ROOM, "阿青现在还在打网球。")
+        observed_reply(self.members, ROOM, "阿青现在还在打网球。")
         self.model.proposal = {"范围": "本群", "对象": "阿青", "关系": "运动偏好", "类别": "状态",
                                "事实": "阿青现在改玩羽毛球。", "消息编号": 2, "依据类型": "本人",
                                "生效日期": today, "资料确认至": today, "常见问法": ["阿青平常玩什么"]}
@@ -260,7 +261,7 @@ class VerifiedCorrectionTests(unittest.TestCase):
 
     def test_admin_decision_can_be_confirmed_directly_but_ordinary_account_cannot_set_it(self):
         self.members.owner_wxid = "wxid_host"
-        self.members.record_bot_reply(ROOM, "夜骑在东门集合。")
+        observed_reply(self.members, ROOM, "夜骑在东门集合。")
         self.model.proposal = {"范围": "本群", "对象": "夜骑", "关系": "集合地点", "事实": "这次夜骑在北门集合。",
                                "类别": "状态", "消息编号": 2, "依据类型": "群决定", "常见问法": ["夜骑在哪碰头"]}
         self.model.replies = ["是北门。", "夜骑到北门碰头。"]
@@ -281,7 +282,7 @@ class VerifiedCorrectionTests(unittest.TestCase):
         self.assertEqual([fact.statement for fact in self.store.list(ROOM)], [saved.statement])
 
     def test_version_fact_can_be_learned_and_reused_without_inventing_a_date(self):
-        self.members.record_bot_reply(ROOM, "Python 3.14 自由线程仍是实验性的。")
+        observed_reply(self.members, ROOM, "Python 3.14 自由线程仍是实验性的。")
         self.model.proposal = {"范围": "公开", "对象": "Python 3.14", "关系": "自由线程支持状态",
                                "事实": "Python 3.14 的自由线程构建已获官方支持，仍是可选项。",
                                "类别": "限定事实", "适用范围": "Python 3.14 自由线程构建",

@@ -1,5 +1,6 @@
 import json
 import time
+from support.observed_reply import observed_reply
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -25,7 +26,7 @@ class MaterialProperties(unittest.TestCase):
                     members.register("方脸", fixtures.ROOM, "wxid_fang")
                     evidence.fixture.message("验证应当从接口开始。", sender="wxid_member")
                     evidence.fixture.message("验证应当优先完整流程。", sender="wxid_fang")
-                    members.record_bot_reply(fixtures.ROOM, "验证结果还要附原始输出。")
+                    observed_reply(members, fixtures.ROOM, "验证结果还要附原始输出。")
                     message = evidence.fixture.message(question)
                     history = dict(zip(("topic", "person", "bot"), votes), material=0, none=1 - sum(votes))
                     judge = evidence.ctx._jev = Mock()

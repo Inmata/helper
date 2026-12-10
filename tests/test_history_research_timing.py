@@ -76,7 +76,7 @@ for request in sys.stdin.buffer:
 
         db = scene.members.connection()
         actual = [row[0] for row in db.execute("SELECT text FROM messages WHERE bot_generated=1 ORDER BY id")]
-        self.assertEqual(actual, [text for _, text in accepted[True]])
+        self.assertEqual(actual, [])  # 接单不是群内观察。
         has_receipts = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reply_receipts'"
         ).fetchone()

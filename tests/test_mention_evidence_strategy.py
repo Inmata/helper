@@ -4,6 +4,7 @@ from datetime import timedelta
 import json
 import logging
 import time
+from support.observed_reply import observed_reply
 import unittest
 from unittest.mock import patch
 
@@ -37,7 +38,7 @@ class StrategyTests(unittest.TestCase):
         for who, text in [(daily.CAT, "先去北门"), (daily.OTHER, "我提北门"), (daily.CAT, "也可换时间"), (daily.OTHER, "等通知")]:
             self.say(text, who)
         self.say("[合并转发] 北门", data={"context_kind": "forwarded"})
-        self.store.record_bot_reply(daily.ROOM, "北门")
+        observed_reply(self.store, daily.ROOM, "北门")
         ev = self.question()
         self.say("提问后北门")
         ev.bounds = {"speaker": "member"}
@@ -124,7 +125,7 @@ class StrategyTests(unittest.TestCase):
         self.say("北门旧安排", daily.CAT)
         self.now += timedelta(days=45)
         self.say("北门有雨棚", daily.CAT)
-        self.store.record_bot_reply(daily.ROOM, "那就到雨棚下面集合")
+        observed_reply(self.store, daily.ROOM, "那就到雨棚下面集合")
         self.store.reset_context(daily.ROOM)
         ev = self.question("以前群里怎么商量集合地点的？")
         self.say("北门后来改造了", daily.CAT)

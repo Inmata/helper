@@ -1,5 +1,6 @@
 import json
 import logging
+from support.observed_reply import observed_reply
 import unittest
 from contextlib import nullcontext
 from unittest.mock import Mock
@@ -19,7 +20,7 @@ class IdentityEvidenceProperties(unittest.TestCase):
                     for number in range(expected):
                         evidence.fixture.message(f"验证记录 {number}。", sender="wxid_qing")
                     evidence.fixture.message("随便聊点别的。", sender="wxid_qing")
-                    members.record_bot_reply(fixtures.ROOM, "机器人也说了一句验证。")
+                    observed_reply(members, fixtures.ROOM, "机器人也说了一句验证。")
                     message = evidence.fixture.message("统计本群旧记录中群友提到验证的总次数")
                     model = Mock()
                     observations = []

@@ -671,7 +671,8 @@ def replay(args, source, cases, events, home, *, echo_first=False):
                                    data={"bot_generated": True, "dispatch_to_plugins": False})
                     receiver.ingress(echo)
                     rows = app.members.recent_rows(room, include_bot=True, limit=1)
-                    if rows and rows[0]["bot_generated"] and rows[0]["text"] == text:
+                    if (rows and rows[0]["is_self"] and rows[0]["sender_id"] == BOT and rows[0]["session_id"] == echo.session_id
+                            and rows[0]["sequence"] == echo.sequence and rows[0]["text"] == text):
                         events.emit(key, "echo_before_confirm", reply_to=rows[0]["reply_to"])
 
                 receiver.before_confirm = receive_echo

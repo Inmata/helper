@@ -26,6 +26,12 @@ class PluginContext:
         self._jev = None
         self._magpie = None
         self._members = member_store
+        from ..messaging.delivery import ServiceFacade
+        from ..conversation.members import MemberStore
+        if type(service) is ServiceFacade and isinstance(member_store, MemberStore):
+            service.outbound = member_store.outbound
+            from ..recent_images import RECENT_IMAGES
+            RECENT_IMAGES.bind_observer(member_store)
         self._knowledge = knowledge_store
         self._room_state = room_state_store
         self.display_timezone = display_timezone
@@ -86,19 +92,7 @@ class PluginContext:
         return self._magpie
 
     def send_text(self, chat_id, text):
-        sent = self._service.send_text(chat_id, text)
-        if sent:
-            self._record_bot_reply(chat_id, text)
-        return sent
-
-    def _record_bot_reply(self, chat_id, text, *, voice_id=""):
-        """成功发出的机器人回复也进入聊天记录，供多轮对话引用自己的上一轮。"""
-        if self._members is None:
-            return
-        try:
-            self._members.record_bot_reply(chat_id, text, voice_id=voice_id)
-        except Exception:
-            self.logger.debug("机器人回复未能落库：chat_id=%s", chat_id)
+        return self._service.send_text(chat_id, text)
 
     def personality(self, message):
         from ..conversation.personality import PersonalityState
@@ -179,13 +173,10 @@ class PluginContext:
                     output = text if result else ""
                     if result and (not source or source > floor):
                         if kind == "image":
-                            from ..recent_images import RECENT_IMAGES
-                            image = RECENT_IMAGES.sent(room, members.account, path)
-                            members.record_sent_image(room, image.path, image.md5, source)
-                            output = image.md5
-                        elif text:
-                            members.record_bot_reply(room, text, voice_id=result.client_message_id if kind == "voice" else "",
-                                                     source_id=target)
+                            # 只描述提交给发送接口的文件；还不能说群里出现了这张图。
+                            from pathlib import Path
+                            import hashlib
+                            output = hashlib.md5(Path(path).read_bytes()).hexdigest()
                     status = "submitted" if result else ("not_submitted" if isinstance(result, TextNotSubmitted) else "unconfirmed")
                     row = db.execute("""INSERT INTO reply_receipts(account,room,source_id,generation,revision,kind,status,output,created_at)
                         VALUES(?,?,?,?,?,?,?,?,?)""", (members.account, room, source, generation,
@@ -206,8 +197,6 @@ class PluginContext:
                                     (SELECT 1 FROM chat_buffers WHERE account=? AND room=? AND
                                     (generation<>? OR (?<>0 AND context_floor>=?)))""",
                                     (text, row, members.account, room, generation, source, source))
-                                if updated.rowcount:
-                                    members.record_bot_reply(room, text, source_id=target)
                             if updated.rowcount:
                                 emit("backend_receipt", **delivery, status="submitted", late=True,
                                      boundary_ns=confirmation)
@@ -216,4 +205,11 @@ class PluginContext:
                     result.on_confirmation(confirmed)
             except Exception:
                 self.logger.exception("发送结果未能登记：会话=%s 类型=%s 接口确认=%s", room, kind, bool(result))
+        def metadata():
+            budget = CURRENT.get()
+            source = source_id or (budget.source_id if budget is not None else 0)
+            if not source and self._members is not None:
+                source = self._members.message_id(message) or 0
+            return source, str(path) if kind == "image" else text
+        record._outbound_metadata = metadata
         return record

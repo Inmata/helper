@@ -82,6 +82,7 @@ class ImageJob:
     edit: bool = False
     delivered_at: float = 0
     delivered_path: str = ""
+    submitted_number: str = ""
     bind_delivered: bool = False
     raw_create: bool = False
     plan: object = None
@@ -145,11 +146,18 @@ class ImageReply:
         self._status.submit(message, ctx, facts, personality=job.personality, guard=guard,
                             question=question, receipt_deadline=receipt_deadline, send_status=send_status)
 
+    @staticmethod
+    def _sync_observed(job):
+        if job and job.submitted_number and job.stage in ("submitted","complete"):
+            ok = job.ctx.members.outbound.confirmed_image(job.message.chat_id,job.submitted_number,job.source_id)
+            job.stage = "complete" if ok else "submitted"
+
     def recent_task(self, message):
         with self._lock:
             job = self._jobs.get(turn_key(message))
             if not job:
                 return None
+            self._sync_observed(job)
             if job.stage == "complete":
                 elapsed = message.received_at - job.delivered_at
                 if not 0 <= elapsed <= FOLLOW_SECONDS:
@@ -185,6 +193,7 @@ class ImageReply:
         with self._lock:
             if self._jobs.get(member) is not job:
                 return True
+            self._sync_observed(job)
             can_resume = job.stage in ("failed", "expired") and job.task_id
             retry = text.strip(" ？?！!。") in ("重试", "再试一次") or "重试" in text
             resuming = retry and can_resume and member not in self._members and len(self._members) < 3
@@ -199,7 +208,7 @@ class ImageReply:
                   "needs_input": "已发出追问，等待补充信息" if job.question_text else "缺少素材，补充提示尚未确认发出",
                   "submitting": "提交生成请求",
                   "waiting": "等待生成服务返回图片", "sending": "提交图片到群聊",
-                  "complete": "已发图到本群",
+                  "submitted": "图片已交给发送接口，群里是否出现还未确认", "complete": "已发图到本群",
                   "failed": "生图失败", "expired": "等待超时", "cancelled": "任务取消",
                   "delivery_unknown": "图片发送结果不明，已停止补发"}
         if resuming:
@@ -241,6 +250,7 @@ class ImageReply:
             last_job = self._jobs.get(member)
         previous = ""
         just_delivered = False
+        self._sync_observed(last_job)
         if last_job and 0 < message.received_at - last_job.message.received_at <= 1800:
             try:
                 with last_job.guard():
@@ -749,11 +759,16 @@ class ImageReply:
         with job.guard():
             pass
         job.stage = "sending"
-        if not job.ctx.reply_image(job.message, str(result.path), delivery_guard=job.guard,
-                                   source_id=job.source_id, revision=len(job.revisions)):
+        from wxbot_framework.messaging.message import IdentifiedSubmission
+        submission = job.ctx.reply_image(job.message, str(result.path), delivery_guard=job.guard,
+                                         source_id=job.source_id, revision=len(job.revisions))
+        if not submission:
             raise RuntimeError("图片未提交")
         with self._lock:
             job.delivered_path = str(Path(result.path).resolve())
             job.delivered_at = time.monotonic()
-            job.stage = "complete"
-        job.ctx.logger.info("生图已发送：消息=%s task=%s remote=%s", job.source_id, job.filename, job.task_id)
+            job.stage = "submitted"
+            if isinstance(submission, IdentifiedSubmission) and submission.kind == "image":
+                job.submitted_number = submission.native_message_id
+                self._sync_observed(job)
+        job.ctx.logger.info("生图已提交发送，群内出现尚未确认：消息=%s task=%s remote=%s", job.source_id, job.filename, job.task_id)

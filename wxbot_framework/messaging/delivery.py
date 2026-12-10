@@ -13,13 +13,15 @@ from .text_receipts import TextNotSubmitted
 logger = logging.getLogger("TextSend")
 
 
-def _complete(send, receipt):
+def _complete(send, receipt, ledger=None, attempt=0):
     try:
         result = send()
     except (OSError, RuntimeError):
         if receipt is not None:
             receipt(False)
         raise
+    if ledger is not None:
+        ledger.finish(attempt, result)
     if receipt is not None:
         receipt(result)
     return result
@@ -31,10 +33,18 @@ class ServiceFacade:
     def __init__(self, *, text_delay=None):
         self._lock = threading.RLock()
         self._send_lock = threading.Lock()
+        self.outbound = None
         self._backend = None
         self._available = False
         self._cancel = threading.Event()
         self.text_delay = TextSendDelay.from_config(text_delay)
+
+    def _prepare(self, target, kind, body, receipt):
+        if self.outbound is None:
+            return 0
+        metadata = getattr(receipt, "_outbound_metadata", None)
+        source, body = metadata() if callable(metadata) else (0, body)
+        return self.outbound.prepare(target, kind, body, source)
 
     def bind(self, backend):
         with self._lock:
@@ -82,10 +92,13 @@ class ServiceFacade:
                 with self._lock:
                     self._check_pending(backend, cancel)
                     with delivery_guard() if delivery_guard is not None else nullcontext():
+                        ticket = self._prepare(to_wxid, "text", content, receipt)
                         try:
                             result = (backend.send_at_text(to_wxid, content, _mentions) if _mentions
                                       else backend.send_text(to_wxid, content))
                         except TextNotSubmitted as error:
+                            if self.outbound is not None:
+                                self.outbound.finish(ticket, error)
                             if attempt == 0:
                                 continue
                             result = error
@@ -93,6 +106,8 @@ class ServiceFacade:
                             if receipt is not None:
                                 receipt(False)
                             raise
+                        if self.outbound is not None:
+                            self.outbound.finish(ticket, result)
                         if receipt is not None:
                             receipt(result)
                         return result
@@ -117,7 +132,8 @@ class ServiceFacade:
             if not self._available or self._backend.session_id != expected_session:
                 raise RuntimeError("消息所属的微信连接已结束，跳过旧会话回复")
             with delivery_guard() if delivery_guard is not None else nullcontext():
-                return _complete(lambda: self._backend.send_image(room_wxid, path), receipt)
+                return _complete(lambda: self._backend.send_image(room_wxid, path), receipt, self.outbound,
+                                 self._prepare(room_wxid, "image", str(path), receipt))
 
     def send_voice(self, chat_id, path, *, expected_session=None, delivery_guard=None, receipt=None):
         validate_target(chat_id)
@@ -130,7 +146,8 @@ class ServiceFacade:
             if not callable(send):
                 raise CapabilityError("当前后端尚未开放语音条发送")
             with delivery_guard() if delivery_guard is not None else nullcontext():
-                return _complete(lambda: send(chat_id, path), receipt)
+                return _complete(lambda: send(chat_id, path), receipt, self.outbound,
+                                 self._prepare(chat_id, "voice", "", receipt))
 
     def _check_pending(self, backend, cancel):
         if cancel.is_set() or not self._available or self._backend is not backend or self._cancel is not cancel:

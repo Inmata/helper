@@ -199,6 +199,12 @@ class VoiceRuntime(unittest.TestCase):
 
     def echo_bot(self, body, nid=QID):
         self.assertTrue(self.native.send_text(ROOM, body))
+        # This fixture means *the bot actually said this*. Model a sender with explicit ID,
+        # independent of the content-based dispatch suppression below.
+        from wxbot_framework.messaging.message import IdentifiedSubmission
+        ledger = self.ctx.members.outbound
+        ticket = ledger.prepare(ROOM,"text",body)
+        ledger.finish(ticket,IdentifiedSubmission("text",str(nid)))
         message = self.send(body, sender=BOT, nid=nid)
         self.assertTrue(message.data.get("bot_generated"))
         return message

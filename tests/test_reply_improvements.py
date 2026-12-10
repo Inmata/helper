@@ -3,6 +3,7 @@ import hashlib
 import json
 import threading
 import time
+from support.observed_reply import observed_reply
 import unittest
 from contextlib import closing, nullcontext
 from dataclasses import replace
@@ -187,21 +188,21 @@ class ReplyImprovements(unittest.TestCase):
     def test_self_correction_reads_own_scoped_records_and_revises_the_denial(self):
         original_time = self.now
         self.now -= timedelta(days=15)
-        self.store.record_bot_reply(daily.ROOM, "太早：我说过要选小林")
+        observed_reply(self.store, daily.ROOM, "太早：我说过要选小林")
         self.now += timedelta(days=8)
-        self.store.record_bot_reply(daily.ROOM, "清空前：我说过要选小林")
+        observed_reply(self.store, daily.ROOM, "清空前：我说过要选小林")
         self.store.reset_context(daily.ROOM)
         self.now += timedelta(days=1)
         original = "非让我选的话，那我选小林，嫁过去就能蹭饭。"
-        self.store.record_bot_reply(daily.ROOM, original, voice_id="18123")
-        self.store.record_bot_reply(daily.OTHER_ROOM, "别群：我说过要选小林")
-        self.new_store(account="wxid_second_bot").record_bot_reply(daily.ROOM, "别账号：我说过要选小林")
+        observed_reply(self.store, daily.ROOM, original, voice_id="18123")
+        observed_reply(self.store, daily.OTHER_ROOM, "别群：我说过要选小林")
+        observed_reply(self.new_store(account="wxid_second_bot"), daily.ROOM, "别账号：我说过要选小林")
         self.store.record(self.message("群友复述：我说过要选小林", sequence=1))
         self.now = original_time
         message = self.message("@机器人\u2005你之前说结婚就选小林", sequence=2,
                                data={"is_at_self": True, "at_members": (daily.ROBOT,)})
         self.store.record(message)
-        self.store.record_bot_reply(daily.ROOM, "未来：我说过要选小林")
+        observed_reply(self.store, daily.ROOM, "未来：我说过要选小林")
         self.assertEqual([row["text"] for row in self.store.own_replies(self.store.conversation_snapshot(message))], [original])
 
         plugin = MentionPlugin()
@@ -245,7 +246,7 @@ class ReplyImprovements(unittest.TestCase):
 
     def test_correction_keeps_requesters_actual_words_and_bots_later_retelling(self):
         self.store.record(self.message("不如我农村户口", sequence=1))
-        self.store.record_bot_reply(daily.ROOM, "他自称农村户口。")
+        observed_reply(self.store, daily.ROOM, "他自称农村户口。")
         current = self.message("我啥时候是农村户口", sequence=2)
         self.store.record(current)
         self.backend.send_at_text = lambda room, text, ids: self.backend.send_text(room, text)
@@ -271,9 +272,9 @@ class ReplyImprovements(unittest.TestCase):
         self.assertIn("按那句转述了", self.backend.sent[-1][1])
 
     def test_own_reply_lookback_uses_the_message_time_without_context_reset(self):
-        self.store.record_bot_reply(daily.ROOM, "早于窗口")
+        observed_reply(self.store, daily.ROOM, "早于窗口")
         self.now += timedelta(seconds=1)
-        self.store.record_bot_reply(daily.ROOM, "恰好在窗口内")
+        observed_reply(self.store, daily.ROOM, "恰好在窗口内")
         self.now += timedelta(days=14)
         current = self.message("你以前是不是说过", sequence=4)
         self.store.record(current)
@@ -318,7 +319,7 @@ class ReplyImprovements(unittest.TestCase):
 
     def test_rank_correction_rejects_the_invented_motive(self):
         original = "1600 分妥妥的高手分段啦！"
-        self.store.record_bot_reply(daily.ROOM, original)
+        observed_reply(self.store, daily.ROOM, original)
         current = self.message("全球前十万就是高手是吧", sequence=7,
                                data={"quote": {"fromusr": daily.ROBOT, "ref_type": "1", "text": original}})
         self.store.record(current)

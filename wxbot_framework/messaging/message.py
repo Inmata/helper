@@ -13,6 +13,13 @@ class CapabilityError(NotImplementedError):
 
 
 @dataclass(frozen=True)
+class IdentifiedSubmission:
+    """可选发送端合同：本次提交明确返回的服务器编号，不代表已看到群内消息。"""
+    kind: str
+    native_message_id: str
+
+
+@dataclass(frozen=True)
 class VoiceSubmission:
     client_message_id: str = ""
 

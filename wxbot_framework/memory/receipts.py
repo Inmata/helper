@@ -10,7 +10,7 @@ def eligible(k,room,rows):
 def prior(k,room,rows):
     # Keep a modest recent transcript visible when source votes arrive apart. Never allow an older message to create a new entry without a new, supporting citation.
     db=k.connection()
-    old=db.execute("SELECT * FROM messages WHERE account=? AND room=? AND id<? AND id>COALESCE((SELECT context_floor FROM chat_buffers WHERE account=messages.account AND room=messages.room),0) AND bot_generated=0 AND context_kind<>'forwarded' ORDER BY id DESC LIMIT 40",(k.account,room,min(r['id'] for r in rows))).fetchall()
+    old=db.execute("SELECT * FROM messages WHERE account=? AND room=? AND id<? AND id>COALESCE((SELECT context_floor FROM chat_buffers WHERE account=messages.account AND room=messages.room),0) AND bot_generated=0 AND is_self=0 AND context_kind<>'forwarded' ORDER BY id DESC LIMIT 40",(k.account,room,min(r['id'] for r in rows))).fetchall()
     used=sum(len(x['text'].encode()) for x in rows);out=[]
     for r in reversed(eligible(k,room,[dict(z) for z in old if effective_text(z['text'])])):
         if len(out)>=18 or used>10000:break

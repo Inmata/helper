@@ -38,7 +38,9 @@ class ConversationHistory:
         members = self.members
         with self._lock:
             day, start, _ = self._day_bounds()
-            if day == self._active_day:
+            if day == self._active_day and members.connection().execute(
+                    "SELECT count(*) FROM chat_buffers WHERE account=? AND local_day=?",
+                    (members.account, day)).fetchone()[0] >= len(members.groups):
                 return False
             with members.transaction() as db:
                 for room in members.groups:
@@ -47,6 +49,7 @@ class ConversationHistory:
                         generation=chat_buffers.generation+? WHERE chat_buffers.local_day<>excluded.local_day""",
                                (members.account, room, day, int(members.daily_clear)))
                     if members.daily_clear:
+                        members.outbound.scrub(db, room, old_generations_only=True)
                         db.execute("""DELETE FROM messages WHERE account=? AND room=?
                             AND replace(received_at,'+00:00','Z')<?""",
                                    (members.account, room, iso_utc(start)))
@@ -60,6 +63,7 @@ class ConversationHistory:
         with self._lock:
             self.rollover()
             with members.transaction() as db:
+                members.outbound.scrub(db, room)
                 count = db.execute("DELETE FROM messages WHERE account=? AND room=?",
                                    (members.account, room)).rowcount
                 db.execute("UPDATE chat_buffers SET generation=generation+1 WHERE account=? AND room=?",
@@ -110,6 +114,8 @@ class ConversationHistory:
                 item["speaker"] = f"P{number}"
                 item["speaker_name"] = (item["speaker_name"] or members.safe_wechat_name(item["sender_id"], room)
                                         or f"未绑定成员{number}")
+                if item["is_self"] and item["sender_id"] == members.account:
+                    item["speaker_name"] = "本账号（无法区分手发或机器人）"
                 messages.append(item)
             return GroupChatSnapshot(room, day, state[0], tuple(messages))
 
@@ -204,33 +210,27 @@ class ConversationHistory:
             db.execute("INSERT OR IGNORE INTO room_members(account,room,wxid) VALUES(?,?,?)",
                        (members.account, message.chat_id, message.sender_id))
             quote = message.data.get("quote") or {}
-            if (quote.get("voice_client_id") and quote.get("svrid") and
-                    members.account in (quote.get("chatusr"), quote.get("fromusr"))):
-                # 首次引用同时携带客户端 UUID 和服务器编号，后续直接按服务器编号查找。
-                db.execute("""UPDATE messages SET context_message_id=?
-                    WHERE account=? AND room=? AND context_message_id=? AND context_kind='voice' AND bot_generated=1""",
-                    (quote["svrid"], members.account, message.chat_id, quote["voice_client_id"]))
+            import_kind = message.data.get("context_kind", "")
+            kind = "voice" if import_kind == "voice" else "text"
+            event = f"event:{message.sender_id}:{kind}:{message.session_id}:{message.sequence}" if message.sequence else ""
+            native_id, first_seen = members.outbound.observe(db, message.chat_id, kind, message.sender_id,
+                                                          message.data.get("native_message_id"), event)
+            if native_id and message.sequence:
+                prior = db.execute("""SELECT id,context_message_id FROM messages WHERE account=? AND room=?
+                    AND session_id=? AND sequence=? AND sender_id=? AND context_kind=? AND context_message_id IS NULL""",
+                    (members.account,message.chat_id,message.session_id,message.sequence,message.sender_id,import_kind)).fetchone()
+                if prior and not prior["context_message_id"] and first_seen:
+                    db.execute("UPDATE OR IGNORE messages SET context_message_id=? WHERE id=?", (native_id,prior["id"]))
+                    members.outbound.link_observation(db,message.chat_id,native_id)
+                    return False
+            if not first_seen:
+                return False
+            members.outbound.voice_reference(db, message.chat_id, quote)
             now = iso_utc(members.now())
-            if message.data.get("bot_generated"):
-                # 原生回显可能带 "@昵称 " 标签行或尾部空白；落库的是裸正文，几种形式都要比对。
-                variants = {message.text, message.text.strip()}
-                first, sep, rest = message.text.partition("\n")
-                if sep and first.startswith("@") and " " in first:
-                    variants.update((rest, rest.strip()))
-                echoes = [value for value in variants if value]
-                if echoes:
-                    placeholders = ",".join("?" for _ in echoes)
-                    cutoff = members.now() - timedelta(seconds=120)
-                    echo = db.execute(f"""SELECT 1 FROM messages WHERE account=? AND room=? AND bot_generated=1
-                        AND text IN ({placeholders}) AND replace(received_at,'+00:00','Z')>=? LIMIT 1""",
-                        (members.account, message.chat_id, *echoes, iso_utc(cutoff))).fetchone()
-                    if echo:
-                        return False
             db.execute("""UPDATE room_members SET first_seen=COALESCE(first_seen,?),last_seen=?
                 WHERE account=? AND room=? AND wxid=?""",
                        (now, now, members.account, message.chat_id, message.sender_id))
             kind = message.data.get("context_kind", "")
-            native_id = str(message.data.get("native_message_id") or "")
             parent = None
             if quote.get("svrid") and quote["svrid"] != "0":
                 parent = db.execute("""SELECT id FROM messages WHERE account=? AND room=? AND context_message_id=?""",
@@ -240,8 +240,10 @@ class ConversationHistory:
                  context_kind,reply_to) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (members.account, message.chat_id, message.sender_id, message.text,
                  now, message.session_id, message.sequence,
-                 int(message.is_self), int(bool(message.data.get("bot_generated"))),
+                 int(message.is_self), 0,
                  native_id if native_id and native_id != "0" else None, kind, parent["id"] if parent else 0))
+            if native_id:
+                members.outbound.link_observation(db,message.chat_id,native_id)
             return result.rowcount > 0
 
     def context_text(self, room, message_id):
@@ -249,17 +251,17 @@ class ConversationHistory:
         with self._lock:
             row = members.connection().execute("""
                 SELECT m.text FROM messages m JOIN chat_buffers b ON m.account=b.account AND m.room=b.room
-                WHERE m.account=? AND m.room=? AND m.context_message_id=? AND m.id>b.context_floor""",
+                WHERE m.account=? AND m.room=? AND m.context_message_id=? AND m.id>b.context_floor AND m.session_id<>'bot-reply'""",
                 (members.account, room, message_id)).fetchone()
             return row[0] if row else ""
 
     def reference_chain(self, snapshot, native_id, text):
-        """明确引用优先匹配真实消息编号，其次匹配唯一原文，带回实际被答的问题。"""
+        """引用指定编号时必须命中；未提供编号时才可匹配唯一原文，带回实际被答的问题。"""
         if not native_id and not text:
             return ()
         options = dict(before_id=snapshot.anchor_id, context=True, limit=2, include_bot=True)
         matched = self.recent_rows(snapshot.room, reference=(native_id, ""), **options) if native_id else []
-        if not matched and text:
+        if not native_id and text:
             matched = self.recent_rows(snapshot.room, reference=("", text), **options)
         if len(matched) != 1:
             return ()
@@ -270,46 +272,23 @@ class ConversationHistory:
         return (*parents, selected)
 
     def record_bot_reply(self, room, text, *, voice_id="", source_id=0):
-        """把成功发出的机器人回复按真实时间落库，供多轮对话承接自己刚才的话。"""
-        members = self.members
-        if not members.history_enabled or room not in members.groups:
-            return False
+        """兼容老调用方：报告提交，不等于实际群发言。"""
+        from ..messaging.message import VoiceSubmission
+        ledger = self.members.outbound
         if not isinstance(text, str) or not text.strip():
             return False
-        with self._lock:
-            self.rollover()
-            with members.transaction() as db:
-                moment = members.now()
-                now = iso_utc(moment)
-                if voice_id:
-                    result = db.execute("""INSERT OR IGNORE INTO messages
-                        (account,room,sender_id,text,received_at,session_id,sequence,is_self,bot_generated,
-                         context_message_id,context_kind,reply_to) VALUES(?,?,?,?,?,'bot-reply',0,1,1,?,'voice',?)""",
-                        (members.account, room, members.account, text.strip(), now, voice_id, source_id))
-                    return result.rowcount > 0
-                # 原生回显可能先于这里落库；已有回显时不再补一条裸正文。
-                # 逐行取回再按去空白后的正文比对，避免尾部换行或 LIKE 通配符误判。
-                echoes = db.execute("""SELECT text FROM messages WHERE account=? AND room=?
-                    AND bot_generated=1 AND session_id<>'bot-reply'
-                    AND replace(received_at,'+00:00','Z')>=?""",
-                    (members.account, room, iso_utc(moment - timedelta(seconds=120)))).fetchall()
-                wanted = text.strip()
-                for row in echoes:
-                    candidate = row["text"].strip()
-                    first, sep, rest = candidate.partition("\n")
-                    if sep and first.startswith("@") and " " in first:
-                        candidate = rest.strip()
-                    if candidate == wanted:
-                        return False
-                result = db.execute("""INSERT INTO messages
-                    (account,room,sender_id,text,received_at,session_id,sequence,is_self,bot_generated,reply_to)
-                    VALUES(?,?,?,?,?,?,0,1,1,?)""",
-                    (members.account, room, members.account, text.strip(), now, "bot-reply", source_id))
-                return result.rowcount > 0
+        ticket = ledger.prepare(room, "voice" if voice_id else "text", text, source_id)
+        ledger.finish(ticket, VoiceSubmission(voice_id) if voice_id else True)
+        return bool(ticket)
 
     def _message_row(self, message):
         members = self.members
         with self._lock:
+            from .outbound import native_key
+            number = native_key(message.data.get("native_message_id"))
+            if number:
+                return members.connection().execute("""SELECT id,received_at FROM messages WHERE account=? AND room=?
+                    AND sender_id=? AND context_message_id=?""", (members.account,message.chat_id,message.sender_id,number)).fetchone()
             return members.connection().execute("""SELECT id,received_at FROM messages WHERE account=? AND room=?
                 AND sender_id=? AND session_id=? AND sequence=? AND text=? ORDER BY id DESC LIMIT 1""",
                 (members.account, message.chat_id, message.sender_id, message.session_id,
@@ -334,7 +313,7 @@ class ConversationHistory:
             raise MemberError("查询需要已启用的群，条数应为 1—5000")
         with self._lock:
             self.rollover()
-            sql = "SELECT * FROM messages WHERE account=? AND room=?"
+            sql = "SELECT * FROM messages WHERE account=? AND room=? AND session_id<>'bot-reply'"
             if not include_bot:
                 sql += " AND bot_generated=0"
             values = [members.account, room]
@@ -419,7 +398,7 @@ class ConversationHistory:
             stamp, = db.execute("SELECT received_at FROM messages WHERE id=?", (snapshot.anchor_id,)).fetchone()
             since = iso_utc(parse_utc(stamp) - timedelta(days=14))
             rows = db.execute("""SELECT id, received_at, text, context_kind, context_message_id, reply_to FROM messages
-                WHERE account=? AND room=? AND sender_id=? AND bot_generated=1 AND id<?
+                WHERE account=? AND room=? AND sender_id=? AND bot_generated=1 AND session_id<>'bot-reply' AND id<?
                 AND id>(SELECT context_floor FROM chat_buffers WHERE account=? AND room=?)
                 AND replace(received_at,'+00:00','Z')>=? ORDER BY id DESC""",
                 (account, room, account, snapshot.anchor_id, account, room, since))
@@ -450,6 +429,7 @@ class ConversationHistory:
         with self._lock:
             self.rollover()
             with members.transaction() as db:
+                members.outbound.scrub(db, room)
                 db.execute("UPDATE chat_buffers SET generation=generation+1,context_floor=? WHERE account=? AND room=?",
                            (self.latest_id(room), members.account, room))
 

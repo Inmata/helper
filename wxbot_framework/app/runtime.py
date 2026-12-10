@@ -31,6 +31,10 @@ class BotApplication:
         self.display_timezone = self.config.get("display_timezone", "Asia/Shanghai")
         self.service = ServiceFacade(text_delay=self.config.get("text_send_delay"))
         self.members = MemberStore.from_config(self.config, self.store.path.parent)
+        self.service.outbound = self.members.outbound if self.members is not None else None
+        if self.members is not None:
+            from ..recent_images import RECENT_IMAGES
+            RECENT_IMAGES.bind_observer(self.members)
         self.knowledge = (KnowledgeStore(self.members, display_timezone=self.display_timezone)
                           if self.members is not None else None)
         self.room_state = self.members.room_state if self.members is not None else None

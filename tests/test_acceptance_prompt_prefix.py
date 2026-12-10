@@ -80,9 +80,12 @@ class PromptPrefixTests(unittest.TestCase):
             native = {"native_message_id": str(index), "sender_wechat_name": NAMES[sender]}
             if index in (5, 9):
                 sender = "wxid_robot"
+                from wxbot_framework.messaging.message import IdentifiedSubmission
+                ticket = self.store.outbound.prepare(room,"voice",record_text(index))
+                self.store.outbound.finish(ticket,IdentifiedSubmission("voice",str(index)))
                 native = {"native_message_id": str(index), "context_kind": "voice", "bot_generated": True}
             msg = Message(record_text(index), room, sender_id=sender, is_group=True,
-                          sequence=index, session_id="prefix", data=native)
+                          sequence=index, session_id="prefix", is_self=sender == self.store.account, data=native)
             self.assertTrue(self.store.record(msg))
             self.source[index] = msg
 

@@ -126,7 +126,8 @@ class RecentImagesTests(unittest.TestCase):
         image(index, message_id=1, md5=MD5)
         image(index, message_id=2, md5="0" * 32)
         self.assertEqual(index.quoted(ROOM, svrid="2", md5=MD5).native_message_id, "2")
-        self.assertEqual(index.quoted(ROOM, svrid="999", md5=MD5).native_message_id, "1")
+        self.assertIsNone(index.quoted(ROOM, svrid="999", md5=MD5))
+        self.assertEqual(index.quoted(ROOM, md5=MD5).native_message_id, "1")
         self.assertIsNone(index.quoted(ROOM, svrid="999", md5="1" * 32))
         self.assertIsNone(index.quoted("other@chatroom", svrid="1"))
 
@@ -602,7 +603,7 @@ class MentionToolsTests(unittest.TestCase):
         index = RecentImages(clock=Clock(10))
         image(index, message_id=77, sender=OTHER, md5=MD5, path="C:/images/q.png")
         jev = FakeJev(vision=0.0, search=0.0)
-        outcome, magpie = self.run_tools("哈哈", index=index, jev=jev, quote={"ref_type": "3", "svrid": "1", "image_md5": MD5})
+        outcome, magpie = self.run_tools("哈哈", index=index, jev=jev, quote={"ref_type": "3", "svrid": "77", "image_md5": MD5})
         self.assertEqual(magpie.images[0][0], "C:/images/q.png")
         self.assertNotIn("vision", [kind for kind, _ in jev.calls])
         self.assertTrue(outcome.results[0].ok)

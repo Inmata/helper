@@ -156,14 +156,17 @@ class AnnouncementQueue:
                 (k.account, notice["room"], notice["id"], status, timestamp))
             return row.lastrowid
 
-    def _already_sent(self, notice):
+    def _prior_status(self, notice):
         """历史记录里已确认发送成功的公告，下次启动不再重复。"""
         k = self.knowledge
         with k.lock:
             row = k.connection().execute(
                 "SELECT status FROM startup_notices WHERE account=? AND room=? AND notice_id=?",
                 (k.account, notice["room"], notice["id"])).fetchone()
-        return bool(row) and row[0] == "sent"
+        return row[0] if row else ""
+
+    def _already_sent(self, notice):
+        return self._prior_status(notice) == "sent"
 
     def pending(self):
         """本次运行是否仍有未确认发送的公告；发送失败待下次启动重试也算。"""
@@ -174,8 +177,8 @@ class AnnouncementQueue:
         k, session = self.knowledge, self.service.session_id
         if notice["id"] in self._successful or notice["id"] in self._attempted:
             return False
-        if not force and self._already_sent(notice):
-            logger.info("公告跳过：此前已发送成功（%s）", notice["id"])
+        if not force and self._prior_status(notice) in ("sending","unknown","sent"):
+            logger.info("公告跳过：先前已尝试且未证明失败，不自动重复提交（%s）", notice["id"])
             return False
         if not session:
             logger.info("公告暂缓：微信会话尚未就绪（%s）", notice["id"])
@@ -189,10 +192,11 @@ class AnnouncementQueue:
         try:
             success = self.service.send_text(
                 notice["room"], announcement_text(notice, self.contributors), expected_session=session)
-            status = "sent" if success else "unknown"
+            from ..messaging.text_receipts import TextNotSubmitted
+            status = "sent" if success else ("not_submitted" if isinstance(success,TextNotSubmitted) else "unknown")
             if success:
                 self._successful.add(notice["id"])
-                logger.info("公告已发送：%s -> %s", notice["id"], notice["room"])
+                logger.info("公告已提交发送：%s -> %s", notice["id"], notice["room"])
             else:
                 logger.warning("公告结果待确认：%s", notice["id"])
             return bool(success)

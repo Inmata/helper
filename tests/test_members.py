@@ -2,6 +2,7 @@
 import json
 import logging
 import threading
+from support.observed_reply import observed_reply
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -125,7 +126,7 @@ class MemberTests(unittest.TestCase):
         self.store.bind("成员乙", ROOM, JING)
         self.store.record(self.message("报名名单是我发的", sender=SMALL, sequence=1))
         self.store.record(self.message("我只是提醒看名单", sequence=2))
-        self.store.record_bot_reply(ROOM, "小号和成员乙别名是同一个人，是他发的。")
+        observed_reply(self.store, ROOM, "小号和成员乙别名是同一个人，是他发的。")
         correction = self.message("不是小号发的吗？", sequence=3)
         self.store.record(correction)
 
@@ -149,7 +150,7 @@ class MemberTests(unittest.TestCase):
             with self.subTest(sender=sender):
                 self.store.reset_context(ROOM)
                 self.store.record(self.message(request, sender=sender, sequence=2 * index + 1))
-                self.store.record_bot_reply(ROOM, reply)
+                observed_reply(self.store, ROOM, reply)
                 followup = self.message("兄弟，咱俩都是爷们！", sender=sender, sequence=2 * index + 2)
                 self.store.record(followup)
 
@@ -267,7 +268,8 @@ class MemberTests(unittest.TestCase):
             self.store.record(self.message("@成员乙群名 \n回复", sender=ROBOT, is_self=True, sequence=2,
                                           data={"bot_generated": True}))
             rows = self.store.recent_rows(ROOM, limit=10, include_bot=True)
-            self.assertEqual([row["text"] for row in rows], ["回复"])
+            self.assertEqual([row["text"] for row in rows], ["@成员乙群名 \n回复"])
+            self.assertEqual([row["bot_generated"] for row in rows], [0])
         finally:
             service.close()
 
@@ -319,9 +321,9 @@ class MemberTests(unittest.TestCase):
         # 单条 SQL 执行到 6000 条指令就中断，翻遍旧记录会超过这个预算。
         db.set_progress_handler(lambda: 1, 6000)
         try:
-            self.assertFalse(self.store.record_bot_reply(ROOM, "先收到回显"))
+            self.assertTrue(self.store.record_bot_reply(ROOM, "先收到回显"))
             self.assertTrue(self.store.record_bot_reply(ROOM, "历史消息"))
-            self.assertFalse(self.store.record(echo("历史消息", 2)))
+            self.assertTrue(self.store.record(echo("历史消息", 2)))
         finally:
             db.set_progress_handler(None, 0)
 

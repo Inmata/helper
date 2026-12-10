@@ -1,4 +1,4 @@
-"""文本回执迟到时，只凭本次请求的报告或唯一匹配的微信回显确认。"""
+"""文本回执迟到时，只能凭本次请求自己的报告确认提交。"""
 from collections import deque
 from dataclasses import dataclass, field
 import json
@@ -25,7 +25,7 @@ class PendingText:
     started: float
     report_path: str = ""
     confirmed: bool = False
-    _callback: object = field(default=None, repr=False)
+    _callbacks: list = field(default_factory=list, repr=False)
     _lock: object = field(default_factory=Lock, repr=False)
 
     def __bool__(self):
@@ -35,7 +35,7 @@ class PendingText:
     def on_confirmation(self, callback):
         with self._lock:
             if not self.confirmed:
-                self._callback = callback
+                self._callbacks.append(callback)
                 return
         callback()
 
@@ -44,9 +44,13 @@ class PendingText:
             if self.confirmed:
                 return
             self.confirmed = True
-            callback, self._callback = self._callback, None
-        if callback is not None:
-            callback()
+            callbacks, self._callbacks = self._callbacks, []
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception("迟到的提交结果未能登记")
 
     def check_report(self):
         if self.confirmed or not self.report_path:
@@ -82,9 +86,7 @@ class RecentTextSubmissions:
         with self._lock:
             matches = [item for item in self._items if item.target == target and item.content == content
                        and now - item.started <= TEXT_RECEIPT_SECONDS]
-        exact = [item for item in matches if item.mentions == tuple(mentions)]
-        if len(exact) == 1:
-            exact[0].confirm()
+        # 同一账号还能在手机上手发相同文字。相似性只供既有分发抑制，不得推进发送状态。
         return bool(matches)
 
     def check_reports(self):

@@ -3,6 +3,7 @@ import json
 import sys
 import threading
 import time
+from support.observed_reply import observed_reply
 import unittest
 from datetime import timedelta
 from unittest.mock import Mock, patch
@@ -129,7 +130,7 @@ class FixedPersonalityTests(unittest.TestCase):
     def test_playful_personality_reaches_text_and_voice_generation(self):
         plugin, provider = self.setup_fixed_voice("【文字】再夸两句，我爱听。")
         self.store.set_personality(ROOM, "俏皮")
-        self.store.record_bot_reply(ROOM, "你还好意思说，真笨。")
+        observed_reply(self.store, ROOM, "你还好意思说，真笨。")
         plugin.on_message(self.chat("你真聪明，打字回我", sequence=100), self.ctx)
         self.assertTrue(provider.call_args.args[0].startswith(PLAYFUL_PROMPT))
         self.assertNotIn(CHAT_STYLE_PROMPT, provider.call_args.args[0])
@@ -216,10 +217,10 @@ class FixedPersonalityTests(unittest.TestCase):
         plugin.voice_reply._voices = ("星瞳",)
         plugin.voice_reply._local = Mock()
         plugin.voice_reply._local.synthesize.return_value = b"test-audio"
-        self.store.record_bot_reply(ROOM, "骂人的话一句都不带念的哈")
+        observed_reply(self.store, ROOM, "骂人的话一句都不带念的哈")
         for sequence, original in enumerate(("你这个扎啤，真是笑死我了。", "卧槽，这波操作真牛逼。"), 100):
             with self.subTest(original=original):
-                self.backend.send_voice.return_value = VoiceSubmission(f"test-voice-{sequence}")
+                self.backend.send_voice.return_value = VoiceSubmission(f"12345678-abcd-4123-8abc-{sequence:012d}")
                 provider.reset_mock()
                 provider.return_value = "【语音】" + original
                 question = "用语音念：" + original
@@ -234,9 +235,19 @@ class FixedPersonalityTests(unittest.TestCase):
                 self.assertIn("对方明确表示不舒服或要求停止时收住", system)
                 plugin.voice_reply._local.synthesize.assert_called_with("星瞳", original)
                 self.backend.send_voice.assert_called_with(ROOM, b"test-audio")
-                saved = self.store.recent_rows(ROOM, limit=1, include_bot=True)[0]
+                self.witness_spoken()
+                saved = self.store.recent_rows(ROOM, sender_id=ROBOT, limit=1, include_bot=True)[0]
                 self.assertEqual((saved["text"], saved["context_kind"]), (original, "voice"))
         self.assertEqual(self.backend.sent, [])
+
+    def witness_spoken(self):
+        pending = self.store.connection().execute("""SELECT id,client_id FROM outbound_attempts WHERE
+            account=? AND room=? AND kind='voice' AND state='submitted' AND client_id<>'' ORDER BY id""",
+            (self.store.account,ROOM)).fetchall()
+        for attempt,token in pending:
+            self.store.record(self.message("刚才那条语音",sequence=60000+attempt,
+                data={"quote":{"ref_type":"34","svrid":str(80000+attempt),"chatusr":self.store.account,
+                               "fromusr":ROOM,"voice_client_id":token}}))
 
     def setup_fixed_voice(self, reply="普通回答。"):
         provider = Mock(return_value=reply)
@@ -244,7 +255,7 @@ class FixedPersonalityTests(unittest.TestCase):
         plugin = self.setup_chat(provider)
         self.ctx.capabilities = frozenset({"voice.send"})
         self.backend.send_voice = Mock(side_effect=lambda *args: VoiceSubmission(
-            f"voice-{self.backend.send_voice.call_count}"))
+            f"12345678-abcd-4123-8abc-{self.backend.send_voice.call_count:012d}"))
         plugin.voice_reply._voices = ("星瞳",)
         plugin.voice_reply._local = Mock(warming_up=False)
         plugin.voice_reply._local.synthesize.return_value = b"audio"
@@ -283,7 +294,8 @@ class FixedPersonalityTests(unittest.TestCase):
         self.assertEqual(self.backend.send_voice.call_count, 2)
         self.assertEqual(self.backend.sent, [])
         self.assertIsNone(self.store.room_state.get(ROOM, REPLY_FEATURE))
-        saved = self.store.recent_rows(ROOM, limit=1, include_bot=True)[0]
+        self.witness_spoken()
+        saved = self.store.recent_rows(ROOM, sender_id=ROBOT, limit=1, include_bot=True)[0]
         self.assertEqual((saved["text"], saved["context_kind"]), (original, "voice"))
         provider.assert_not_called()
         self.assertEqual(self.ctx._jev.noul.call_count, 2)
@@ -634,6 +646,7 @@ class FixedPersonalityTests(unittest.TestCase):
         self.assertGreater(len(spoken), 1)
         self.assertTrue(all(0 < len(part) <= 80 and "\n" not in part for part in spoken))
         self.assertEqual("".join(spoken).replace(" ", ""), text.replace("\n", ""))
+        self.witness_spoken()
         rows = self.store.recent_rows(ROOM, limit=20, include_bot=True, sender_id=ROBOT)
         voice_rows = [row for row in rows if row["context_kind"] == "voice"]
         self.assertEqual(len(voice_rows), len(spoken))
@@ -722,7 +735,7 @@ class FixedPersonalityTests(unittest.TestCase):
         for number in range(12):
             self.store.record(self.message(f"前文{number}", sequence=number + 1))
         self.store.record(self.message("/档案"))
-        self.store.record(self.message("机器人输出", data={"bot_generated": True}))
+        observed_reply(self.store, ROOM, "机器人输出")
         msg = self.chat()
         self.store.record(self.message("后来才收到", sequence=101))
         self.assertEqual([row["text"] for row in self.store.conversation_snapshot(msg).messages],
@@ -731,7 +744,12 @@ class FixedPersonalityTests(unittest.TestCase):
     def test_robot_reply_is_saved_and_reused_as_assistant_context(self):
         provider = Mock(return_value="B 是这样来的。")
         plugin = self.setup_chat(provider)
+        from wxbot_framework.messaging.message import IdentifiedSubmission, Message
+        self.backend.send_at_text = lambda *args: IdentifiedSubmission("text","45422")
         plugin.on_message(self.chat("A 是什么？", sequence=10), self.ctx)
+        self.assertNotIn("B 是这样来的。",[r["text"] for r in self.store.recent_rows(ROOM,include_bot=True)])
+        self.store.record(Message("B 是这样来的。", ROOM, sender_id=ROBOT, is_self=True, is_group=True,
+                          sequence=10001,session_id=self.backend.session_id,data={"native_message_id":"45422"}))
         stored = self.store.recent_rows(ROOM, include_bot=True)
         self.assertIn("B 是这样来的。", [row["text"] for row in stored])
         plugin.on_message(self.chat("那你为什么觉得 B 是这样？", sequence=11), self.ctx)
@@ -890,7 +908,7 @@ class FixedPersonalityTests(unittest.TestCase):
 
     def test_detail_request_calls_the_main_model_once_with_full_history(self):
         self.store.record(self.message("前面聊了甲", sequence=1))
-        self.store.record(self.message("机器人说过乙", sequence=2, data={"bot_generated": True}))
+        observed_reply(self.store, ROOM, "机器人说过乙")
         provider = Mock(return_value="详细回答。")
         plugin = self.setup_chat(provider)
         ask = "请详细展开学吉他的步骤，继续展开也可以"

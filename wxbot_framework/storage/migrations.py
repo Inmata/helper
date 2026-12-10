@@ -13,6 +13,23 @@ BASE_SCHEMA = """
         source_id INTEGER NOT NULL, generation INTEGER NOT NULL, revision INTEGER NOT NULL,
         kind TEXT NOT NULL, status TEXT NOT NULL, output TEXT NOT NULL, created_at TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS reply_receipts_by_source ON reply_receipts(account,room,source_id,id);
+    CREATE TABLE IF NOT EXISTS outbound_attempts (
+        id INTEGER PRIMARY KEY, account TEXT NOT NULL, room TEXT NOT NULL, generation INTEGER NOT NULL,
+        kind TEXT NOT NULL, source_id INTEGER NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL,
+        created_at TEXT NOT NULL, client_id TEXT NOT NULL DEFAULT '', native_id TEXT NOT NULL DEFAULT '',
+        provider_id TEXT NOT NULL DEFAULT '');
+    CREATE INDEX IF NOT EXISTS outbound_by_provider ON outbound_attempts(account,room,generation,provider_id)
+        WHERE provider_id<>'';
+    CREATE INDEX IF NOT EXISTS outbound_by_client ON outbound_attempts(account,room,kind,client_id) WHERE client_id<>'';
+    CREATE TABLE IF NOT EXISTS observed_events (
+        id INTEGER PRIMARY KEY, account TEXT NOT NULL, room TEXT NOT NULL, generation INTEGER NOT NULL,
+        event_key TEXT NOT NULL, local_event TEXT NOT NULL DEFAULT '', native_id TEXT NOT NULL, kind TEXT NOT NULL, sender TEXT NOT NULL,
+        path TEXT NOT NULL DEFAULT '', md5 TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+        UNIQUE(account,room,event_key));
+    CREATE INDEX IF NOT EXISTS observations_by_local ON observed_events(account,room,local_event) WHERE local_event<>'';
+    CREATE TABLE IF NOT EXISTS observed_voice_refs (
+        account TEXT NOT NULL, room TEXT NOT NULL, generation INTEGER NOT NULL, client_id TEXT NOT NULL,
+        native_id TEXT NOT NULL, UNIQUE(account, room, generation, client_id, native_id));
     CREATE TABLE IF NOT EXISTS sent_images (
         account TEXT NOT NULL, room TEXT NOT NULL, md5 TEXT NOT NULL, path TEXT NOT NULL,
         created_at TEXT NOT NULL, source_id INTEGER NOT NULL DEFAULT 0,
@@ -39,8 +56,7 @@ BASE_SCHEMA = """
         sequence INTEGER NOT NULL, is_self INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS messages_by_member ON messages(account, room, sender_id, id);
     CREATE INDEX IF NOT EXISTS messages_by_room ON messages(account, room, id);
-    CREATE UNIQUE INDEX IF NOT EXISTS messages_by_sequence
-        ON messages(account, session_id, sequence) WHERE sequence > 0;
+
     CREATE TABLE IF NOT EXISTS chat_buffers (
         account TEXT NOT NULL, room TEXT NOT NULL, local_day TEXT NOT NULL,
         generation INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,room));
@@ -184,6 +200,11 @@ def initialize_base_schema(db):
             db.execute("UPDATE messages SET context_kind='voice' WHERE context_message_id IS NOT NULL")
     if "reply_to" not in columns:
         db.execute("ALTER TABLE messages ADD COLUMN reply_to INTEGER NOT NULL DEFAULT 0")
+    sequence_index = db.execute("SELECT sql FROM sqlite_master WHERE name='messages_by_sequence'").fetchone()
+    if sequence_index and "context_message_id IS NULL" not in sequence_index[0]:
+        db.execute("DROP INDEX messages_by_sequence")
+    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS messages_by_sequence ON messages(account, room, sender_id,
+        context_kind, session_id, sequence) WHERE sequence > 0 AND context_message_id IS NULL""")
     db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS messages_by_context ON messages(account, room, context_message_id)
                   WHERE context_message_id IS NOT NULL""")
     if "context_floor" not in {row["name"] for row in db.execute("PRAGMA table_info(chat_buffers)")}:

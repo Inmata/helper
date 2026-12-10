@@ -4,6 +4,7 @@ import json
 import logging
 import threading
 import time
+from support.observed_reply import observed_reply
 import unittest
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -78,6 +79,12 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
+def fixture_number(label):
+    # Descriptive fixture names stay readable; the application only sees a valid WeChat-shaped numeric ID.
+    import hashlib
+    return str(label) if str(label).isdecimal() else str(int(hashlib.sha256(str(label).encode()).hexdigest()[:15],16))
+
+
 class Backend:
     session_id = "connection-one"
 
@@ -94,7 +101,13 @@ class Backend:
 
     def send_image(self, room, path):
         self.images.append((room, Path(path).read_bytes()))
-        return self.image_success
+        if not self.image_success:
+            return self.image_success
+        # This suite exercises follow-up on images actually seen in the group, not a boolean submit alone.
+        from wxbot_framework.messaging.message import IdentifiedSubmission
+        number = str(9000000000 + len(self.images))
+        RECENT_IMAGES.sent(room, "wxid_robot", path, svrid=number)
+        return IdentifiedSubmission("image",number)
 
     def stop(self):
         return {"dll_unloaded": True}
@@ -198,6 +211,9 @@ class ImageGenerationTests(unittest.TestCase):
 
     def message(self, text="/生图 水彩橘猫", *, sender="wxid_member", **changes):
         self.sequence += 1
+        if changes.get("data",{}).get("quote",{}).get("svrid"):
+            data = changes["data"]
+            changes["data"] = {**data,"quote":{**data["quote"],"svrid":fixture_number(data["quote"]["svrid"])}}
         message = Message(text, ROOM, sender_id=sender, is_group=True, sequence=self.sequence,
                           session_id=self.backend.session_id, **changes)
         self.members.record(message)
@@ -973,7 +989,7 @@ class ImageGenerationTests(unittest.TestCase):
     def reference_fixture(self, native_id, *, sender="wxid_member", status="ready"):
         path = self.root / f"reference-{native_id}.png"
         path.write_bytes(PNG)
-        data = {"chat_id": ROOM, "sender_id": sender, "native_message_id": native_id,
+        data = {"chat_id": ROOM, "sender_id": sender, "native_message_id": fixture_number(native_id),
                 "image_status": status, "image_path": str(path)}
         RECENT_IMAGES.note(data)
         return path, data
@@ -1795,11 +1811,11 @@ class ImageGenerationTests(unittest.TestCase):
 
     def test_plan_can_follow_its_original_reply_into_relevant_group_history(self):
         self.message("灯会路线旧版走西门", sender="wxid_festival")
-        self.members.record_bot_reply(ROOM, "灯会路线旧版建议走西门")
+        observed_reply(self.members, ROOM, "灯会路线旧版建议走西门")
         self.members.clear(ROOM)
         self.members.register("阿青", ROOM, "wxid_festival")
         self.message("灯会走北门，经过石桥，再到灯廊", sender="wxid_festival")
-        self.members.record_bot_reply(ROOM, "灯会路线可以画成三站地图，具体地点按阿青最终确认的为准")
+        observed_reply(self.members, ROOM, "灯会路线可以画成三站地图，具体地点按阿青最终确认的为准")
         for i in range(10):
             self.message(f"其他话题第{i}条", sender="wxid_other")
         request = self.message("/生图 按你以前建议的画法，把那晚群里商量的灯会路线画出来")

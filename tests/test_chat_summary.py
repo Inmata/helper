@@ -2,6 +2,7 @@
 import json
 import logging
 import threading
+from support.observed_reply import observed_reply
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -153,9 +154,10 @@ class DailySummaryTests(unittest.TestCase):
         self.assertEqual(len(self.store.today_group_snapshot(ROOM).messages), 1005)
 
     def test_bot_output_stored_but_excluded_from_member_summary(self):
-        self.store.record(self.message("机器人输出", data={"bot_generated": True}))
+        observed_reply(self.store, ROOM, "机器人输出")
         self.store.record(self.message("自己手机的话"))
-        self.assertEqual(len(self.store.history("测试成员", ROOM)), 2)
+        self.assertEqual(len(self.store.history("测试成员", ROOM)), 1)
+        self.assertEqual(len(self.store.recent_rows(ROOM, include_bot=True)), 2)
         self.assertEqual([r["text"] for r in self.snapshot().messages], ["自己手机的话"])
 
     def test_summary_uses_current_room_and_actual_id_and_filters_commands(self):
@@ -302,7 +304,7 @@ class DailySummaryTests(unittest.TestCase):
         self.store.record(self.message("未绑定者接话", sender="wxid_unbound"))
         self.store.record(self.message("主人手机说话", sender=ROBOT, is_self=True))
         self.store.record(self.message("测试成员再说"))
-        self.store.record(self.message("机器人输出", sender=ROBOT, is_self=True, data={"bot_generated": True}))
+        observed_reply(self.store, ROOM, "机器人输出")
         self.store.record(self.message("另一个群", room=OTHER_ROOM))
         other = self.new_store("wxid_second_robot")
         other.record(self.message("另一个账号的记录"))

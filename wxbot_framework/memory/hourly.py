@@ -296,13 +296,7 @@ class HourlyScheduler:
 
         def send(part):
             # 每一段都过 delivery_guard（后续段并入插话检测）；发出一段就记录一段，插话丢弃时只记录已发出的部分。
-            sent = self.service.send_text(room, part, expected_session=session, delivery_guard=guard)
-            if sent:
-                try:
-                    self.members.record_bot_reply(room, part)
-                except Exception as error:
-                    logger.warning("主动发言已发出但未能落库：room=%s error=%s", room, type(error).__name__)
-            return sent
+            return self.service.send_text(room, part, expected_session=session, delivery_guard=guard)
 
         try:
             result = utter(text, tier=CHAT, byte_budget=1023, send_at=send, interjected=gate, result=outcome)

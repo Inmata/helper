@@ -58,10 +58,10 @@ def has_anchor(members, message, source, aliases=()):
         top=members.message_id(message)
         if not top:return False
         flags=members.connection().execute(
-            "SELECT bot_generated,sender_id,session_id,text FROM messages WHERE account=? AND room=? AND id<? "
+            "SELECT bot_generated,sender_id,session_id,text,is_self FROM messages WHERE account=? AND room=? AND session_id<>'bot-reply' AND id<? "
             "AND id>COALESCE((SELECT context_floor FROM chat_buffers WHERE account=? AND room=?),0) "
             "ORDER BY id DESC LIMIT ?",(members.account,message.chat_id,top,members.account,message.chat_id,HISTORY))
-        return any(r[0] or (r[1]==message.sender_id and r[2]==message.session_id and _own_invocation(r[3],aliases)) for r in flags)
+        return any(r[0] or (r[4] and r[1] == members.account and r[2] == message.session_id) or (r[1]==message.sender_id and r[2]==message.session_id and _own_invocation(r[3],aliases)) for r in flags)
 
 def build_scene(members, message, snapshot, text, source, aliases=()):
     if snapshot.room != message.chat_id or not snapshot.anchor_id:
@@ -72,7 +72,7 @@ def build_scene(members, message, snapshot, text, source, aliases=()):
     # record_bot_reply uses the bot-reply sentinel, not the native session id. Its
     # parent must prove same-session provenance; do not import an unaffiliated echo.
     bounded=[r for r in window if _safe(r,session,anchor) or
-             (r.get("session_id")=="bot-reply" and r.get("bot_generated") and r.get("reply_to") in roots
+             (r.get("session_id")=="observed-voice" and r.get("bot_generated") and r.get("reply_to") in roots
               and 0<r["id"]<anchor and r.get("context_kind")!="forwarded")]
     try:
         now=parse_utc(snapshot.anchor_time)
@@ -95,7 +95,7 @@ def build_scene(members, message, snapshot, text, source, aliases=()):
     except (ValueError,TypeError,KeyError):return None
     if target and not any(x['id']==target['id'] for x in bounded):
         bounded=[target,*bounded]
-    if not source and not any(r.get("bot_generated") or
+    if not source and not any(r.get("bot_generated") or (r.get("is_self") and r["sender_id"] == members.account) or
             (r["sender_id"]==message.sender_id and _own_invocation(r["text"],aliases)) for r in bounded):
         return None
     if source=="quote" and not (target and target.get("bot_generated")):source=None
@@ -104,7 +104,8 @@ def build_scene(members, message, snapshot, text, source, aliases=()):
     tagmap[message.sender_id]=snapshot.speaker_tag or tagmap.get(message.sender_id,"本轮发言者")
     rows={r['id']:r for r in bounded}; lookup={}
     for i,r in rows.items():
-        speaker="机器人" if r.get('bot_generated') else tagmap.get(r['sender_id'],'群友')
+        speaker=("机器人" if r.get('bot_generated') else "本账号（不确定是机器人还是手发）"
+                 if r.get("is_self") and r["sender_id"] == members.account else tagmap.get(r['sender_id'],'群友'))
         lookup[i]={'编号':str(i),'发言人':speaker,'显示称呼':_public(r.get('speaker_name',''))[:22],
                    '类型':r.get('context_kind') or 'text','原话':_public(r['text']),**({'回复编号':str(r['reply_to'])} if r.get('reply_to') in rows else {})}
     tie=set()
@@ -113,7 +114,7 @@ def build_scene(members, message, snapshot, text, source, aliases=()):
         parent=rows.get(r.get('reply_to'))
         if parent and parent['sender_id']==message.sender_id:tie.update((i,parent['id']))
     qid=target['id'] if target else 0
-    state={'机器人':'发言人标为「机器人」的消息',
+    state={'机器人':'只有标为「机器人」的才是已确认的自动发言。本账号的群消息可用于理解对话，不能单凭它授权执行。',
            '本轮发言人':tagmap[message.sender_id],'本轮称呼':_public(snapshot.speaker_name)[:22],
            '当前正文':_public(text),'本轮明确叫机器人':explicit,
            '本轮明确引用':str(qid) if qid else ('原内容无法核实' if quote else '无'),

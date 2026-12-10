@@ -365,15 +365,27 @@ class MaintenanceTests(unittest.TestCase):
                 self.assertTrue(second.resend(notice["id"]))
                 self.assertEqual(self.backend.sent, [expected, expected])
 
-    def test_announcement_unknown_result_is_retried_on_next_run(self):
+    def test_announcement_unknown_result_pauses_on_next_run_until_manual_resend(self):
         k = self.kb()
         notice = {"id": "retry", "room": ROOM, "text": "需要重试", "plugins": []}
         facade = Mock(session_id="test", send_text=Mock(side_effect=[False, True]))
         first = AnnouncementQueue(k, facade, [notice], run_id="run-1")
         self.assertFalse(first.send())
         second = AnnouncementQueue(k, facade, [notice], run_id="run-2")
-        self.assertTrue(second.send())
+        self.assertFalse(second.send())
+        self.assertEqual(facade.send_text.call_count, 1)
+        self.assertTrue(second.resend("retry"))
         self.assertEqual(facade.send_text.call_count, 2)
+
+    def test_announcement_definitely_not_submitted_can_retry_on_next_run(self):
+        from wxbot_framework.messaging.text_receipts import TextNotSubmitted
+        notice = {"id":"declined","room":ROOM,"text":"接口未接单","plugins":[]}
+        k = self.kb()
+        facade = Mock(session_id="test",send_text=Mock(side_effect=lambda *a,**kw: next(results)))
+        results = iter((TextNotSubmitted("未进队"),True))
+        self.assertFalse(AnnouncementQueue(k,facade,[notice],run_id="a").send())
+        self.assertTrue(AnnouncementQueue(k,facade,[notice],run_id="b").send())
+        self.assertEqual(facade.send_text.call_count,2)
 
     def test_announcement_resend_requires_id_when_multiple_notices_configured(self):
         notices = [

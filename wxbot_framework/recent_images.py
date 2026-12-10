@@ -39,11 +39,14 @@ class ImageRecord:
     used: bool = False  # 已被一次看图成功用过：不再算“刚发的图”，仍可被引用
     wx_type: int = 3
     outgoing: bool = False
+    generation: int = -1
+    account: str = ""
     registered: bool = False  # 机器人发送并登记的产物，清空上下文后按数据库记录失效
 
 
 def _key(data):
-    native = str(data.get("native_message_id") or "")
+    from .conversation.outbound import native_key
+    native = native_key(data.get("native_message_id"))
     if native and native != "0":
         return "id:" + native
     if data.get("sent_md5"):
@@ -60,11 +63,25 @@ def _md5(data):
 
 class RecentImages:
     def __init__(self, *, per_room=GROUP_IMAGES_PER_ROOM, rooms=MAX_ROOMS, clock=time.monotonic):
+        self._observer = None
+        self._assets = {}
         self.rooms = rooms
         self.clock = clock
         self._limits = {(3, False): per_room, (3, True): SENT_IMAGES_PER_ROOM, (47, False): STICKERS_PER_ROOM}
         self._rooms = {channel: OrderedDict() for channel in self._limits}
         self._changed = threading.Condition()
+
+    def bind_observer(self, members):
+        import weakref
+        previous = self._observer() if self._observer is not None else None
+        if previous is not None and previous is not members:
+            self.clear()
+        self._observer = weakref.ref(members)
+
+    def unbind_observer(self, members):
+        if self._observer is not None and self._observer() is members:
+            self._observer = None
+            self.clear()
 
     def note(self, data, *, restored=False):
         """记下一条图片事件；同一条消息再次到达时更新状态，保留首次看到的时刻。无效事件返回 None。"""
@@ -84,6 +101,22 @@ class RecentImages:
         native_id = key[3:] if key.startswith("id:") else ""
         md5 = _md5(data)
         registered = bool(data.get("sent_md5"))
+        members = self._observer() if self._observer is not None else None
+        if members is not None and (members.database.closed or not members.outbound.enabled(room)):
+            members = None
+        generation = -1
+        if members is not None:
+            with members.transaction() as db:
+                generation = members.outbound.generation(db, room)
+                if data.get("self_wxid",members.account) != members.account:
+                    return None
+                if native_id:
+                    prior = db.execute("SELECT generation FROM observed_events WHERE account=? AND room=? AND event_key=?",
+                                       (members.account,room,"id:"+native_id)).fetchone()
+                    if prior and prior[0] != generation:
+                        return None
+        if outgoing and not restored and native_id and members is not None and not members.database.closed:
+            members.outbound.image_seen(room, data.get("sender_id"), native_id, path, md5)
         with self._changed:
             records = rooms.get(room)
             if records is None:
@@ -93,13 +126,12 @@ class RecentImages:
             else:
                 rooms.move_to_end(room)
             for index, old in enumerate(records):
-                # 发送回执可能比本地登记晚到；恢复同一张图时保留已关联的微信编号。
-                same_sent = outgoing and md5 and old.md5 == md5 and (not native_id or not old.native_message_id)
-                if old.key == key or same_sent:
+                if old.key == key:
                     record = replace(old, key=key if native_id else old.key,
                                      native_message_id=native_id or old.native_message_id,
                                      status=status, md5=md5 or old.md5, path=str(path or ""),
-                                     registered=old.registered or registered,
+                                     registered=old.registered or registered, generation=generation,
+                                     account=members.account if members is not None else "",
                                      error=str(error or ""))
                     records[index] = record
                     break
@@ -107,17 +139,24 @@ class RecentImages:
                 record = ImageRecord(room=room, sender=str(data.get("sender_id") or ""), key=key, status=status,
                                      seen_at=0 if restored else self.clock(), native_message_id=native_id, used=outgoing,
                                      md5=md5, path=str(path or ""), error=str(error or ""), wx_type=wx_type,
-                                     outgoing=outgoing, registered=registered)
+                                     outgoing=outgoing, registered=registered, generation=generation,
+                                     account=members.account if members is not None else "")
                 records.append(record)
             self._changed.notify_all()
         return record
 
     def _records(self, room, wx_type=3, *, include_sent=False):
         with self._changed:
-            received = tuple(self._rooms[wx_type, False].get(room, ()))
+            records = tuple(self._rooms[wx_type, False].get(room, ()))
             if include_sent and wx_type == 3:
-                return tuple(self._rooms[3, True].get(room, ())) + received
-            return received
+                records = tuple(self._rooms[3, True].get(room, ())) + records
+        members = self._observer() if self._observer is not None else None
+        if members is not None and not members.database.closed and members.outbound.enabled(room):
+            with members.transaction() as db:
+                gen = members.outbound.generation(db,room)
+            return tuple(r for r in records if (r.account,r.generation)==(members.account,gen) or
+                         (not r.account and r.status == PENDING and gen==0))
+        return records
 
     def sent(self, room, sender, path, *, md5="", svrid="", restored=False):
         path = Path(path).resolve()
@@ -127,44 +166,57 @@ class RecentImages:
                           "image_metadata": {"md5": md5}}, restored=restored)
 
     def restore_sent(self, members, room, *, quote=None, source_id=0):
-        if quote and quote.get("chatusr") and members.account not in (quote["chatusr"], quote.get("fromusr")):
+        """只恢复有限的本地文件索引：不能当群消息或用来猜微信编号。"""
+        if quote and quote.get("svrid"):
             return
-        rows = members.sent_images(room)[:SENT_IMAGES_PER_ROOM]
-        allowed = {row["md5"] for row in rows}
+        self.bind_observer(members)
+        restored = {}
+        with members.transaction() as db:
+            gen = members.outbound.generation(db,room)
+        for row in members.sent_images(room)[:SENT_IMAGES_PER_ROOM]:
+            path = Path(row["path"])
+            if path.is_file():
+                digest = row["md5"] or hashlib.md5(path.read_bytes()).hexdigest()
+                restored[digest] = ImageRecord(room,members.account,"asset:"+digest,READY,0,
+                                               path=str(path),md5=digest,used=True,generation=gen,account=members.account)
         with self._changed:
-            sent = self._rooms[3, True]
-            records = sent.get(room)
-            if records is not None:
-                sent[room] = deque((r for r in records if not r.registered or r.md5 in allowed),
-                                   maxlen=SENT_IMAGES_PER_ROOM)
-        if quote:
-            digest = (quote.get("image_md5") or "").lower()
-            rows = [row for row in rows if row["md5"] == digest]
-        for row in reversed(rows):
-            if Path(row["path"]).is_file():
-                self.sent(room, members.account, row["path"], md5=row["md5"], restored=True)
-        if (quote and quote.get("ref_type") == "3" and quote.get("image_md5") and
-                members.account in (quote.get("fromusr"), quote.get("chatusr")) and
-                self.quoted(room, svrid=quote.get("svrid", ""), md5=quote["image_md5"]) is None):
-            # 旧版本没有登记产物；真实引用明确来自本账号，且原图摘要完全相同时才能回填。
-            for path in GENERATED_IMAGES.iterdir() if GENERATED_IMAGES.is_dir() else ():
-                if path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
-                    continue
-                if hashlib.md5(path.read_bytes()).hexdigest() == quote["image_md5"].lower():
-                    record = self.sent(room, members.account, path, md5=quote["image_md5"], svrid=quote.get("svrid", ""), restored=True)
-                    members.record_sent_image(room, record.path, record.md5, source_id)
-                    break
+            self._assets[room] = restored
 
     def quoted(self, room, *, svrid="", md5="", wx_type=3, members=None):
-        """按引用里的原消息编号找图，找不到再按 md5 找本群最近一张。"""
+        """按引用里的原消息编号找图，只有未指定编号才按 md5 找文件。"""
+        from .conversation.outbound import native_key
+        if svrid and not native_key(svrid):
+            return None
+        svrid = native_key(svrid)
         records = self._records(room, wx_type, include_sent=True)
         found = None
+        if members is not None and svrid and wx_type == 3 and members.outbound.enabled(room):
+            row = members.outbound.observed_image(room, svrid)
+            if row is not None and Path(row["path"]).is_file():
+                return ImageRecord(room, row["sender"], row["key"], READY, 0, native_message_id=row["native_id"],
+                                   md5=row["md5"], path=row["path"], outgoing=row["sender"] == members.account)
+            # 查询当前账号的持久记录，绝不借用其他账号或清空前的进程缓存。
+            if self._observer is not None:
+                if self._observer() is not members:
+                    return None
+                with members.transaction() as db:
+                    gen = members.outbound.generation(db, room)
+                # 某些图片尚在下载，保留同一账号、本轮上下文、同一真号的等待对象。
+                cached = next((r for r in reversed(records) if r.native_message_id == svrid
+                               and ((r.account,r.generation) == (members.account,gen) or
+                                    (not r.account and r.status == PENDING and gen == 0))), None)
+                if cached is not None:
+                    return cached
+                if gen != 0:
+                    return None
+                # 升级前的入群图片已有真实编号；没有清空隔断时仍能精确读回。
+                records = ()
         if svrid:
             for record in reversed(records):
                 if record.native_message_id == svrid:
                     found = record
                     break
-        if md5 and found is None:
+        if not svrid and md5 and found is None:
             md5 = md5.lower()
             for record in reversed(records):
                 if record.md5 == md5:
@@ -178,6 +230,14 @@ class RecentImages:
                 # 恢复的旧图只供这次明确引用使用，不占用实时索引或成为“刚发的图”。
                 return ImageRecord(room, row["sender"], "stored:" + row["event_key"], READY, 0,
                                    native_message_id=row["native_id"], md5=row["md5"], path=row["path"])
+        if not svrid and md5 and found is None:
+            with self._changed:
+                asset = self._assets.get(room,{}).get(md5.lower())
+            m = self._observer() if self._observer is not None else None
+            if asset is not None and m is not None and not m.database.closed and (members is None or m is members):
+                with m.transaction() as db:
+                    if asset.account == m.account and asset.generation == m.outbound.generation(db,room):
+                        return asset
         return found
 
     def recent(self, room, sender, *, before, within, from_others=False, wx_type=3):
@@ -205,17 +265,24 @@ class RecentImages:
     def wait(self, record, timeout, *, stopped=None):
         """等 pending 的图片下载结束，最多 ``timeout`` 秒；返回最新状态（仍可能是 pending）。"""
         deadline = self.clock() + timeout
-        with self._changed:
-            while True:
+        members = self._observer() if self._observer is not None else None
+        while True:
+            if members is not None and not members.database.closed and members.outbound.enabled(record.room):
+                with members.transaction() as db:
+                    gen = members.outbound.generation(db,record.room)
+                if record.account and (record.account,record.generation) != (members.account,gen):
+                    return replace(record,status=FAILED,path="",error="引用的图片不在当前上下文")
+            with self._changed:
                 current = next((item for item in self._rooms[record.wx_type, record.outgoing].get(record.room, ())
                                 if item.key == record.key), record)
                 remaining = deadline - self.clock()
                 if current.status != PENDING or remaining <= 0 or (stopped is not None and stopped.is_set()):
                     return current
-                self._changed.wait(min(remaining, 0.05) if stopped is not None else remaining)
+                self._changed.wait(min(remaining, 0.05))
 
     def clear(self):
         with self._changed:
+            self._assets.clear()
             for rooms in self._rooms.values():
                 rooms.clear()
             self._changed.notify_all()

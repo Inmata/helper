@@ -46,7 +46,7 @@ class LearningBatch:
                 WHERE account=? AND room=? AND id>? AND context_kind<>'forwarded' ORDER BY id LIMIT ?""",
                 (self.account, room, self.cursor(room), max(1000, limit))):
                 result.append(dict(row))
-                effective += int(not row["bot_generated"] and effective_text(row["text"]))
+                effective += int(not row["bot_generated"] and not row["is_self"] and effective_text(row["text"]))
                 if effective >= limit:
                     break
             return result

@@ -6,6 +6,10 @@ from functools import wraps
 from uuid import uuid4
 
 
+class PreviousPiecePending(RuntimeError):
+    """No backend call yet: preceding local ledger update has not committed."""
+
+
 @dataclass(frozen=True)
 class Piece:
     operation: str

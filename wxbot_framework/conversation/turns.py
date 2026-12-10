@@ -312,13 +312,13 @@ class ConversationTurns:
             events = self._recovery_epochs.get(room)
             return events[-1][0] if events else 0
 
-    def recovery_current(self, room, since, numbers, *, strict):
+    def recovery_current(self, room, since, numbers, *, strict, incomplete=False):
         with self._condition:
             events = self._recovery_epochs.get(room, ())
             if events and since < events[0][0]-1 and strict:
                 return False
             return not any(seq > since and
-                           (number in numbers or strict and (not number or not numbers))
+                           (number in numbers or strict and (incomplete or not number or not numbers))
                            for seq, number in events)
 
     def invalidate_dialogues(self, room, *, revoked_number=""):

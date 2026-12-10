@@ -615,7 +615,9 @@ class ImageGenerationTests(unittest.TestCase):
                 self.wait_done()
             self.assertEqual((busy_after_cleanup, self.backend.images),
                              (False, [(ROOM, PNG), (ROOM, PNG + b"next")]))
-        result.assert_called_once()
+        # Automatic bounded reread uses this same remote job twice; the stale manual
+        # worker must not add a third read after the replacement task wins.
+        self.assertEqual([call.args[0] for call in result.call_args_list], ["旧任务号", "旧任务号"])
 
     def test_plain_progress_looks_up_existing_task_and_never_submits_another(self):
         self.server.release.clear()

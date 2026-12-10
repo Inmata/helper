@@ -441,7 +441,8 @@ class ImageReply:
             with ctx.response_guard(snapshot, personality):
                 if (self.stopped.is_set() or (cold is not None and cold.active(message)) or
                     (callable(current) and not current(message.chat_id,accepted_epoch,refs,
-                                                        strict=bool(job and job.read_recovered)))):
+                                                        strict=bool(job and job.read_recovered),
+                                                        incomplete=bool(job and job.references)))):
                     raise SnapshotExpired("生图回复已取消")
                 with self._lock:
                     if job is not None and self._jobs.get(job.key[:3]) is not job:
@@ -774,7 +775,7 @@ class ImageReply:
                 with job.guard():
                     pass
                 continue
-            if remote and result.task_id and result.task_id != remote:
+            if remote and getattr(result,"task_id","") and result.task_id != remote:
                 raise ValueError("原生图任务的查询编号发生变化")
             if result.path is not None:
                 break

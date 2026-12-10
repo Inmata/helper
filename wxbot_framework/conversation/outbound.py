@@ -52,7 +52,7 @@ class OutboundLedger:
         db.execute("UPDATE observed_events SET path='',md5='' WHERE " + scope + " AND (path<>'' OR md5<>'')", args)
 
     def prepare(self, room, kind, body, source_id=0):
-        from ..messaging.reply_piece import CURRENT_PIECE
+        from ..messaging.reply_piece import CURRENT_PIECE, PreviousPiecePending
         from ..integrations.reply_budget import CURRENT
         from ..integrations.reply_measure import DELIVERY_PURPOSE
         piece = CURRENT_PIECE.get()
@@ -81,6 +81,8 @@ class OutboundLedger:
                             p.revision,p.purpose FROM reply_piece_attempts p JOIN outbound_attempts a ON a.id=p.attempt_id
                             WHERE operation=? AND ordinal=?""", (piece.operation,piece.ordinal-1)).fetchall()
                         good = [r for r in prior if r[5] != "not_submitted"]
+                        if len(good)==1 and tuple(good[0][:5])==scope[:5] and good[0][5]=='unknown':
+                            raise PreviousPiecePending("上段的本次回执还未记账")
                         if (len(good) != 1 or tuple(good[0][:5]) != scope[:5] or
                             good[0][5] not in ("submitted","observed") or tuple(good[0][6:]) != (revision,purpose)):
                             raise RuntimeError("原回复的上一段缺少本次提交凭证")

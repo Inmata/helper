@@ -428,12 +428,20 @@ class Plugin:
         if not message.is_self:
             source = self._source(message)
             clean = self._clean_query(message,source)
-            if ReplyWait.is_recovery_request(clean):
+            from wxbot_framework.conversation.recovery_intent import delivery_intent
+            eligible = bool(source) or not addressed_elsewhere(message)
+            intent = "recover" if ReplyWait.is_recovery_request(clean) else "new"
+            if intent == "new" and eligible and self._wait is not None and not cold_at_receipt:
+                intent = delivery_intent(message,ctx,clean,has_live=self._wait.has_saved(message),directed=bool(source))
+            if intent == "stop":
+                self._wait.new_question(message)
+                return
+            if intent == "recover":
                 # Never reinterpret "send the previous one" as permission for a NEW model/tool job.
                 # In particular, after restart the absence of our in-memory capability proves nothing.
                 if cold_at_receipt or (not source and addressed_elsewhere(message)):
                     return
-                if self._wait is not None and self._wait.resend(message,ctx,clean):
+                if self._wait is not None and self._wait.resend(message,ctx,clean,recognized=True):
                     return
                 if clean.strip(" ？?！!。") in ("重试","再试一次"):
                     if self._wait is not None and self._wait.followup(message,ctx,clean,addressed=bool(source)):
@@ -1677,6 +1685,10 @@ class Plugin:
                 (lambda: saved[1] if previous_dialogue() is saved else None) if reconnect else None
             ) if save_dialogue else None
             written_reply = None
+
+            from wxbot_framework.conversation.reply_dependencies import bind_sources
+            bind_sources(active_budget,self.members,snapshot,evidence,
+                         (*getattr(investigation,"local",()),*material))
 
             def generate(*, guidance="", revision=None):
                 nonlocal claims, written_reply

@@ -116,6 +116,7 @@ class ReplyBudget:
         self.recomputed = False
         self.authorization_current = lambda strict=True: True
         self.recovery_sources = set()
+        self.unmapped_evidence = False
         self.attempted = False
         self.sent = False
         self.revision = 0

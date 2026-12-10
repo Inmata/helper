@@ -134,7 +134,8 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.states(),[])
 
     def test_silence_after_restart_not_a_new_request(self):
-        for words in ("没收到，再发一次","重试","再试一次"):
+        for words in ("没收到，再发一次","重试","再试一次","把刚才那条再发一遍", 
+                      "我刚没看到，可以重新发一下吗？","刚才的回复能再发我一下吗？"):
             plugin = Plugin()
             plugin.members,plugin.room_state = self.ctx.members,None
             plugin._wait = ReplyWait(Mock())
@@ -144,6 +145,26 @@ class GateTests(unittest.TestCase):
                     plugin.on_message(m,self.ctx)
             finally:plugin._wait.close()
         self.assertEqual(self.case.backend.texts,[])
+
+    def test_frozen_history_source_revocation_fences_recomputed_delivery(self):
+        from wxbot_framework.conversation.reply_dependencies import bind_sources
+        original=self.case.message("今天走北门。",data={"native_message_id":"8907"})
+        mid=self.ctx.members.message_id(original)
+        bind_sources(self.budget,self.ctx.members,self.budget.origin[1],None,[{"消息编号":mid}])
+        self.ctx.members.turns.invalidate_dialogues(img.ROOM,revoked_number="8907")
+        self.budget.recomputed=True
+        with self.assertRaises(ReplyExpired), self.budget.delivery():pass
+
+    def test_unknown_turn_classifier_cannot_grant_a_send_and_new_instruction_is_independent(self):
+        from wxbot_framework.conversation.recovery_intent import delivery_intent
+        self.pieces([False])
+        with patch.object(self.ctx.jev,"noul",return_value=[0.99,0.01]):
+            self.assertEqual(delivery_intent(self.message,self.ctx,"方便把那个拿给我看看吗",directed=True),"recover")
+        with patch.object(self.ctx.jev,"noul",return_value=[0.01,0.99]):
+            self.assertEqual(delivery_intent(self.message,self.ctx,"明天早餐供应豆浆吗",directed=True),"new")
+        for words in ("把刚才的回答翻译成英文再发给我","解释‘麻烦重发’的意思","我想要一张类似的新图"):
+            self.assertEqual(delivery_intent(self.message,self.ctx,words,directed=True),"new")
+        self.assertEqual(self.calls,["11111"])
 
     def test_search_preserves_writer_time_but_has_real_wall_limit(self):
         clock=[100]

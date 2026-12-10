@@ -11,7 +11,7 @@ import time
 from ..integrations.reply_budget import CURRENT, ReplyBudget, ReplyCallLimit, ReplyExpired
 from ..integrations.reply_measure import emit
 from ..messaging.text_receipts import PendingText, TEXT_RECEIPT_SECONDS, TextNotSubmitted
-from ..messaging.reply_piece import CURRENT_PIECE, Piece, piece_scope
+from ..messaging.reply_piece import CURRENT_PIECE, Piece, PreviousPiecePending, piece_scope
 from .members import SnapshotExpired
 from .turns import CLARIFICATION_SECONDS, FOLLOW_SECONDS, judge_turn, turn_key
 
@@ -71,7 +71,8 @@ class ReplyWait:
         budget.recovery_sources.update(filter(None,(native_key(message.data.get("native_message_id")),
             native_key((message.data.get("quote") or {}).get("svrid")))))
         budget.authorization_current = lambda strict=True: (not callable(current) or
-            current(message.chat_id,initial,budget.recovery_sources,strict=strict))
+            current(message.chat_id,initial,budget.recovery_sources,strict=strict,
+                    incomplete=budget.unmapped_evidence))
 
         emit("ingress", source_id=budget.source_id, start_ns=int(message.received_at * 1_000_000_000),
              dispatch_sequence=message.dispatch_sequence)
@@ -127,6 +128,8 @@ class ReplyWait:
         with self.lock:
             if not self._valid(key,saved) or saved.used or saved.submission is not proof:
                 return
+            if isinstance(proof, PendingText) and hasattr(proof,"_piece") and proof.piece != saved.piece:
+                return  # malformed/reused receipt handle cannot release this operation's tail
             if isinstance(proof, PendingText) and proof.confirmed:
                 start = 1  # already submitted; never send this piece, only untouched tail
             elif isinstance(proof, TextNotSubmitted) and not saved.piece.retry:
@@ -151,6 +154,13 @@ class ReplyWait:
                         result = send(saved.message, part, delivery_guard=guard)
                 finally:
                     CURRENT.reset(token)
+            except PreviousPiecePending:
+                # Our ledger rejected BEFORE any backend call. The caller's confirmation
+                # callback may still be committing; recheck only this untouched first tail.
+                with self.lock:
+                    if i == start and self._valid(key,saved):
+                        saved.used = False
+                return
             except (SnapshotExpired,RuntimeError,OSError):
                 return  # thrown after crossing the gate may be unknown: no re-entry
             if not result:
@@ -183,8 +193,13 @@ class ReplyWait:
                 self.slots.release()
         self.recovery.submit(run)
 
-    def resend(self, message, ctx, question):
-        if not _RESEND.fullmatch(re.sub(r"[\s，,。！!？?、]", "", question)):
+    def has_saved(self,message):
+        with self.lock:
+            saved = self.saved_texts.get(turn_key(message))
+            return bool(saved and not saved.used and time.monotonic()<saved.expires)
+
+    def resend(self, message, ctx, question, *, recognized=False):
+        if not recognized and not _RESEND.fullmatch(re.sub(r"[\s，,。！!？?、]", "", question)):
             return False
         key = turn_key(message)
         with self.lock:

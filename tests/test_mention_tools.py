@@ -1150,7 +1150,8 @@ class MentionChatToolTests(unittest.TestCase):
         plugin.on_message(mention("别犟嘴了 重试搜索", received_at=now + 1), ctx)
         plugin.on_message(mention("重试", received_at=now + 2), ctx)
 
-        self.assertEqual(magpie.queries, [original, original, original])
+        # Explicit retry-search asks for another lookup; bare retry is not authority to replay a whole answered turn.
+        self.assertEqual(magpie.queries, [original, original])
         self.assertIn("重试目标：" + original, ctx.last_user)
 
     def test_retry_cannot_borrow_another_members_query_or_replace_a_new_topic(self):

@@ -135,7 +135,10 @@ class GateTests(unittest.TestCase):
 
     def test_silence_after_restart_not_a_new_request(self):
         for words in ("没收到，再发一次","重试","再试一次","把刚才那条再发一遍",
-                      "我刚没看到，可以重新发一下吗？","刚才的回复能再发我一下吗？"):
+                      "我刚没看到，可以重新发一下吗？","刚才的回复能再发我一下吗？",
+                      "刚才的回复哪里去了？可以再发一遍吗？","你刚刚发的原文是什么？麻烦再发一下。",
+                      "刚刚的回答怎么没了？麻烦再发一遍。","你的回复怎么找不到了？重发一下",
+                      "刚刚发到哪里了，我这里没看到，可以再发一遍吗？"):
             plugin = Plugin()
             plugin.members,plugin.room_state = self.ctx.members,None
             plugin._wait = ReplyWait(Mock())
@@ -167,6 +170,16 @@ class GateTests(unittest.TestCase):
                       "之前的邮件重新发送，附件为什么会丢？","别再发刚才那条了，周六几点开门？"):
             self.assertEqual(delivery_intent(self.message,self.ctx,words,directed=True),"new")
         self.assertEqual(self.calls,["11111"])
+
+    def test_composed_clauses_do_not_promote_status_questions_or_silence_new_tasks(self):
+        from wxbot_framework.conversation.recovery_intent import delivery_intent
+        for subject in ("你的回复哪里去了","刚刚发到哪里了","刚刚的回答怎么没了","你刚才的原文是什么"):
+            for request in ("麻烦再发一遍","我没看到，可以重发一下吗","之前那段请再贴一次"):
+                with self.subTest(subject=subject,request=request):
+                    self.assertEqual(delivery_intent(self.message,self.ctx,subject+"？"+request),"recover")
+            for task in ("周日几点开门","附件为什么会丢","再发三个其他游戏推荐","翻译成英文再给我"):
+                with self.subTest(subject=subject,task=task):
+                    self.assertEqual(delivery_intent(self.message,self.ctx,subject+"？"+task),"new")
 
     def test_search_preserves_writer_time_but_has_real_wall_limit(self):
         clock=[100]

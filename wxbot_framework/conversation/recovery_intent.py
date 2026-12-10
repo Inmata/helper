@@ -41,6 +41,29 @@ def recent_unknown(members, message):
     return row if row and row[1] in ("unknown","not_submitted","conflict") else None
 
 
+def clause_role(clause):
+    """Classify what this clause is ABOUT, not whether it contains a question word."""
+    old_object = bool(_OBJECT.search(clause))
+    sending = bool(re.search(r"发(?:到|的|给|出)|[贴传]到",clause))
+    unavailable = bool(_MISSING.search(clause) or re.search(r"去[哪]|哪[里儿].{0,2}(?:了|去)|没了|找不到",clause))
+    original_words = bool(old_object and re.search(r"原文|原话|是(?:什么|啥)|说了什么",clause))
+    delivery_question = bool((old_object or sending) and (unavailable or original_words or
+                                sending and re.search(r"[哪何][里处儿]",clause)))
+    if _NEGATED.search(clause):
+        return "cancel"
+    if delivery_question:
+        return "old_question"
+    if _TRANSFORM.search(clause) or _NEW_DELIVERABLE.search(clause):
+        return "new_task"
+    if _CONTENT_QUESTION.search(clause) and not _DELIVER.search(clause):
+        return "new_task"
+    if _DELIVER.search(clause):
+        return "send"
+    if _MISSING.search(clause):
+        return "missing"
+    return "background"
+
+
 def delivery_intent(message,ctx,words,*,has_live=False,directed=False):
     """Return 'recover', 'stop' (ambiguous/cancel), or 'new'. A match alone never permits a send."""
     w = words.strip()
@@ -48,21 +71,17 @@ def delivery_intent(message,ctx,words,*,has_live=False,directed=False):
         return "new"
     bare = _QUOTED.sub("",w)
     action, prior, missing, obj = (bool(r.search(bare)) for r in (_DELIVER,_PREVIOUS,_MISSING,_OBJECT))
-    independent = bool(_TRANSFORM.search(bare) or _NEW_DELIVERABLE.search(bare) or _CONTENT_QUESTION.search(bare))
-    if _NEGATED.search(bare):
-        return "new" if independent else "stop"
-    if independent:
-        # A delivery-status question is not authority for a copy. But an independent
-        # content question in the same sentence is still entitled to an answer.
-        clauses = [c.strip() for c in _CLAUSE.split(bare) if c.strip()]
-        if (missing and prior and not _TRANSFORM.search(bare) and not _NEW_DELIVERABLE.search(bare)
-                and all(_MISSING.search(c) or not _CONTENT_QUESTION.search(c) for c in clauses)):
-            return "stop"
-        return "new"
-    if _TRANSFORM.search(bare) or bare != w and not (action and (prior or missing)):
-        return "new"
-    if action and (prior or missing):
+    roles = {clause_role(c) for c in _CLAUSE.split(bare) if c.strip()}
+    if "new_task" in roles:
+        return "new"  # a separate task, e.g. “上条先放着，几点关门”
+    if "cancel" in roles:
+        return "stop"
+    if bare != w and not (action and (prior or missing)):
+        return "new"  # quoted speech is not an imperative
+    if "send" in roles and (prior or missing or "old_question" in roles or obj):
         return "recover"
+    if "old_question" in roles:
+        return "stop"  # asks about old output; no new answer/side effect
     # Broader deictic forms ("上个答案呢", "我漏看了你给我的结论") require either a live capability
     # or an unresolved scoped send. Even a confident model result only enters the proof gate.
     if not (action or missing or prior):

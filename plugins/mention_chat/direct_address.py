@@ -7,7 +7,7 @@ from wxbot_framework.conversation.dialogue import Dialogue, SYSTEM
 from wxbot_framework.conversation.turns import turn_key
 from wxbot_framework.integrations.reply_budget import CURRENT
 from wxbot_framework.integrations.reply_measure import emit
-from wxbot_framework.messaging.mentions import strip_at_labels, typed_at
+from wxbot_framework.messaging.mentions import strip_at_labels, typed_at, visible_at_labels
 
 
 def directly_called(message, source, names, account):
@@ -26,23 +26,23 @@ def directly_called(message, source, names, account):
     # in a request is neither a recipient nor evidence against a native direct call.
     surface = re.sub(r"""“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|`[^`]*`""", " ", raw)
     surface = re.sub(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", " ",surface).strip()
+    if source == "structural" and len(targets)>1:
+        # With verified group recipients, the unknown spelling of a display name
+        # cannot make the bot absent. Never assign an unfamiliar label to an ID by position.
+        native = re.match(r"^(?:@[^@\r\n\u2005]{1,24}\u2005[\s，,：:]*)+", surface)
+        preamble = native or re.match(r"^(?:@[^@\s，,：:]+[\s，,：:]+)+",surface)
+        block = preamble[0] if preamble else ""
+        labels = visible_at_labels(block) if native else re.findall(r"@([^@\s，,：:]+)",block)
+        labels = {label.casefold() for label in labels}
+        own = {n.casefold() for n in names}
+        peers = labels - own if labels & own else set()
+        body = surface[preamble.end():] if preamble else surface
+        return not assigned_elsewhere(body,own,peers)
     label = typed_at(surface, names)
     if not label:
         return False
     tag = "@" + label.casefold()
     s = surface.casefold()
-    if len(targets)>1:
-        # Receiving a group mention alongside a human still includes the bot. The speaker
-        # must actually assign the answer to someone else or excuse the bot; a model's
-        # unconstrained "probably talking to others" is not such evidence.
-        preamble = re.match(r"^(?:@[^@\s，,：:]+[\s，,：:]+)+",surface)
-        labels = re.findall(r"@([^@\s，,：:]+)",preamble[0] if preamble else "")
-        own = {n.casefold() for n in names}
-        other = {n.casefold() for n in labels if n.casefold() not in own}
-        body=strip_at_labels(surface)
-        if body==surface and preamble:
-            body=surface[preamble.end():]
-        return not assigned_elsewhere(body,own,other)
     if s.count("@")>1:
         return False  # No platform recipients: in-text mentions are not a collective mandate.
     if s.startswith(tag):

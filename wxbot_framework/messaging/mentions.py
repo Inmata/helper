@@ -19,7 +19,7 @@ from ..account import validate_account
 _SEPARATORS = " \t\r\n ，。！？、；：,.!?;:…—（）()【】[]「」『』\"'“”‘’"
 _EMAIL_CHARS = "._-"
 # 结构艾特的可见标签：微信在名字后插入 U+2005 作为分隔符。
-_VISIBLE_AT = re.compile(r"@([^@\s\u2005]{1,24})\u2005")
+_VISIBLE_AT = re.compile(r"@([^@\r\n\u2005]{1,24})\u2005")
 
 QUOTE_MAX_CHARS = 8191
 QUOTE_TEXT_MAX_CHARS = 300
@@ -38,6 +38,11 @@ def _label_boundary(text, index, length):
     if before and before.isascii() and (before.isalnum() or before in _EMAIL_CHARS):
         return False
     return after == "" or after in _SEPARATORS
+
+
+def visible_at_labels(text):
+    """WeChat terminates a display label with U+2005, not ordinary spaces."""
+    return tuple(match.strip() for match in _VISIBLE_AT.findall(text or "") if match.strip())
 
 
 def parse_at_members(source):
@@ -207,9 +212,12 @@ def at_source(message, members, aliases=()):
     if not isinstance(account, str) or not account:
         return None
     if data.get("is_at_self") and account in data.get("at_members", ()):
-        labels = set(_VISIBLE_AT.findall(message.text or ""))
-        if len(labels) == 1:
-            learn_alias(labels.pop(), message.chat_id)
+        # Only a single recipient and a single displayed label can teach identity.
+        # A group @ is never proof of which nickname is ours, regardless of order.
+        if set(data["at_members"]) == {account}:
+            labels = visible_at_labels(message.text)
+            if len(labels) == 1:
+                learn_alias(labels[0], message.chat_id)
         return "structural"
     quote = data.get("quote") or {}
     if account in (quote.get("chatusr"), quote.get("fromusr")):

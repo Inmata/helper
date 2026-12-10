@@ -67,6 +67,18 @@ class AddressedAnswer(TestCase):
         self.assertFalse(self.f.backend.images); self.assertFalse(self.f.server.calls)
         self.assertEqual(sum("next" in q for q in self.judgments),1)
 
+    def test_multiple_recipients_and_space_in_unknown_nickname_never_teach_peer_name(self):
+        from wxbot_framework.messaging.mentions import learned_aliases
+        self.say("@新 昵称\u2005 @小陶\u2005小陶你先答，A姐不用回。",[BOT,B])
+        self.assertFalse(self.writes)
+        self.assertNotIn("小陶", learned_aliases(fixture.ROOM))
+        self.say("@小陶 你觉得呢？")
+        self.assertFalse(self.writes)
+        self.say("@新 昵称\u2005 @小陶\u2005你们各自觉得呢？",[BOT,B])
+        self.assertEqual(len(self.writes),1)
+        self.say("@新 昵称\u2005你觉得呢？",[BOT])
+        self.assertIn("新 昵称",learned_aliases(fixture.ROOM))
+
     def test_native_single_recipient_does_not_depend_on_rendered_nickname(self):
         # A room alias with spaces isn't learned as one token; neither case is a
         # reason to discard the real recipient list and guess from the visible text.

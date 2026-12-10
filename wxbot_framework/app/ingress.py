@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import logging
+from xml.etree import ElementTree as ET
 from dataclasses import replace
 
 from ..conversation import cold_state
@@ -42,7 +43,17 @@ class MessageIngress:
             message = app.plugins.capture(message)
             if app.members is not None:
                 if message.is_group and message.type == 10002 and "<revokemsg>" in message.text:
-                    app.members.turns.invalidate_dialogues(message.chat_id)
+                    number = ""
+                    # Only the explicitly revoked server number, never the notice's own ID.
+                    if len(message.text) <= 8192 and "<!DOCTYPE" not in message.text.upper() and "<!ENTITY" not in message.text.upper():
+                        try:
+                            root = ET.fromstring(message.text)
+                            node = root if root.tag == "revokemsg" else root.find(".//revokemsg")
+                            if node is not None:
+                                number = node.findtext("newmsgid", "")
+                        except ET.ParseError:
+                            pass
+                    app.members.turns.invalidate_dialogues(message.chat_id, revoked_number=number)
                     return
                 try:
                     inserted = app.members.record(message)

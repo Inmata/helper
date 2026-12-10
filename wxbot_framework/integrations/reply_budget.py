@@ -114,7 +114,8 @@ class ReplyBudget:
         self.sending = False
         self.recovery_valid = True
         self.recomputed = False
-        self.authorization_current = lambda: True
+        self.authorization_current = lambda strict=True: True
+        self.recovery_sources = set()
         self.attempted = False
         self.sent = False
         self.revision = 0
@@ -162,6 +163,9 @@ class ReplyBudget:
             if self.closed:
                 raise ReplyExpired("本轮回复已结束")
             self.revision += 1
+            # The author supplied a revised instruction; old remainder tokens are fenced by revision.
+            self.recomputed = False
+            self.recovery_valid = True
             self.ready = None
             self.stage = "理解新条件"
 
@@ -204,7 +208,7 @@ class ReplyBudget:
     @contextmanager
     def delivery(self, revision=None):
         with self.lock:
-            if (self.closed or self.clock() >= self.deadline or not self.authorization_current() or
+            if (self.closed or self.clock() >= self.deadline or not self.authorization_current(strict=self.recomputed) or
                     (self.recomputed and not self.recovery_valid) or
                     (revision is not None and revision != self.revision)):
                 raise ReplyExpired("本轮回复已结束")

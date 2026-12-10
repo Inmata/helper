@@ -83,6 +83,7 @@ class ImageJob:
     delivered_at: float = 0
     delivered_path: str = ""
     submitted_number: str = ""
+    read_recovered: bool = False
     bind_delivered: bool = False
     raw_create: bool = False
     plan: object = None
@@ -430,12 +431,17 @@ class ImageReply:
         turns = getattr(ctx.members,"turns",None)
         epoch = getattr(turns,"recovery_epoch",None)
         accepted_epoch = epoch(message.chat_id) if callable(epoch) else None
+        current = getattr(turns,"recovery_current",None)
+        from wxbot_framework.conversation.outbound import native_key
+        refs = set(filter(None,(native_key(message.data.get("native_message_id")),
+                                native_key((message.data.get("quote") or {}).get("svrid")))))
 
         @contextmanager
         def guard():
             with ctx.response_guard(snapshot, personality):
                 if (self.stopped.is_set() or (cold is not None and cold.active(message)) or
-                    (callable(epoch) and epoch(message.chat_id) != accepted_epoch)):
+                    (callable(current) and not current(message.chat_id,accepted_epoch,refs,
+                                                        strict=bool(job and job.read_recovered)))):
                     raise SnapshotExpired("生图回复已取消")
                 with self._lock:
                     if job is not None and self._jobs.get(job.key[:3]) is not job:
@@ -763,6 +769,7 @@ class ImageReply:
                 if not remote or not read_retries:
                     raise
                 read_retries -= 1
+                job.read_recovered = True
                 job.cancelled.wait(min(0.3, max(0, job.deadline - time.monotonic())))
                 with job.guard():
                     pass

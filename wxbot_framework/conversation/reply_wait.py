@@ -65,8 +65,13 @@ class ReplyWait:
         budget.origin = (ctx,snapshot,personality)
         turns = getattr(ctx.members, "turns", None)
         epoch = getattr(turns, "recovery_epoch", None)
+        from .outbound import native_key
         initial = epoch(message.chat_id) if callable(epoch) else None
-        budget.authorization_current = lambda: not callable(epoch) or epoch(message.chat_id) == initial
+        current = getattr(turns, "recovery_current", None)
+        budget.recovery_sources.update(filter(None,(native_key(message.data.get("native_message_id")),
+            native_key((message.data.get("quote") or {}).get("svrid")))))
+        budget.authorization_current = lambda strict=True: (not callable(current) or
+            current(message.chat_id,initial,budget.recovery_sources,strict=strict))
 
         emit("ingress", source_id=budget.source_id, start_ns=int(message.received_at * 1_000_000_000),
              dispatch_sequence=message.dispatch_sequence)

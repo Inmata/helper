@@ -1,0 +1,156 @@
+"""Fences around the real app send entry. Every DB and every receiver here is a fixture."""
+import threading
+import time
+import unittest
+from contextlib import contextmanager
+from dataclasses import replace
+from unittest.mock import Mock, patch
+
+import test_image_generation as img
+import test_mention_chat as chat
+from plugins.mention_chat import Plugin
+from wxbot_framework.conversation.reply_wait import ReplyWait
+from wxbot_framework.conversation.turns import ConversationTurns, turn_key
+from wxbot_framework.conversation.utterance import QA, speak
+from wxbot_framework.integrations.reply_budget import CURRENT, ReplyBudget, ReplyExpired, SEARCH_WALL_SECONDS
+from wxbot_framework.integrations.reply_measure import DELIVERY_PURPOSE
+from wxbot_framework.messaging.text_receipts import PendingText, TextNotSubmitted
+
+
+class GateTests(unittest.TestCase):
+    def setUp(self):
+        self.case = img.ImageGenerationTests()
+        self.case.setUp()
+        self.addCleanup(self.case.tearDown)
+        self.ctx = self.case.ctx
+        self.wait = ReplyWait(Mock())
+        self.addCleanup(self.wait.close)
+        self.message = self.case.message("详细讲一下交叉海", data={"native_message_id":"7001"})
+        self.budget = self.wait.accept(self.message,self.ctx,120)
+        self.key = turn_key(self.message)
+
+    def pieces(self, outcomes):
+        self.calls = []
+        outcomes = iter(outcomes)
+        def receive(room, part):
+            self.calls.append(part)
+            result = next(outcomes)
+            if isinstance(result,Exception):
+                raise result
+            return result
+        self.enterContext(patch.object(self.case.backend,"send_text",side_effect=receive))
+        guard = self.wait._guard(self.wait.jobs[id(self.budget)])
+        token = CURRENT.set(self.budget)
+        try:
+            def submit(part):
+                return self.ctx.reply(self.message,part,delivery_guard=guard)
+            speak("111112222233333", tier=QA, byte_budget=5, send_at=submit,
+                  on_unconfirmed=lambda r,parts: self.wait.keep_text(self.message,self.budget,0,guard,
+                                                   tuple((p,False) for p,_ in parts),r))
+        finally:
+            CURRENT.reset(token)
+        return guard
+
+    def resume(self):
+        self.wait._resume(self.key,self.wait.saved_texts[self.key])
+
+    def states(self):
+        return [tuple(r) for r in self.ctx.members.connection().execute("""SELECT p.ordinal,a.state,p.purpose
+            FROM reply_piece_attempts p JOIN outbound_attempts a ON a.id=p.attempt_id ORDER BY a.id""")]
+
+    def test_only_rejected_middle_and_untouched_tail_are_recovered(self):
+        self.pieces([True,TextNotSubmitted(),TextNotSubmitted(),True,True])
+        self.resume()
+        self.assertEqual(self.calls,["11111","22222","22222","22222","33333"])
+        self.assertEqual(self.states(),[(0,"submitted","answer"),(1,"not_submitted","answer"),
+                         (1,"not_submitted","answer"),(1,"submitted","answer"),(2,"submitted","answer")])
+
+    def test_repeated_reject_has_three_physical_attempts_no_tail(self):
+        self.pieces([TextNotSubmitted() for _ in range(3)])
+        self.resume()
+        self.resume()
+        self.assertEqual(self.calls,["11111"]*3)
+        self.assertTrue(all(row[1]=="not_submitted" for row in self.states()))
+
+    def test_two_competing_checks_one_tail(self):
+        p = PendingText(img.ROOM,"22222",(),time.monotonic())
+        self.pieces([True,p,True])
+        self.resume()
+        self.assertEqual(self.calls,["11111","22222"])
+        p.confirm()
+        barrier = threading.Barrier(4)
+        def check():
+            barrier.wait()
+            self.resume()
+        ts = [threading.Thread(target=check) for _ in range(3)]
+        for t in ts:t.start()
+        barrier.wait()
+        for t in ts:t.join(3); self.assertFalse(t.is_alive())
+        self.assertEqual(self.calls,["11111","22222","33333"])
+        self.assertEqual(self.states()[-1],(2,"submitted","answer"))
+
+    def test_revoked_anchor_cancels_late_tail(self):
+        p = PendingText(img.ROOM,"22222",(),time.monotonic())
+        self.pieces([True,p,True])
+        self.ctx.members.turns.invalidate_dialogues(img.ROOM,revoked_number="7001")
+        p.confirm(); self.resume()
+        self.assertEqual(self.calls,["11111","22222"])
+
+    def test_different_revoked_number_does_not_cancel_tail(self):
+        p = PendingText(img.ROOM,"22222",(),time.monotonic())
+        self.pieces([True,p,True])
+        self.ctx.members.turns.invalidate_dialogues(img.ROOM,revoked_number="999")
+        p.confirm(); self.resume()
+        self.assertEqual(self.calls,["11111","22222","33333"])
+
+    def test_newer_question_cancels_even_after_late_confirmation(self):
+        p = PendingText(img.ROOM,"22222",(),time.monotonic())
+        self.pieces([True,p,True])
+        self.wait.new_question(replace(self.message, text="换个问题",received_at=time.monotonic()))
+        p.confirm()
+        self.assertNotIn(self.key,self.wait.saved_texts)
+        self.assertEqual(self.calls,["11111","22222"])
+
+    def test_progress_status_and_answer_are_distinct_in_both_books(self):
+        b = CURRENT.set(self.budget)
+        try:
+            for tag in ("progress","status","answer"):
+                t = DELIVERY_PURPOSE.set(tag)
+                try:self.ctx.reply(self.message,tag)
+                finally:DELIVERY_PURPOSE.reset(t)
+                self.assertEqual(self.budget.sent,tag=="answer")
+        finally:CURRENT.reset(b)
+        receipts = self.ctx.members.connection().execute("SELECT purpose FROM reply_receipt_context ORDER BY receipt_id")
+        self.assertEqual([r[0] for r in receipts],["progress","status","answer"])
+        self.assertEqual([r[2] for r in self.states()],["progress","status","answer"])
+
+    def test_preparation_write_failure_never_calls_receiver(self):
+        import sqlite3
+        db = self.ctx.members.connection()
+        with db:db.execute("CREATE TRIGGER fail_proof BEFORE INSERT ON reply_piece_attempts BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.pieces([True])
+        self.assertEqual(self.calls,[])
+        self.assertEqual(self.states(),[])
+
+    def test_silence_after_restart_not_a_new_request(self):
+        for words in ("没收到，再发一次","重试","再试一次"):
+            plugin = Plugin()
+            plugin.members,plugin.room_state = self.ctx.members,None
+            plugin._wait = ReplyWait(Mock())
+            try:
+                m = self.case.message("@机器人 "+words, data={"is_at_self":True,"at_members":("wxid_robot",)})
+                with patch.object(plugin,"_reply_turn",side_effect=AssertionError("must not start a new answer")):
+                    plugin.on_message(m,self.ctx)
+            finally:plugin._wait.close()
+        self.assertEqual(self.case.backend.texts,[])
+
+    def test_search_preserves_writer_time_but_has_real_wall_limit(self):
+        clock=[100]
+        b=ReplyBudget(100,90,clock=lambda:clock[0])
+        with b.searching():
+            clock[0]+=60
+            self.assertEqual(b.remaining(90),90)
+            clock[0]+=SEARCH_WALL_SECONDS+90
+            with self.assertRaises(ReplyExpired):b.remaining(1)
+

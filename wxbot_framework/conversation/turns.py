@@ -309,11 +309,23 @@ class ConversationTurns:
 
     def recovery_epoch(self, room):
         with self._condition:
-            return self._recovery_epochs.get(room,0)
+            events = self._recovery_epochs.get(room)
+            return events[-1][0] if events else 0
 
-    def invalidate_dialogues(self, room):
+    def recovery_current(self, room, since, numbers, *, strict):
         with self._condition:
-            self._recovery_epochs[room] = self._recovery_epochs.get(room,0) + 1
+            events = self._recovery_epochs.get(room, ())
+            if events and since < events[0][0]-1 and strict:
+                return False
+            return not any(seq > since and
+                           (number in numbers or strict and (not number or not numbers))
+                           for seq, number in events)
+
+    def invalidate_dialogues(self, room, *, revoked_number=""):
+        from .outbound import native_key
+        with self._condition:
+            events = self._recovery_epochs.setdefault(room, deque(maxlen=64))
+            events.append((events[-1][0]+1 if events else 1, native_key(revoked_number)))
             for key, turn in self._active.items():
                 if key[1] == room:
                     turn.previous_dialogue = None

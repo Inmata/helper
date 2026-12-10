@@ -956,6 +956,10 @@ class Plugin:
                     if self._advance_turn(turns, turn, ctx):
                         if active_budget is not None:
                             active_budget.revise()
+                            from wxbot_framework.conversation.outbound import native_key
+                            number = native_key(turn.message.data.get("native_message_id"))
+                            if number:
+                                active_budget.recovery_sources.add(number)
                         raise TurnChanged
                 finally:
                     if active_budget is not None:

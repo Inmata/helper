@@ -66,6 +66,63 @@ class ImagePlan:
     edit: bool = False
 
 
+@dataclass(frozen=True)
+class SubjectQuestion:
+    """A name match is evidence about spelling, not permission to use a portrait."""
+    names: tuple
+
+    @property
+    def fact(self):
+        return "待区分的同名称呼：" + "、".join(self.names) + "。确认画面主体是否指群友本人，不预设需要照片。"
+
+
+def bounded_create(ctx, job, profiles, *, required_references, missing_reference, edit):
+    # This route may only submit the approved text, never search the room or fetch a portrait.
+    if (edit or required_references or missing_reference or job.previous_prompt or job.quoted_image
+            or job.previous_image or job.material_sources):
+        return None, "这次需要用哪张图或哪份人物素材？请指明或引用。"
+    request = "\n".join((job.prompt, *job.revisions))
+    if job.revisions and any(uses_previous_picture(text) for text in job.revisions):
+        return None, "最新补充指定了旧图，需核对具体参考图。"
+    subject = request
+    if profiles.bot:
+        for name in [profiles.bot["name"], *profiles.bot["aliases"]]:
+            if name:
+                subject = re.sub(r"(?m)^(\d+\. )@" + re.escape(name) + r"(?=\s|[，,:：])", r"\1", subject)
+    if SELF_AVATAR_HINT.search(subject) or wants_room_cast(subject, profiles.portraits.room_aliases):
+        return None, "这次需要用哪张图或哪份人物素材？请指明或引用。"
+    names = tuple(n for n in profiles.mentioned if n.casefold() in subject.casefold())
+    frame = job.message.data.get("_contextual_frame")
+    if (frame and frame.reason in ("named production mandate", "owner confirmation")
+            and not re.search(r"画他|画她|画我|肖像|人像|本人|外貌|样貌|长相|出镜|照片|档案|合影|照着|画成", subject)):
+        names = tuple(n for n in names if n not in frame.contract)
+    if names:
+        # Use only this verified commission and its corrections, no biographies, other turns or file names.
+        # A single result must account for *all* collisions. An uncertain decision cannot attach assets.
+        try:
+            scores = ctx.jev.choice({"本次绘图要求（按先后）": subject, "与群友称呼重名的词": list(names)},
+                "只判断最新有效要求是否依赖这些群友的真实身份、相貌或资料。不把词面相同当作指人。"
+                "分清普通名词、动物、地名、题字、署名、被排除的人和真正要画的人；照片也可以只指写实画风。"
+                "普通词义足以理解且没有指向真人的依据时按普通词义。旧要求被明确纠正时以新要求为准。"
+                "再核对最新整份委托：即使画的不是群友，要求照着未给出的底图画、翻档案或依其他素材时也不能直接画。",
+                {"independent": "所有同名词都无需取用群友素材，只凭原话即可画；或用户已明确允许自创。",
+                 "member": "至少一个对象需要指定群友本人的实际形象或其档案。",
+                 "asset": "除此以外还需要本次没有提供的图片、旧作品或其他外部资料。",
+                 "unknown": "有具体线索同时指向不同主体，或无法判断是否需要群友素材。"}, timeout=2)
+        except (JevError, OSError, TimeoutError, ValueError):
+            scores = {}
+        decision = next((option for option in ("member", "asset", "independent")
+                         if scores.get(option, 0) >= .8), "uncertain" if scores else "unavailable")
+        ctx.logger.info("生图同名核对：消息=%s 命中数=%d 结果=%s", job.snapshot.anchor_id, len(names), decision)
+        if decision == "member":
+            return None, "已判断需要群友本人素材。确认尚缺的来源，不重复询问是不是指真人。"
+        if decision == "asset":
+            return None, "补齐指定的参考来源，不能把这次任务当成纯文字绘图。"
+        if decision != "independent":
+            return None, SubjectQuestion(names)
+    return ImagePlan(request, ()), ""
+
+
 class ImageProfiles:
     def __init__(self, ctx, snapshot, request, *, quote=""):
         self.ctx = ctx
@@ -174,24 +231,9 @@ def explicit_image_plan(ctx, message, job, sources, references, profiles, *,
 
 def prepare_image(ctx, message, snapshot, sources, references, guard, profiles, *,
                   missing_reference, required_references, edit, job=None):
-    if getattr(job,"raw_create",False):
-        # Pure new work only. Never replace an edit/asset/person with a hallucinated new picture,
-        # or silently fall through to a second LLM that reads the entire room.
-        subject=job.prompt
-        if profiles.bot:
-            for name in [profiles.bot["name"],*profiles.bot["aliases"]]:
-                if name:subject=re.sub(r"(?m)^(\d+\. )@"+re.escape(name)+r"(?=\s|[，,:：])",r"\1",subject)
-        frame=job.message.data.get("_contextual_frame")
-        # A verified delegate can be named as a coordinator without becoming a depicted person.
-        # Asset requirements still have their original routing and objective file checks.
-        names=profiles.mentioned
-        if frame and frame.reason in ("named production mandate","owner confirmation") and not re.search(r"画他|画她|画我|肖像|人像|本人|外貌|样貌|长相|出镜|照片|档案|合影|照着|画成",subject):
-            names=[n for n in names if n not in frame.contract]
-        if (edit or required_references or missing_reference or job.previous_prompt or job.revisions
-                or job.quoted_image or job.previous_image or job.material_sources or any(n in subject for n in names)
-                or SELF_AVATAR_HINT.search(job.prompt) or wants_room_cast(job.prompt,profiles.portraits.room_aliases)):
-            return None, "这次需要用哪张图或哪份人物素材？请指明或引用。"
-        return ImagePlan(job.prompt, ()), ""
+    if getattr(job, "raw_create", False):
+        return bounded_create(ctx, job, profiles, required_references=required_references,
+                              missing_reference=missing_reference, edit=edit)
     if job is not None and job.portrait_question:
         pending = job.portrait_question
         if any(not Path(path).is_file() for path in pending.plan.references):

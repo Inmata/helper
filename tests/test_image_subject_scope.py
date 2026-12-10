@@ -1,0 +1,209 @@
+"""Replay group text at application ingress. Only the external semantic/output services are scripted."""
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import test_image_generation as images
+from wxbot_framework.app.ingress import MessageIngress
+from wxbot_framework.messaging.ordering import MessageWatermarks
+from wxbot_framework.sdk import Message
+from wxbot_framework.integrations.jev import JevError
+
+
+class ImageSubjectScope(unittest.TestCase):
+    def setUp(self):
+        f = self.f = images.ImageGenerationTests()
+        f.setUp()
+        self.addCleanup(f.tearDown)
+        f.plugin.contextual_routing = True
+        f.plugin.aliases = ("a姐",)
+        capture = MessageWatermarks()
+        self.ingress = MessageIngress(SimpleNamespace(config={}, members=f.members,
+            plugins=SimpleNamespace(capture=capture.capture, dispatch=lambda m: f.plugin.on_message(m, f.ctx),
+                                    is_active=lambda _: False)))
+        self.draws, self.judged, self.frames = [], [], []
+        self.subject, self.related, self.route = "independent", True, "create"
+        self.prior = ""
+        self.author = "wxid_test"
+        self.number = 1200
+        self.spoken = "同名的这个词，你这张图里指什么？"
+        self.output = f.root / "output.png"
+        self.output.write_bytes(images.PNG)
+        def submit(instruction, **opts):
+            self.draws.append((instruction, opts["references"]))
+            return SimpleNamespace(path=self.output, task_id="")
+        self.enterContext(patch.object(f.plugin.image_reply._client, "submit", side_effect=submit))
+        def choices(state, questions, **opts):
+            self.frames.append(state)
+            result = {}
+            for key, (_, options) in questions.items():
+                pick = {"next": self.route, "source":"present", "authority":"yes", "ref":"none",
+                        "agreed":"other", "recipient":"open"}.get(key)
+                if key.startswith("line"):
+                    row = next(x for x in state["按真实顺序的群内原话"] if x["编号"] == key[4:])
+                    pick = "same" if self.prior and self.prior in row["原话"] else "other"
+                pick = pick if pick in options else "none" if "none" in options else next(iter(options))
+                result[key] = {o: float(o == pick) for o in options}
+            return result
+        def choice(state, instruction, options, **kw):
+            if "与群友称呼重名的词" not in state:
+                raise JevError("offline")
+            self.judged.append(state)
+            if self.subject == "offline":
+                raise JevError("offline")
+            if self.subject == "weak":
+                return dict(independent=.51, member=.47, unknown=.02)
+            return {o: float(o == self.subject) for o in options}
+        def noul(state, qs, **opts):
+            if "新的发言" in state:
+                return [float(self.related and "补齐" in q["true"]) for q in qs]
+            return [1.] * len(qs)
+        f.ctx._jev = SimpleNamespace(choices=choices, choice=choice, noul=noul)
+        original = f.ctx._llm.complete_text
+        def compose(system, text, **opts):
+            if '"待确认"' in text:
+                return self.spoken
+            return original(system, text, **opts)
+        self.enterContext(patch.object(f.ctx._llm, "complete_text", side_effect=compose))
+        for name in ("鲶鱼", "海豹", "青柠", "白露", "松鼠"):
+            f.knowledge.entity(images.ROOM, name, pinned=True)
+        # Seed another person's unrelated utterance so the real contextual frame can run.
+        f.message("别人的私人背景资料不应出现在画图请求里", sender="wxid_else")
+
+    def send(self, body, *, sender=None, at=True):
+        self.number += 1
+        msg = Message(("@a姐 " if at else "") + body, images.ROOM, sender_id=sender or self.author,
+                      session_id=self.f.backend.session_id, sequence=self.number, is_group=True,
+                      data={"native_message_id": str(self.number), "at_members": ["wxid_robot"] if at else []})
+        self.ingress.submit(msg)
+        self.f.wait_done()
+        return msg
+
+    def test_literal_signed_title_and_exclusions_reach_image_without_portraits(self):
+        examples = [("鲶鱼", "生成一张鲶鱼照片"), ("海豹", "画一只海豹趴在浮冰上，像相机拍的"),
+                    ("青柠", "帮我拍张切开的青柠，背景纯白"), ("白露", "海报标题写「白露」，不画人"),
+                    ("松鼠", "画树林，松鼠只是右下角署名，不要画本人"),
+                    ("鲶鱼", "动物鲶鱼的照片 不要关联鲶鱼这个人")]
+        for i, (name, line) in enumerate(examples):
+            with self.subTest(line=line):
+                start = len(self.draws)
+                self.send(line, sender="wxid_case" + str(i))
+                self.assertEqual(len(self.draws) - start, 1, (line, self.f.backend.texts[-2:]))
+                prompt, refs = self.draws[-1]
+                self.assertIn(line, prompt)
+                self.assertEqual(refs, ())
+                self.assertNotIn("私人背景资料", str(self.judged[-1]) + prompt)
+                self.assertEqual(self.judged[-1]["与群友称呼重名的词"], [name])
+        self.assertEqual(len(self.f.backend.images), len(examples))
+        self.assertFalse(self.f.ctx._llm.plans)
+
+    def test_ambiguous_then_explicit_correction_in_contextual_or_legacy_turn(self):
+        first = "生成一张鲶鱼照片"
+        for i, (route, answer) in enumerate([("create", "动物鲶鱼的照片 不要关联鲶鱼这个人"),
+                                              ("legacy", "我要的是水里的那种，不要画成群友"),
+                                              ("legacy", "拍的是真鱼，保留照片风格")]):
+            with self.subTest(route=route, answer=answer):
+                self.author = "wxid_follow" + str(i)
+                self.subject, self.route, self.prior = "unknown", "create", ""
+                start = len(self.draws)
+                self.send(first)
+                self.assertEqual(len(self.draws), start)
+                self.assertIn(self.spoken, self.f.backend.texts[-1][1])
+                self.subject, self.route, self.prior = "independent", route, first
+                self.send(answer)
+                self.assertEqual(len(self.draws) - start, 1, self.f.backend.texts[-2:])
+                prompt, refs = self.draws[-1]
+                self.assertIn(first, prompt)
+                self.assertIn(answer, prompt)
+                self.assertEqual(refs, ())
+                self.assertNotIn("私人背景资料", prompt)
+                self.assertTrue(self.judged and answer in str(self.judged[-1]))
+        self.assertFalse(self.f.ctx._llm.plans)
+
+    def test_member_uncertain_or_unavailable_cannot_publish_missing_likeness(self):
+        for i, (vote, line) in enumerate([("member", "我要画群里那个叫海豹的人本人"),
+                                          ("unknown", "给白露来张照片，具体指谁你猜"),
+                                          ("weak", "做一张松鼠的头像"), ("offline", "青柠的照片")]):
+            with self.subTest(vote=vote):
+                self.subject = vote
+                self.send(line, sender="wxid_neg" + str(i))
+                self.assertFalse(self.draws)
+                self.assertIn(self.spoken, self.f.backend.texts[-1][1])
+        self.assertEqual(len(self.judged), 4)
+
+    def test_genuine_reference_still_blocks_and_unmatched_subject_is_zero_extra_calls(self):
+        self.send("根据上一张图片画鲶鱼，保留构图")
+        self.assertFalse(self.draws)
+        self.assertFalse(self.judged)
+        self.send("做一张蓝色圆环的海报", sender="wxid_other")
+        self.assertEqual(len(self.draws), 1)
+        self.assertFalse(self.judged)
+        self.assertFalse(self.f.ctx._llm.plans)
+
+    def test_failed_composition_does_not_mark_question_as_sent_or_retry_an_image(self):
+        self.subject, self.spoken = "unknown", ""
+        with self.assertLogs(self.f.ctx.logger, level="INFO") as records:
+            self.send("来张青柠照片")
+        self.assertTrue(any("未取得合格问句" in r for r in records.output), records.output)
+        self.assertTrue(any("结果=uncertain" in r for r in records.output), records.output)
+        job, = self.f.plugin.image_reply._jobs.values()
+        self.assertFalse(job.question_text)
+        self.assertFalse(self.draws)
+
+    def test_other_member_and_wrong_audience_cannot_fill_a_legacy_confirmation(self):
+        self.subject, self.route = "unknown", "create"
+        self.send("生成一张鲶鱼照片")
+        self.subject, self.route = "independent", "silent"
+        self.send("是动物，直接画", sender="wxid_intruder")
+        self.send("@别人 你看这个还行吗", at=False)
+        self.assertFalse(self.draws)
+        self.assertEqual(len(self.judged), 1)
+
+    def test_followup_adding_a_real_reference_does_not_submit_text_only(self):
+        self.subject = "unknown"
+        self.send("生成一张鲶鱼照片")
+        self.subject, self.route = "independent", "legacy"
+        self.send("是真鱼，按上一张图片画")
+        self.assertFalse(self.draws)
+        self.assertEqual(len(self.judged), 1)
+
+    def test_one_real_member_among_two_names_cannot_be_ignored(self):
+        self.subject = "member"
+        self.send("画青柠给群友白露拿着，要保留白露本人的长相")
+        self.assertFalse(self.draws)
+        self.assertEqual(set(self.judged[-1]["与群友称呼重名的词"]), {"青柠", "白露"})
+
+    def test_fresh_command_after_subject_question_does_not_inherit_old_picture(self):
+        self.subject = "unknown"
+        self.send("生成一张鲶鱼照片")
+        self.f.ctx._llm.complete_json = lambda *a, **k: {"绘图指令": "蓝色正方形"}
+        self.send("/生图 蓝色正方形", at=False)
+        self.assertEqual(len(self.draws), 1)
+        self.assertNotIn("鲶鱼", self.draws[0][0])
+        self.assertEqual(self.f.plugin.image_reply._jobs[(self.f.backend.session_id, images.ROOM, self.author)].prompt,
+                         "蓝色正方形")
+
+    def test_subject_writer_rejects_a_demand_for_a_picture_and_asks_about_the_word(self):
+        self.subject = "unknown"
+        f = self.f
+        write, judge = f.ctx._llm.complete_text, f.ctx._jev.noul
+        attempts, checks = [], []
+        def voice(system, payload, **opts):
+            if '"待确认"' not in payload:
+                return write(system, payload, **opts)
+            attempts.append(system)
+            return "你先给张照片？" if len(attempts) == 1 else "这里说的青柠，是水果还是咱群里那位？"
+        def inspect(state, questions, **opts):
+            if "待确认的事实" not in state:
+                return judge(state, questions, **opts)
+            checks.append(questions[0])
+            return [float("给张照片" not in state["拟发送的问句"])]
+        with (patch.object(f.ctx._llm, "complete_text", side_effect=voice),
+              patch.object(f.ctx._jev, "noul", side_effect=inspect)):
+            self.send("生成一张青柠照片")
+        self.assertEqual(len(attempts), 2)
+        self.assertIn("同名", checks[0]["instructions"])
+        self.assertIn("不要索要照片", attempts[-1])
+        self.assertFalse(any("给张照片" in text for _, text in f.backend.texts))
+        self.assertIn("水果还是咱群里那位", f.backend.texts[-1][1])
+        self.assertFalse(self.draws)

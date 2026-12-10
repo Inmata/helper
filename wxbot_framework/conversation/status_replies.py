@@ -24,6 +24,11 @@ QUESTION_CHECK = {
     "true": "询问同一个缺项，允许用群友间自然的说法重述。",
     "false": "换了素材来源、遗漏要选的对象、另提问题，或给出没有依据的进度。",
 }
+SUBJECT_CHECK = {
+    "instructions": "是否只问同名的称呼指什么，而不预设需要群友的照片或人物资料？",
+    "true": "用自己的话区分同名主体，让对方能直接回答是通常词义还是群友本人。",
+    "false": "擅自要求选图、引用或补照片，或没有问清同名主体。",
+}
 PUBLIC_LIMIT = "按当前人格用一句话点明这次的公开资料还无法核实哪个具体说法。只谈原问题里的疑点，省去泛泛表态、劝告和对消息来源的猜测。不复述传言为事实，不承诺继续查。"
 PUBLIC_LIMIT_CHECK = {
     "instructions": "回复是否点明原问题中哪个具体事实缺少依据，并把它保留为疑问？",
@@ -93,7 +98,9 @@ class StatusReplies:
                     if "公开资料核对" in state:
                         prompt = PUBLIC_LIMIT
                     elif clarification:
-                        prompt = "用当前人格问一句，把实际状态中需要对方确认的素材问清。保留对象和来源。"
+                        prompt = ("用当前人格问清同名称呼在这张图里指什么。不要索要照片；按原话措辞。"
+                                  if state.get("确认类型") == "画面主体" else
+                                  "用当前人格问一句，把实际状态中需要对方确认的素材问清。保留对象和来源。")
                     options = {"brief_persona": True} if receipt_deadline is not None or clarification else {}
                     text = " ".join(strip_links(model.complete_text(prompt, json.dumps(payload, ensure_ascii=False),
                                                                     max_tokens=128, **options)).split())
@@ -110,8 +117,9 @@ class StatusReplies:
                             accepted = ctx.jev.noul({**payload, "拟发送回复": text},
                                                     [PUBLIC_LIMIT_CHECK], timeout=2)[0] >= 0.75
                         elif clarification:
+                            check = SUBJECT_CHECK if state.get("确认类型") == "画面主体" else QUESTION_CHECK
                             accepted = ctx.jev.noul({"待确认的事实": state["待确认"], "拟发送的问句": text},
-                                                   [QUESTION_CHECK], timeout=2)[0] >= 0.7
+                                                   [check], timeout=2)[0] >= 0.7
                         else:
                             grounded, invented_action = ctx.jev.noul(
                                 {"实际状态": state, "拟发送回复": text},

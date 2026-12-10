@@ -758,6 +758,36 @@ class FixedPersonalityTests(unittest.TestCase):
         self.assertIn("A 是什么", history[0]["content"])
         self.assertEqual(history[1]["content"], "[机器人发言] B 是这样来的。")
 
+    def test_seen_own_account_question_is_neither_a_group_member_nor_confirmed_automatic(self):
+        from wxbot_framework.messaging.message import Message
+        provider = Mock(return_value="B 是这样来的。")
+        plugin = self.setup_chat(provider)
+        plugin.on_message(self.chat("A 是什么？",sequence=10),self.ctx)
+        for seq,text in ((91,"B 是这样来的。"),(92,"我手机补充：还有个例外。")):
+            self.store.record(Message(text,ROOM,sender_id=ROBOT,is_group=True,is_self=True,
+                session_id=self.backend.session_id,sequence=seq,data={"native_message_id":str(45500+seq),
+                                                                   "bot_generated":seq==91}))
+        plugin.on_message(self.chat("那为什么 B 还有例外？",sequence=11),self.ctx)
+        history=provider.call_args.kwargs["history"]
+        self.assertEqual([r["content"] for r in history[-2:]],["[本账号发言·来源未确认] B 是这样来的。",
+            "[本账号发言·来源未确认] 我手机补充：还有个例外。"])
+        self.assertTrue(all(r["role"]=="user" for r in history[-2:]))
+        self.assertIn("不把它算给任何群友",provider.call_args.args[0])
+        from types import SimpleNamespace
+        from wxbot_framework.conversation.authorship import ACCOUNT,quote_role
+        from wxbot_framework.conversation.reply_review import reply_evidence,correction_evidence
+        reader=self.chat("核对：到底谁说 B 是这样来的？",sequence=12)
+        snap=self.store.conversation_snapshot(reader)
+        ctx=SimpleNamespace(speaker_profile={},people=[],person_messages=[],knowledge=[])
+        rows=reply_evidence(snap,ctx)["聊天原文"]
+        for sample in ("B 是这样来的。","我手机补充：还有个例外。"):
+            fact=next(v for v in rows if v["原文"]==sample)
+            self.assertEqual((fact["角色"],fact["发言者"]), (ACCOUNT,ACCOUNT))
+        self.assertEqual(quote_role(self.store,ROOM,{"chatusr":ROBOT,"svrid":"45591"},snap.anchor_id),ACCOUNT)
+        checked=correction_evidence(None,self.store,snap,reader,"B 是这样来的，到底谁说的？")
+        self.assertTrue(any(v["原话"]=="B 是这样来的。" and v["角色"]==ACCOUNT for v in checked))
+        self.assertEqual(self.store.connection().execute("SELECT count(*) FROM outbound_attempts WHERE state='observed'").fetchone()[0],0)
+
     def test_cross_day_does_not_cancel_reply(self):
         def change(*args, **kwargs):
             self.now += timedelta(seconds=1)

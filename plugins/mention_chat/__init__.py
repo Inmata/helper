@@ -1023,8 +1023,10 @@ class Plugin:
                             yield
             raw_quote = message.data.get("quote") or {}
             routing_snapshot = snapshot
-            quote_is_bot = self.members.account in (raw_quote.get("fromusr"), raw_quote.get("chatusr"))
-            quote_hint = {"text": raw_quote.get("text") or "", "作者": "机器人" if quote_is_bot else raw_quote.get("name") or "群友"} if raw_quote else None
+            from wxbot_framework.conversation.authorship import ACCOUNT, BOT, MEMBER, quote_role
+            origin = quote_role(self.members,message.chat_id,raw_quote,snapshot.anchor_id) if raw_quote else MEMBER
+            quote_is_bot = origin == BOT
+            quote_hint = {"text": raw_quote.get("text") or "", "作者": origin if origin!=MEMBER else raw_quote.get("name") or MEMBER} if raw_quote else None
             try:
                 judge = getattr(ctx, "jev", None)
             except ValueError:
@@ -1134,6 +1136,8 @@ class Plugin:
                 quote, missing_quote = None, ""
             else:
                 quote, missing_quote = resolve_reply_quote(raw_quote, lambda mid: self.members.context_text(message.chat_id, mid))
+            if quote and raw_quote and origin != MEMBER:
+                quote = {**quote,"name":origin,"角色":origin}
             if not raw_quote and quote is None and routing and routing.previous_quote:
                 quote = routing.previous_quote
             voice_action = ""
@@ -1165,10 +1169,11 @@ class Plugin:
                                                     clean_query, quote=quote_hint if quote_is_bot else None,
                                                     quote_id=raw_quote.get("svrid", "") if quote_is_bot else "")
                 mark("纠错取证")
-                own_lines = [row for row in originals if row["发言人"] == "机器人"]
+                own_lines = [row for row in originals if row["角色"] == BOT]
                 self_facts["原话核对"] = "找到相关聊天原文" if originals else "本群最近14天没有找到对应的聊天原话"
                 self_facts["机器人原话"] = own_lines
-                self_facts["群友原话"] = [row for row in originals if row["发言人"] != "机器人"]
+                self_facts["群友原话"] = [row for row in originals if row["角色"] == MEMBER]
+                self_facts["本账号发言（手发或自动未确认）"] = [row for row in originals if row["角色"] == ACCOUNT]
                 snapshot = replace(snapshot, history=tuple(row for row in snapshot.history
                                    if not (row.get("bot_generated") or row.get("is_self"))))
                 if previous and previous.voice_action and (not raw_quote or any(r["形式"] == "微信语音" for r in own_lines)):

@@ -240,7 +240,7 @@ class ConversationHistory:
                  context_kind,reply_to) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (members.account, message.chat_id, message.sender_id, message.text,
                  now, message.session_id, message.sequence,
-                 int(message.is_self), 0,
+                 int(message.is_self and message.sender_id == members.account), 0,
                  native_id if native_id and native_id != "0" else None, kind, parent["id"] if parent else 0))
             if native_id:
                 members.outbound.link_observation(db,message.chat_id,native_id)
@@ -377,8 +377,12 @@ class ConversationHistory:
         for row in rows:
             item = dict(row)
             wxid = item["sender_id"]
-            if item["bot_generated"]:
-                item.update(speaker="机器人", speaker_name="机器人")
+            from .authorship import BOT, ACCOUNT, author_role
+            role = author_role(item)
+            if role == BOT:
+                item.update(speaker=BOT, speaker_name=BOT)
+            elif role == ACCOUNT:
+                item.update(speaker="本账号",speaker_name=ACCOUNT)
             else:
                 if wxid not in speakers:
                     number = len(speakers) + 1 if numbers is None else numbers.setdefault(wxid, len(numbers) + 1)

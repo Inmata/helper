@@ -94,12 +94,15 @@ def _speech_terms(text):
     return terms
 
 
+from .authorship import author_role, BOT, MEMBER
+
+
 def correction_evidence(jev, members, snapshot, message, question, *, quote=None, quote_id=""):
     """在同一段历史里找机器人和群友各自说过的话，保留真实发言人。"""
     rows = members.own_replies(snapshot)
     quoted = " ".join(strip_at_labels(quote["text"]).split()) if quote else ""
     direct = next((row for row in rows if quote_id and row["context_message_id"] == quote_id), None)
-    if direct is None and quoted:
+    if direct is None and not quote_id and quoted:
         direct = next((row for row in rows if " ".join(strip_at_labels(row["text"]).split()) == quoted), None)
     terms = _speech_terms((question + " " + quoted)[:320])
 
@@ -110,9 +113,9 @@ def correction_evidence(jev, members, snapshot, message, question, *, quote=None
     peers = members.recent_rows(snapshot.room, before_id=snapshot.anchor_id, context=True, limit=100,
                                 since=members.now() - timedelta(days=14), keywords=tuple(sorted(terms))) if terms else []
     peers = members.label_speakers(related(reversed(peers), 6), snapshot.room)
-    own = [direct] if direct is not None else related(rows, 6)
+    own = [direct] if direct is not None else ([] if quote_id else related(rows, 6))
     evidence = [{"编号": row["id"], "时间": row["received_at"], "形式": "微信语音" if row["context_kind"] == "voice" else "文字",
-                 "发言人": row.get("speaker_name", "机器人"), "本人": row.get("sender_id") == message.sender_id,
+                 "发言人": row.get("speaker_name", "机器人"), "角色": (author_role(row) if "speaker_name" in row else BOT), "本人": row.get("sender_id") == message.sender_id,
                  "原话": strip_at_labels(row["text"])} for row in (*own, *peers)]
     if direct is not None or jev is None or not evidence:
         return evidence
@@ -149,7 +152,7 @@ def reply_evidence(snapshot, context, *, quote=None, quote_is_bot=False, tools=(
         key = row.get("id", (row.get("speaker_name"), row["text"]))
         rows[key] = {
             "时间": str(row.get("received_at", "")),
-            "角色": "机器人" if row.get("bot_generated") or row.get("is_self") else "群友",
+            "角色": author_role(row),
             "发言者": row.get("speaker_name", snapshot.speaker_name),
             "编号": row.get("speaker", snapshot.speaker_tag),
             "类型": row.get("context_kind", ""), "原文": row["text"],

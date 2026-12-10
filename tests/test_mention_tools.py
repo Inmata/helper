@@ -230,8 +230,8 @@ class NativeIndexTests(unittest.TestCase):
         self.assertIsNone(self.service._map_message(message))
         record = RECENT_IMAGES.quoted(ROOM, svrid="4242")
         self.assertEqual((record.status, record.sender), ("pending", SENDER))
-        # 下载中的图也能按 md5 找到：引用里的编号对不上时不至于报“没收到”。
-        self.assertIs(RECENT_IMAGES.quoted(ROOM, svrid="1", md5=MD5), record)
+        self.assertIsNone(RECENT_IMAGES.quoted(ROOM, svrid="1", md5=MD5))
+        self.assertIs(RECENT_IMAGES.quoted(ROOM, md5=MD5), record)
         with self.assertLogs("NativeText", "INFO") as logs:
             download.set()
             ready = RECENT_IMAGES.wait(record, 3)

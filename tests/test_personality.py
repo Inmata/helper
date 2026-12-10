@@ -634,6 +634,8 @@ class FixedPersonalityTests(unittest.TestCase):
                 local.return_value.synthesize.return_value = b"audio"
                 provider.return_value = "这次可以正常说话。"
                 plugin.on_message(self.chat("再试一次", sequence=104), self.ctx)
+                self.assertEqual(self.backend.send_voice.call_count, 3)
+                plugin.on_message(self.chat("今天聊什么游戏？", sequence=105), self.ctx)
         self.assertEqual(self.backend.send_voice.call_count, 4)
         self.assertIn("失败也先把文字发出。", self.backend.sent[-1][1])
 
@@ -965,7 +967,8 @@ class FixedPersonalityTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertFalse(plugin.has_pending_callbacks())
         self.assertEqual(self.backend.sent, [])
-        provider.assert_called_once()
+        self.assertEqual(provider.call_count, 2)
+        self.assertEqual(*provider.call_args_list)
         self.assertFalse(any("实际状态" in call.args[0] for call in self.ctx._jev.noul.call_args_list))
         self.assertTrue(self.store.history("测试成员", ROOM))
 

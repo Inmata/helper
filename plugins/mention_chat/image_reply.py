@@ -9,6 +9,7 @@ import threading
 import time
 from uuid import uuid4
 
+from wxbot_framework.commands import is_control
 from wxbot_framework.conversation.members import SnapshotExpired
 from wxbot_framework.conversation.mention_tools import _within
 from wxbot_framework.conversation.turns import FOLLOW_SECONDS, PHOTO_TOPIC, judge_turn, turn_key
@@ -21,7 +22,7 @@ from wxbot_framework.messaging.mentions import addressed_elsewhere, strip_at_lab
 from wxbot_framework.messaging.text_receipts import PendingText
 from wxbot_framework.recent_images import ImageRecord, RECENT_IMAGES, READY
 from .portraits import MAX_REFERENCES, MissingPortrait
-from .image_plan import (CHAT_PHOTO_SOURCE, ImageProfiles, fallback_image, image_sources, prepare_image,
+from .image_plan import (CHAT_PHOTO_SOURCE, ImageProfiles, SubjectQuestion, fallback_image, image_sources, prepare_image,
                          select_image_sources, uses_previous_picture)
 
 TASK_SECONDS = 300
@@ -87,6 +88,7 @@ class ImageJob:
     observation_check: int = 0
     bind_delivered: bool = False
     raw_create: bool = False
+    subject_question: bool = False
     plan: object = None
     cancelled: object = field(default_factory=threading.Event)
     feedback_sent: bool = False
@@ -358,6 +360,8 @@ class ImageReply:
         if job.stage == "needs_input":
             if not job.question_text or time.monotonic() >= job.clarification_until:
                 return False
+            if job.subject_question and is_control(message.text):
+                return False  # A fresh command does not answer which subject the old requester meant.
             author_is_bot = ctx.members.account in (quote.get("fromusr"), quote.get("chatusr"))
             quoted_question = author_is_bot and strip_at_labels(quote.get("text") or "").strip() == job.question_text
             picture = quote.get("ref_type") == "3"
@@ -602,7 +606,8 @@ class ImageReply:
                                material_sources=material_sources,
                                base_reference=base_reference,
                                required_references=required_references,
-                               raw_create=bool(raw_create and mode=="create" and prior is None),
+                               raw_create=bool((raw_create and mode == "create" and prior is None)
+                                               or (prior and prior.subject_question and supplement and not quoted)),
                                edit=edit or bool(prior and (prior.edit or (prior.plan and prior.plan.edit))))
                 if prior is not None:
                     prior.cancelled.set()
@@ -710,7 +715,7 @@ class ImageReply:
                         job.ctx, job.message, job.snapshot, sources, references, job.guard, profiles, job=job, **options),
                         budget.remaining(PLAN_SECONDS, until=prepare_until), job.cancelled)
             except (LLMConnectionError, LLMFormatError, TimeoutError) as error:
-                if job.material_sources:
+                if job.material_sources or job.raw_create:
                     raise
                 job.ctx.logger.info("生图整理回退：task=%s error=%s", job.filename, type(error).__name__)
                 selection = {}
@@ -745,6 +750,9 @@ class ImageReply:
                     job.plan = replace(job.plan, references=paths, edit=True)
             if question:
                 job.stage = "needs_input"
+                job.subject_question = isinstance(question, SubjectQuestion)
+                if job.subject_question:
+                    question = question.fact
                 job.portrait_question = question if isinstance(question, MissingPortrait) else None
                 job.clarification_until = time.monotonic() + TASK_SECONDS
                 if job.portrait_question:
@@ -752,13 +760,19 @@ class ImageReply:
                     job.failure = text
                 else:
                     job.failure = question
-                    text = self._status.compose(job.message, job.ctx, {"待确认": question},
+                    facts = {"待确认": question}
+                    if job.subject_question:
+                        facts["确认类型"] = "画面主体"
+                    text = self._status.compose(job.message, job.ctx, facts,
                                                 personality=job.personality, guard=job.guard)
-                if text and job.ctx.reply_at(job.message, text, delivery_guard=job.guard):
+                result = job.ctx.reply_at(job.message, text, delivery_guard=job.guard) if text else None
+                if result:
                     job.question_sent_at = time.monotonic()
                     job.question_text = text
                 else:
-                    job.ctx.logger.info("生图追问未确认发出：消息=%s", job.source_id)
+                    reason = ("未取得合格问句" if not text else
+                              "等待发送回执" if isinstance(result, PendingText) else "发送未确认")
+                    job.ctx.logger.info("生图追问未确认发出：消息=%s 原因=%s", job.source_id, reason)
                 return
             job.ctx.logger.info("生图要求已整理：task=%s references=%d", job.filename, len(job.plan.references))
         job.stage = "submitting"

@@ -67,6 +67,15 @@ class AddressedAnswer(TestCase):
         self.assertFalse(self.f.backend.images); self.assertFalse(self.f.server.calls)
         self.assertEqual(sum("next" in q for q in self.judgments),1)
 
+    def test_native_single_recipient_does_not_depend_on_rendered_nickname(self):
+        # A room alias with spaces isn't learned as one token; neither case is a
+        # reason to discard the real recipient list and guess from the visible text.
+        for line in ("@新 的群名片\u2005你怎么想？", "你怎么想？"):
+            self.say(line,[BOT])
+        self.assertEqual([text.split("\n")[-1] for _,text in self.f.backend.texts],[ANSWER]*2)
+        self.say("你怎么想？",[B])
+        self.assertEqual(len(self.f.backend.texts),2)
+
     def test_typed_call_still_answers_once_when_exact_event_reenters(self):
         m=self.say("@a姐 "+FOLLOW)
         self.f.plugin.on_message(m,self.f.ctx)

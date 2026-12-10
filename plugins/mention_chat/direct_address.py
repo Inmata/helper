@@ -17,6 +17,10 @@ def directly_called(message, source, names, account):
     targets = set(message.data.get("at_members") or ())
     if targets and account not in targets:
         return False
+    # The platform confirms the intended recipient by account ID. A stale display
+    # name (including spaces), or its absence from the rendered text, cannot revoke it.
+    if source == "structural" and targets == {account}:
+        return True
     raw = message.text.strip()
     # Only genuine mentions in this outer turn matter. A quoted example or an email
     # in a request is neither a recipient nor evidence against a native direct call.
@@ -27,8 +31,6 @@ def directly_called(message, source, names, account):
         return False
     tag = "@" + label.casefold()
     s = surface.casefold()
-    if source == "structural" and targets == {account}:
-        return True
     if len(targets)>1:
         # Receiving a group mention alongside a human still includes the bot. The speaker
         # must actually assign the answer to someone else or excuse the bot; a model's

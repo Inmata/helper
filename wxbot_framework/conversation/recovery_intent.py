@@ -11,6 +11,10 @@ _PREVIOUS = re.compile(r"刚才|刚刚|方才|(?:上|前|那|原)(?:面|一|个|
 _MISSING = re.compile(r"没(?:有|能)?(?:看|见|收|听|刷|找到)|漏(?:了|掉|看|收)|不见|消失")
 _OBJECT = re.compile(r"答(?:案|复)|回(?:复|答)|正文|内容|原文|图片|语音|消息|文字|结论|那条|那段|那句")
 _TRANSFORM = re.compile(r"翻译|润色|改写|措辞|改成|修改|解释|区别|怎么用|压缩|总结|引用格式|换成|重新写|新(?:图|版|的|做)|不一样|那样|类似|别的|另外|另画|再画|转发给|举例|这句.{0,3}(?:意思|英文)")
+# Look for an independent question or new deliverable before treating old delivery as the task.
+_CONTENT_QUESTION = re.compile(r"几点|几时|几[个天种次]|何时|为何|如何|为什么|怎么办|怎[么样]|咋|多少|是否|哪[个里种些天]|谁|什么|叫什么|是吧|对吗")
+_NEW_DELIVERABLE = re.compile(r"另(?:外|一|几个|种)|其[他余它]|不同|别的|新(?:的|一|图|版)|替代|换.{0,3}(?:个|种|款)|推荐|比较|对比")
+_CLAUSE = re.compile(r"[，,。；;！？!?]")
 _NEGATED = re.compile(r"(?:别|不用|不要|禁止|不必|先不).{0,7}(?:补|重|再|发|传|贴)")
 _QUOTED = re.compile(r"['\"‘“「《].*?['\"’”」》]")
 _CHECKS = (
@@ -44,15 +48,24 @@ def delivery_intent(message,ctx,words,*,has_live=False,directed=False):
         return "new"
     bare = _QUOTED.sub("",w)
     action, prior, missing, obj = (bool(r.search(bare)) for r in (_DELIVER,_PREVIOUS,_MISSING,_OBJECT))
+    independent = bool(_TRANSFORM.search(bare) or _NEW_DELIVERABLE.search(bare) or _CONTENT_QUESTION.search(bare))
     if _NEGATED.search(bare):
-        return "new" if _TRANSFORM.search(bare) else "stop"
+        return "new" if independent else "stop"
+    if independent:
+        # A delivery-status question is not authority for a copy. But an independent
+        # content question in the same sentence is still entitled to an answer.
+        clauses = [c.strip() for c in _CLAUSE.split(bare) if c.strip()]
+        if (missing and prior and not _TRANSFORM.search(bare) and not _NEW_DELIVERABLE.search(bare)
+                and all(_MISSING.search(c) or not _CONTENT_QUESTION.search(c) for c in clauses)):
+            return "stop"
+        return "new"
     if _TRANSFORM.search(bare) or bare != w and not (action and (prior or missing)):
         return "new"
     if action and (prior or missing):
         return "recover"
     # Broader deictic forms ("上个答案呢", "我漏看了你给我的结论") require either a live capability
     # or an unresolved scoped send. Even a confident model result only enters the proof gate.
-    if not (directed or has_live or action or missing or prior and obj):
+    if not (action or missing or prior):
         return "new"
     try:
         row = recent_unknown(ctx.members,message)
@@ -69,6 +82,7 @@ def delivery_intent(message,ctx,words,*,has_live=False,directed=False):
                 r"什么|多少|哪[个里]|为什么|怎么|是否|是吧|对吗|是不是|叫.+吗",bare):
             return "new"
     except Exception:
-        pass  # inability to classify an ambiguous follow-up is not permission for a new job
-    return "stop"
-
+        pass
+    # An outage is not a reason to silence an independent next turn. With no indication
+    # of looking for a prior delivery, accept it as new; never replay an old body here.
+    return "stop" if (action or missing or prior and obj) else "new"

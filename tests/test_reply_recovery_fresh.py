@@ -77,4 +77,3 @@ class RecoveryTests(unittest.TestCase):
             case.wait_done()
         self.assertEqual((submit.call_count, [c.args[0] for c in query.call_args_list], len(case.backend.images)),
                          (1, ["job-317","job-317"], 1))
-

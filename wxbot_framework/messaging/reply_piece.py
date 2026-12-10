@@ -40,4 +40,3 @@ def piece_scope(piece):
         yield
     finally:
         CURRENT_PIECE.reset(token)
-

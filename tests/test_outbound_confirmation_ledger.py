@@ -157,7 +157,7 @@ class Scenarios(unittest.TestCase):
             self.images.sent(R,A,p,svrid=n)
         self.assertEqual(self.sql("SELECT native_id FROM observed_events WHERE kind='image' ORDER BY id"),[(N,),(M,)])
         self.assertEqual([v[2] for v in self.attempts()],["",""])
-        self.assertEqual([v[0] for v in self.sql("SELECT source_id FROM outbound_attempts")],[1,2])
+        self.assertEqual([v[0] for v in self.sql("SELECT source_id FROM outbound_attempts ORDER BY id")],[1,2])
         self.m.close(); self.start()
         self.assertEqual(self.images.quoted(R,svrid=N,members=self.m).path,str(p))
         self.assertIsNone(self.images.quoted(R,svrid="99999999",md5=__import__("hashlib").md5(p.read_bytes()).hexdigest(),members=self.m))

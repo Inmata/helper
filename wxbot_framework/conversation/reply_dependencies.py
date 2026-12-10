@@ -7,12 +7,9 @@ def bind_sources(budget, members, snapshot, evidence, selected=()):
         return
     numbers, ids = set(), set()
     missing = False
-    for row in (*snapshot.messages,*snapshot.group_messages,*snapshot.history):
-        if not isinstance(row,dict):continue
-        number = native_key(row.get("context_message_id"))
-        if number:numbers.add(number)
-        elif type(row.get("id")) is int:ids.add(row["id"])
-        elif row.get("text"):missing = True
+    # Ambient transcript rows accompany every model call, even arithmetic. Merely
+    # being in that window does not make them the source of a claim. Bind the
+    # planner's retrieved material, selected writer evidence, and explicit quote instead.
     records = getattr(evidence,"records",None)
     material = list(records.values()) if isinstance(records,dict) else []
     material.extend(r for r in selected if isinstance(r,dict))
@@ -40,4 +37,3 @@ def bind_sources(budget, members, snapshot, evidence, selected=()):
     with budget.lock:
         budget.recovery_sources.update(numbers)
         budget.unmapped_evidence |= missing
-

@@ -134,7 +134,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.states(),[])
 
     def test_silence_after_restart_not_a_new_request(self):
-        for words in ("没收到，再发一次","重试","再试一次","把刚才那条再发一遍", 
+        for words in ("没收到，再发一次","重试","再试一次","把刚才那条再发一遍",
                       "我刚没看到，可以重新发一下吗？","刚才的回复能再发我一下吗？"):
             plugin = Plugin()
             plugin.members,plugin.room_state = self.ctx.members,None
@@ -162,7 +162,9 @@ class GateTests(unittest.TestCase):
             self.assertEqual(delivery_intent(self.message,self.ctx,"方便把那个拿给我看看吗",directed=True),"recover")
         with patch.object(self.ctx.jev,"noul",return_value=[0.01,0.99]):
             self.assertEqual(delivery_intent(self.message,self.ctx,"明天早餐供应豆浆吗",directed=True),"new")
-        for words in ("把刚才的回答翻译成英文再发给我","解释‘麻烦重发’的意思","我想要一张类似的新图"):
+        for words in ("把刚才的回答翻译成英文再发给我","解释‘麻烦重发’的意思","我想要一张类似的新图",
+                      "几点关门？","刚才那款已经看过，再发三个其他游戏推荐",
+                      "之前的邮件重新发送，附件为什么会丢？","别再发刚才那条了，周六几点开门？"):
             self.assertEqual(delivery_intent(self.message,self.ctx,words,directed=True),"new")
         self.assertEqual(self.calls,["11111"])
 
@@ -174,4 +176,3 @@ class GateTests(unittest.TestCase):
             self.assertEqual(b.remaining(90),90)
             clock[0]+=SEARCH_WALL_SECONDS+90
             with self.assertRaises(ReplyExpired):b.remaining(1)
-

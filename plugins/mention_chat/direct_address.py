@@ -29,13 +29,20 @@ def directly_called(message, source, names, account):
     s = surface.casefold()
     if source == "structural" and targets == {account}:
         return True
-    if len(targets)>1 or s.count("@")>1:
-        # Native recipients and an outer, collective vocative ("两位…", "你们俩…")
-        # establish a shared audience. The specific verb/topic doesn't need an allowlist.
-        body = strip_at_labels(surface)
-        body = re.sub(r"^(?:@[^@\s，,：:]+[\s，,：:]+)+", "",body)
-        return bool(targets and account in targets and re.search(
-            r"(?:^|[，,。！？!?：:])\s*(?:你们(?:俩|两位|两个)?|你俩|两位|各位|大家)(?!的)", body))
+    if len(targets)>1:
+        # Receiving a group mention alongside a human still includes the bot. The speaker
+        # must actually assign the answer to someone else or excuse the bot; a model's
+        # unconstrained "probably talking to others" is not such evidence.
+        preamble = re.match(r"^(?:@[^@\s，,：:]+[\s，,：:]+)+",surface)
+        labels = re.findall(r"@([^@\s，,：:]+)",preamble[0] if preamble else "")
+        own = {n.casefold() for n in names}
+        other = {n.casefold() for n in labels if n.casefold() not in own}
+        body=strip_at_labels(surface)
+        if body==surface and preamble:
+            body=surface[preamble.end():]
+        return not assigned_elsewhere(body,own,other)
+    if s.count("@")>1:
+        return False  # No platform recipients: in-text mentions are not a collective mandate.
     if s.startswith(tag):
         return True
     return s.endswith(tag) and (len(s) == len(tag) or s[-len(tag)-1] in " \t\r\n，,。！？!?：:")
@@ -48,6 +55,29 @@ _QUIET = re.compile(r"(?:你|这(?:一)?(?:条|次)|请|先|暂时|就|也|都|�
                     r"(?:回(?:答|应|复|我|话)?|说(?:话)?|出声|插话)(?:我|这(?:一)?(?:条|句|个问题))?"
                     r"(?:了|啦|哈|啊|哦|吧|谢谢|就好)*|(?:你)?(?:先)?听(?:着|听)(?:就好|就行|即可)")
 _REOPEN = re.compile(r"[?？]|吗[吧呢呀啊]?\s*$|(?:你(?:再|先|也)?|请|麻烦|还是|不过|但是)(?:说|讲|答|告诉|解释|查|帮)|怎么|什么|为啥|为什么|具体哪")
+def assigned_elsewhere(body, own, others):
+    """For already verified multi-@ recipients, excuse only a named listener or a sole named respondent."""
+    body=body.casefold()
+    roles={}
+    for clause in re.split(r"[，,。；;！？!?]",body):
+        clause=clause.strip()
+        for label in (own|others):
+            if not label or label not in clause:continue
+            before,_,after=clause.partition(label)
+            after=after.lstrip(" ：:，,")
+            # Named third parties retain their own silence; "小王先不用回" cannot excuse A姐.
+            if _QUIET.fullmatch(after) or re.fullmatch(r"(?:你)?(?:先)?(?:听|看)(?:一?下|着|听|看)(?:就好|就行|即可)?",after):
+                roles[label]="listen"
+            elif (re.search(r"(?:我|(?:这(?:题|个|事)))?(?:只|先)?(?:想|要)?(?:问问?|请教|请|听听)$",before)
+                  or re.match(r"(?:你)?(?:请|来|先|也|帮忙|麻烦)*(?:说|讲|答|回|谈|解释|看看|分析|想想|怎么看)",after)):
+                roles[label]="answer"
+    if any(roles.get(n)=="answer" for n in own):return False
+    if any(roles.get(n)=="listen" for n in own):return True
+    # A shared invitation can follow one person's contribution.
+    if re.search(r"(?:^|[，,。！？!?：:])\s*(?:你们(?:俩|两位|两个)?|你俩|两位|各位|大家)(?!的)",body):
+        return False
+    return any(roles.get(n)=="answer" for n in others)
+
 def asks_for_silence(words, *, standalone=False):
     # Look at the sender's unquoted clauses, not their order or words inside an example.
     outer = re.sub(r"""“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|`[^`]*`""", "〈引文〉", words)

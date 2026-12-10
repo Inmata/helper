@@ -189,3 +189,13 @@ class AddressedAnswer(TestCase):
             self.assertEqual(old_wire.call_count,1)
             last=self.f.members.connection().execute("SELECT source_id FROM reply_receipts ORDER BY id DESC LIMIT 1").fetchone()[0]
             self.assertEqual(last,self.f.members.message_id(m))
+
+    def test_verified_multi_address_defaults_to_answer_but_respects_named_listener(self):
+        for question in ("A姐你先说，小王听一下。","这题我问A姐，小王先不用回。",
+                         "能帮我评价这几条评论吗？","A姐想请教一下，小王只作见证"):
+            before=len(self.writes)
+            self.say("@a姐\u2005@小王\u2005"+question,[BOT,B])
+            self.assertEqual(len(self.writes)-before,1,question)
+        for hold in ("小王先答，A姐先别说。","这题只问小王。","小王你来解释。"):
+            self.say("@a姐\u2005@小王\u2005"+hold,[BOT,B])
+        self.assertEqual(len(self.writes),4)

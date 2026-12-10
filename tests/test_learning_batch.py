@@ -43,9 +43,9 @@ class BatchAtomicityTests(unittest.TestCase):
         message_id = self.record("我喜欢吉他和爬山")
         model = Mock(complete_json=Mock(return_value={"entities": [], "memories": [
             {"subject_type": "speaker", "subject": "P1", "key": "爱好一", "kind": "本人陈述",
-             "content": "喜欢吉他", "tags": [], "message_ids": [message_id]},
+             "content": "喜欢吉他", "tags": [], "message_ids": [message_id], "receipts": ["我喜欢吉他和爬山"]},
             {"subject_type": "speaker", "subject": "P1", "key": "爱好二", "kind": "本人陈述",
-             "content": "喜欢爬山", "tags": [], "message_ids": [message_id]}]}))
+             "content": "喜欢爬山", "tags": [], "message_ids": [message_id], "receipts": ["我喜欢吉他和爬山"]}]}))
         worker = MemoryWorker(kb, model)
         original, calls = kb.put, []
 

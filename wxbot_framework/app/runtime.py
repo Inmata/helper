@@ -138,6 +138,19 @@ class BotApplication:
         if self._startup_messages_attempted:
             return
         self._startup_messages_attempted = True
+        # Local operator may explicitly request one silent maintenance restart.
+        # Consume only after a successful connection; never suppress subsequent normal starts.
+        once = self.root / ".runtime" / "silent_start.once"
+        try:
+            once.replace(once.with_suffix(".consumed"))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning("一次性静默启动标记无法归档；本次仍跳过群公告和问候")
+            return
+        else:
+            logger.info("本次为静默维护重启，已跳过启动公告和问候")
+            return
         send_startup_messages(self.startup_notice, self.startup_greeting)
 
     def execute(self, command):
@@ -156,10 +169,12 @@ class BotApplication:
         if self.members is None or not self.members.history_enabled or self.members.daily_clear:
             raise ValueError("长期记忆和定时聊天需要成员记录，history_enabled=true、daily_clear=false")
         from ..integrations.llm import LLMClient
-        client = LLMClient.from_file(self.store.path.parent / self.config.get("llm_config_file", "llm_config.json"))
+        path = self.store.path.parent / self.config.get("llm_config_file", "llm_config.json")
+        client = LLMClient.from_file(path)
         if self.memory_options["enabled"] and not self.memory_worker:
             from ..memory.worker import MemoryWorker
-            self.memory_worker = MemoryWorker(self.knowledge, client, batch_size=self.memory_options["batch_size"],
+            self.memory_worker = MemoryWorker(self.knowledge, LLMClient.learning_from_file(path),
+                                              batch_size=self.memory_options["batch_size"],
                                               flush_seconds=self.memory_options["flush_seconds"],
                                               display_timezone=self.display_timezone, jev=self._jev_client(),
                                               persona_refresh_hours=self.memory_options["persona_refresh_hours"],
@@ -199,7 +214,10 @@ class BotApplication:
                 if not self.members or not self.members.history_enabled or self.members.daily_clear:
                     raise ValueError("后台功能需要持久化的群聊记录")
                 from ..integrations.llm import LLMClient
-                LLMClient.from_file(self.store.path.parent / candidate.get("llm_config_file", "llm_config.json"))
+                path = self.store.path.parent / candidate.get("llm_config_file", "llm_config.json")
+                LLMClient.from_file(path)
+                if memory["enabled"]:
+                    LLMClient.learning_from_file(path)
             if section == "memory" and self.memory_worker:
                 self.memory_worker.close()
                 self.memory_worker = None

@@ -2,6 +2,7 @@
   "base_url": "https://api.deepseek.com",
   "api_key": "",
   "model": "deepseek-flash",
+  "learning": {},
   "timeout_seconds": 20,
   "max_tokens": 512,
   "chat_timeout_seconds": 60,

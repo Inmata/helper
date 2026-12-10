@@ -8,7 +8,7 @@ from .plugin_engine.manifest import announcement_text
 def feature_options(config):
     if not isinstance(config.get("memory", {}), dict) or not isinstance(config.get("hourly_chat", {}), dict):
         raise ValueError("memory 和 hourly_chat 应为JSON对象")
-    memory = {"enabled": False, "batch_size": 50, "flush_seconds": 600,
+    memory = {"enabled": False, "batch_size": 50, "flush_seconds": 7200,
               "persona_refresh_hours": 24, "persona_days": 7,
               "seed_file": ".runtime/group_knowledge_seed.json", **config.get("memory", {})}
     hourly = {

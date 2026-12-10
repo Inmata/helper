@@ -293,7 +293,7 @@ class MemoryTests(unittest.TestCase):
         msg_id = self.store.message_id(msg)
         model = Mock(complete_json=Mock(return_value={"entities": [], "memories": [{
             "subject_type": "speaker", "subject": "P1", "key": "爱好", "kind": "本人陈述",
-            "content": "喜欢吉他", "tags": ["吉他"], "message_ids": [msg_id]}]}))
+            "content": "喜欢吉他", "tags": ["吉他"], "message_ids": [msg_id], "receipts": ["我喜欢吉他"]}]}))
         worker = MemoryWorker(kb, model)
         worker.process(ROOM, kb.batch(ROOM))
         self.assertEqual(kb.cursor(ROOM), msg_id)
@@ -343,34 +343,38 @@ class MemoryTests(unittest.TestCase):
 
     def test_repeating_same_group_message_does_not_promote_public_memory(self):
         self.check_public_memory_evidence(
-            [("今天一起去公园", CAT), ("今天一起去公园", OTHER), ("今天一起去公园", CAT)],
-            [("公园门口有停车位", OTHER), ("下午走湖边的步道", CAT)],
+            [("今天一起去公园集合", CAT), ("今天一起去公园集合", OTHER), ("今天一起去公园集合", CAT)],
+            [("公园集合点在门口停车位", OTHER), ("公园集合后下午走湖边步道", CAT)],
         )
 
     def test_repetition_does_not_supply_second_group_speaker(self):
         self.check_public_memory_evidence(
-            [("今天一起去公园", CAT), ("公园门口有停车位", CAT), ("下午走湖边的步道", CAT),
-             (" 今天一起去公园 ", OTHER)],
-            [("记得从公园西门集合", OTHER)],
+            [("今天一起去公园集合", CAT), ("公园集合点在门口停车位", CAT), ("公园集合后下午走湖边步道", CAT),
+             (" 今天一起去公园集合 ", OTHER)],
+            [("公园集合记得从西门进", OTHER)],
         )
 
     def test_repetition_is_not_evidence_when_the_model_skips_the_first_original(self):
         self.check_public_memory_evidence(
-            [("今天一起去公园", CAT), ("公园门口有停车位", CAT), ("下午走湖边的步道", CAT),
-             ("今天一起去公园", OTHER)],
-            [("记得从公园西门集合", OTHER)],
+            [("今天一起去公园集合", CAT), ("公园集合点在门口停车位", CAT), ("公园集合后下午走湖边步道", CAT),
+             ("今天一起去公园集合", OTHER)],
+            [("公园集合记得从西门进", OTHER)],
             uncited_sequences=(1,),
         )
 
     def check_public_memory_evidence(self, initial, independent, *, uncited_sequences=()):
-        topic = "群内公园话题"
+        topic = "公园集合"
         uncited_ids = set()
 
         def extract(_system, user, **_options):
-            refs = [row["id"] for row in json.loads(user)["messages"] if row["id"] not in uncited_ids]
+            payload = json.loads(user)
+            rows = [row for row in payload["messages"] if row["id"] not in uncited_ids]
+            refs = [row["id"] for row in rows]
+            targets = [t for e in payload["existing_topics"] for t in e["topics"] if t["key"]==topic]
             return {"entities": [], "memories": [{
                 "subject_type": "group", "subject": "本群", "key": topic, "kind": "群内玩笑",
-                "content": topic, "tags": [], "message_ids": refs,
+                "content": topic, "tags": [], "message_ids": refs, "receipts": [row["text"].strip() for row in rows],
+                **({"operation":"same","target":targets[0]["id"]} if targets else {}),
             }] if refs else []}
 
         def state(kb):
@@ -416,7 +420,7 @@ class MemoryTests(unittest.TestCase):
     def test_group_repetition_does_not_refresh_or_revive_a_candidate(self):
         kb = self.kb()
         group = kb.group_entity(ROOM)
-        text = "今天一起去公园"
+        text = "今天一起去公园集合"
         start = self.now
         for day, sender, state in ((0, CAT, "candidate"), (29, OTHER, "candidate"), (31, OTHER, "archived")):
             with self.subTest(day=day, sender=sender, state=state):
@@ -666,17 +670,19 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(len(rows), 57)
         self.assertEqual(rows[-1]["text"], "第二条有效")
 
-    def test_partial_batch_flushes_after_ten_minutes(self):
+    def test_partial_batch_flushes_two_hours_after_received(self):
         kb = self.kb()
         clock = [0]
         client = Mock(complete_json=Mock(return_value={"entities": [], "memories": []}))
         worker = MemoryWorker(kb, client, clock=lambda: clock[0])
         worker.tick()
         self.record("不足一批的聊天")
-        clock[0] = 599
+        clock[0] = 7199
+        self.now += timedelta(seconds=7199)
         worker.tick()
         client.complete_json.assert_not_called()
-        clock[0] = 600
+        clock[0] = 7200
+        self.now += timedelta(seconds=1)
         worker.tick()
         self.assertEqual(client.complete_json.call_count, 1)
 
@@ -710,7 +716,7 @@ class MemoryTests(unittest.TestCase):
         app = BotApplication(self.root, ConfigStore(config_path))
         app._connect = Mock()
         client = Mock(complete_json=Mock(return_value={"entities": [], "memories": []}))
-        with patch("wxbot_framework.integrations.llm.LLMClient.from_file", return_value=client):
+        with patch("wxbot_framework.integrations.llm.LLMClient.from_file", return_value=client), patch("wxbot_framework.integrations.llm.LLMClient.learning_from_file", return_value=client):
             app.run(seconds=0.35)
         self.assertFalse(app.memory_worker.thread.is_alive())
         self.assertFalse(app.hourly_scheduler.thread.is_alive())

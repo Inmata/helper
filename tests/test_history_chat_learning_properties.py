@@ -80,7 +80,8 @@ class LearningBatchProperties(unittest.TestCase):
             model = Mock()
             material = {"entities": [], "memories": [
                 {"subject_type": "speaker", "subject": "P1", "key": style, "kind": "本人陈述",
-                 "content": f"喜欢{style}", "tags": [], "message_ids": [message_id]}
+                 "content": f"喜欢{style}", "tags": [], "message_ids": [message_id],
+                 "receipts": ["我喜欢吉他、爬山和帆船"]}
                 for style in ("吉他", "爬山", "帆船")]}
             model.complete_json.side_effect = lambda *args, **kwargs: extract(fixture, material)
             worker = MemoryWorker(knowledge, model)

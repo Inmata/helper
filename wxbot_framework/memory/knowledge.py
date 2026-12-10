@@ -17,6 +17,7 @@ from .admin import KnowledgeAdminMixin
 from ..conversation.correction_lookup import NICKNAME_DENIAL
 from .corrections import VerifiedCorrections
 from .learning import LearningBatch
+from .proposals import event_date
 
 KINDS = frozenset({"人工确认", "本人陈述", "他人提及", "群内玩笑", "存在争议", "语言习惯"})
 GROUP_KEY = "group:本群"
@@ -831,7 +832,7 @@ class KnowledgeStore(KnowledgeAdminMixin):
                                       (entity["id"], entity["epoch"])).fetchone()
             return {"description": item[0], "sample_count": row["sample_count"]} if row and item else None
 
-    def learning_context(self, room, speakers):
+    def learning_context(self, room, speakers, *, semantic=False):
         """给提炼器现有主题名，帮助复用稳定key；不提供微信ID。"""
         with self.lock:
             context = []
@@ -843,9 +844,18 @@ class KnowledgeStore(KnowledgeAdminMixin):
                         continue
                 if not entity["wxid"] and not entity["pinned"] and not self.visible(entity):
                     continue
-                topics = [dict(row) for row in self.connection().execute(
-                    "SELECT slot AS key,status,manual FROM knowledge_items WHERE entity_id=? AND epoch=? ORDER BY manual DESC,id DESC LIMIT 8",
-                    (entity["id"], entity["epoch"]))]
+                db = self.connection()
+                fields = "id,slot AS key,status,manual,kind,content" if semantic else "slot AS key,status,manual"
+                topics = [dict(row) for row in db.execute(
+                    "SELECT " + fields + " FROM knowledge_items WHERE entity_id=? AND epoch=? "
+                    "ORDER BY manual DESC,id DESC LIMIT 8", (entity["id"], entity["epoch"]))]
+                if semantic:
+                    for topic in topics:
+                        if topic["manual"] or topic["status"] in ("forgotten", "archived"):
+                            # 禁止把删掉的内容和来源再送给学习模型。
+                            topic.pop("content", None)
+                        elif (stamp := event_date(topic["key"], topic["content"])):
+                            topic["event_date"] = stamp
                 context.append({"name": entity["name"], "aliases": parse_aliases(entity["aliases"]),
                                 "speaker": speakers.get(entity["wxid"]), "topics": topics,
                                 "learning_after_message_id": entity["learning_floor"]})

@@ -18,7 +18,7 @@
   "memory": {
     "enabled": false,
     "batch_size": 50,
-    "flush_seconds": 600,
+    "flush_seconds": 7200,
     "seed_file": ".runtime/group_knowledge_seed.json"
   },
   "hourly_chat": {

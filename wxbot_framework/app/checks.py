@@ -37,6 +37,8 @@ def check_runtime(app, store, config):
         if app.members is None or not app.members.history_enabled or app.members.daily_clear:
             raise ValueError("长期记忆需要 history_enabled=true、daily_clear=false")
         LLMClient.from_file(_llm_config(store, config))
+        if app.memory_options["enabled"]:
+            LLMClient.learning_from_file(_llm_config(store, config))
     seed = store.path.parent / app.memory_options["seed_file"]
     if seed.is_file():
         read_seed(seed)

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 
 from ..commands import effective_text
+from .proposals import apply_proposal
 
 
 class LearningBatch:
@@ -72,9 +73,15 @@ class LearningBatch:
             for entity_id, message_id, speaker_id in mentions:
                 db.execute("INSERT OR IGNORE INTO knowledge_mentions VALUES(?,?,?)",
                            (entity_id, message_id, speaker_id))
-            for entity, slot, kind, content, tags, sources, expected_epoch in items:
-                knowledge.put(room, entity["id"], slot, kind, content, tags=tags,
-                              sources=sources, expected_epoch=expected_epoch)
+            for entity, slot, kind, content, tags, sources, expected_epoch, *proposal in items:
+                if proposal:
+                    item_id = apply_proposal(knowledge, room, entity, slot, kind, content, tags, sources,
+                                             expected_epoch, proposal[0])
+                    if item_id is None:
+                        continue
+                else:
+                    knowledge.put(room, entity["id"], slot, kind, content, tags=tags,
+                                  sources=sources, expected_epoch=expected_epoch)
                 if not entity["wxid"]:
                     for source in sources:
                         db.execute("INSERT OR IGNORE INTO knowledge_mentions VALUES(?,?,?)",

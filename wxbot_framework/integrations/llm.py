@@ -53,7 +53,8 @@ class LLMFormatError(LLMError):
 
 
 class LLMClient:
-    def __init__(self, options):
+    def __init__(self, options, *, legacy_thinking=True):
+        self._legacy_thinking = legacy_thinking
         if not isinstance(options, dict):
             raise ValueError("大模型配置必须是 JSON 对象")
         base_url = options.get("base_url", "https://api.deepseek.com")
@@ -105,6 +106,19 @@ class LLMClient:
     def from_file(cls, path):
         return cls(json.loads(Path(path).read_text(encoding="utf-8-sig")))
 
+    @classmethod
+    def learning_from_file(cls, path):
+        """Only the background memory worker uses this route. Never override the destination or key."""
+        options = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        if not isinstance(options, dict):
+            raise ValueError("大模型配置必须是 JSON 对象")
+        if "learning" not in options or options["learning"] == {}:
+            return cls(options)
+        route = options["learning"]
+        if not isinstance(route, dict) or set(route) != {"model", "reasoning_effort"}:
+            raise ValueError("learning 仅接受 model 和 reasoning_effort；请同时填写")
+        return cls({**options, **route}, legacy_thinking=False)
+
     def _messages(self, system, user, history):
         if not isinstance(history, (list, tuple)):
             raise ValueError("history 应为消息列表")
@@ -121,7 +135,9 @@ class LLMClient:
         from .reply_budget import remaining
         timeout = remaining(timeout, kind="llm")
         payload = {"model": self.model, "messages": messages, "max_tokens": budget,
-                   "thinking": {"type": "disabled"}, "stream": False}
+                   "stream": False}
+        if self._legacy_thinking:
+            payload["thinking"] = {"type": "disabled"}
         if reasoning_effort is not None:
             payload["reasoning_effort"] = reasoning_effort
         if json_mode:

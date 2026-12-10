@@ -145,42 +145,53 @@ def parse_quote(source):
             "voice_client_id": _quoted_voice_id(content) if ref_type == "34" else ""}
 
 
-def typed_at(text, names=()):
-    """手打/复制的 @名字：返回命中的那个名字，没有则 None。
-
-    按已知称呼逐个匹配，名字里可以有空格；前面是英文字母/数字/._- 的 ``@`` 视为邮箱或域名，
-    后面必须紧跟分隔符、标点或结尾，避免 ``@小助手abc`` 这类前缀误命中。
-    """
-    if not isinstance(text, str) or not text:
+def _typed_at_span(text, names):
+    """Match the actual original slice. Case folding may change both spelling and length."""
+    if not isinstance(text,str) or "@" not in text:
         return None
-    haystack = text.casefold()
-    ordered = sorted({name for name in names if isinstance(name, str) and name}, key=len, reverse=True)
-    for name in ordered:
-        needle = ("@" + name).casefold()
-        start = 0
-        while True:
-            index = haystack.find(needle, start)
-            if index < 0:
-                break
-            start = index + 1
-            if _label_boundary(text, index, len(needle)):
-                return name
+    aliases = {n.casefold() for n in names if isinstance(n,str) and n}
+    if not aliases:
+        return None
+    widest = max(map(len,aliases))
+    for at in re.finditer("@",text):
+        start=at.start()
+        best=None
+        for end in range(start+2,min(len(text),start+1+widest)+1):
+            actual=text[start+1:end]
+            if actual.casefold() in aliases and _label_boundary(text,start,end-start):
+                best=(start,end)
+        if best is not None:
+            return best
     return None
 
 
-def learned_aliases(room=None):
-    """本次运行学到的机器人称呼；给出群 ID 时只返回该群学到的。"""
+def typed_at(text, names=()):
+    """Return the visible spelling of a real @name, not an arbitrary case-equivalent alias."""
+    match=_typed_at_span(text,names)
+    return text[match[0]+1:match[1]] if match else None
+
+
+def strip_typed_address(text,names):
+    # Only remove the one unquoted actual addressee, at its original offsets. An
+    # email address, a quoted example or the same label later in the copy is not the call.
+    surface=re.sub(r"""“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|`[^`]*`""",
+                   lambda m:" "*len(m[0]),text)
+    match=_typed_at_span(surface,names)
+    return text[:match[0]]+text[match[1]:] if match else text
+
+
+def learned_aliases(room=None, *, account=None):
+    """Aggregate queries are diagnostic only; routing specifies both account and room."""
     with _learned_lock:
-        if room is None:
-            return tuple(sorted(set().union(*_learned.values()))) if _learned else ()
-        return tuple(sorted(_learned.get(room, ())))
+        names={name for (acc,r),labels in _learned.items()
+               if (room is None or room==r) and (account is None or account==acc) for name in labels}
+        return tuple(sorted(names))
 
 
-def learn_alias(label, room=""):
-    """记下群友真实艾特时用的可见标签：同一群这次运行里手打 ``@同一个标签`` 也认。"""
-    if isinstance(label, str) and 0 < len(label) <= 24:
+def learn_alias(label, room, *, account):
+    if isinstance(label,str) and 0 < len(label) <= 24 and account:
         with _learned_lock:
-            _learned.setdefault(room or "", set()).add(label)
+            _learned.setdefault((account,room or ""),set()).add(label)
 
 
 def reset_learned_aliases():
@@ -198,7 +209,7 @@ def bot_names(members, room, aliases=()):
             name = None
         if isinstance(name, str) and name.strip():
             names.append(name.strip())
-    names.extend(learned_aliases(room))
+    names.extend(learned_aliases(room,account=members.account))
     return tuple(dict.fromkeys(names))
 
 
@@ -217,7 +228,7 @@ def at_source(message, members, aliases=()):
         if set(data["at_members"]) == {account}:
             labels = visible_at_labels(message.text)
             if len(labels) == 1:
-                learn_alias(labels[0], message.chat_id)
+                learn_alias(labels[0], message.chat_id, account=account)
         return "structural"
     quote = data.get("quote") or {}
     if account in (quote.get("chatusr"), quote.get("fromusr")):

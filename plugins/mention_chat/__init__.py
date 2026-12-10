@@ -50,7 +50,7 @@ from wxbot_framework.conversation.tool_router import ACCEPTED, REJECTED, JevTool
 from wxbot_framework.recent_images import RECENT_IMAGES
 from wxbot_framework.integrations.llm import LLMConnectionError, LLMContentBlocked, LLMError, LLMFormatError
 from wxbot_framework.conversation.members import BEIJING, SnapshotExpired
-from wxbot_framework.messaging.mentions import addressed_elsewhere, at_source, bot_names, strip_at_labels, typed_at
+from wxbot_framework.messaging.mentions import addressed_elsewhere, at_source, bot_names, strip_at_labels, strip_typed_address, typed_at
 from wxbot_framework.conversation.personality import personality_text
 from wxbot_framework.conversation.reply_voice import reply_in_voice, write_reply
 from wxbot_framework.conversation.utterance import (CHAT, DETAIL, QA, Interjected, InterjectionGate, SpeakResult, classify_tier,
@@ -344,7 +344,7 @@ class Plugin:
             if label and text[1:].casefold() == label.casefold():
                 return ""
             if label and source == "typed":
-                text = text.replace("@" + label, "")
+                text = strip_typed_address(text,self._bot_names(message.chat_id))
         return text.strip()
 
     @staticmethod

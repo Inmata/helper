@@ -67,6 +67,27 @@ class AddressedAnswer(TestCase):
         self.assertFalse(self.f.backend.images); self.assertFalse(self.f.server.calls)
         self.assertEqual(sum("next" in q for q in self.judgments),1)
 
+    def test_learnt_nicknames_are_scoped_to_room_and_account(self):
+        from wxbot_framework.messaging.mentions import at_source,bot_names
+        from types import SimpleNamespace
+        room="991@chatroom"; other="992@chatroom"; alpha="wxid_alpha"; beta="wxid_beta"
+        seen=Message("@仅甲名片\u2005你好",room,sender_id=A,is_group=True,
+                     data={"is_at_self":True,"at_members":[alpha]})
+        self.assertEqual(at_source(seen,SimpleNamespace(account=alpha)),"structural")
+        for acct,here,expect in ((alpha,room,True),(beta,room,False),(alpha,other,False),(beta,other,False)):
+            self.assertEqual("仅甲名片" in bot_names(SimpleNamespace(account=acct),here),expect)
+
+    def test_clean_typed_call_keeps_case_and_the_rest_of_the_question(self):
+        from wxbot_framework.messaging.mentions import strip_typed_address
+        for label in ("a姐","A姐"):
+            # One spelling configured, the other typed; initial matching is case insensitive.
+            other="A姐" if label=="a姐" else "a姐"
+            self.assertEqual(strip_typed_address("@"+label+" 唱《雨爱》",[other])," 唱《雨爱》")
+        for raw,expected in (("abc@A姐.com 的地址，@A姐 唱《雨爱》","abc@A姐.com 的地址， 唱《雨爱》"),
+                             ('他说“@a姐 过来”；@A姐 唱《雨爱》','他说“@a姐 过来”； 唱《雨爱》'),
+                             ('@A姐 解释这句“@a姐 过来”',' 解释这句“@a姐 过来”')):
+            self.assertEqual(strip_typed_address(raw,("a姐","A姐")),expected)
+
     def test_multiple_recipients_and_space_in_unknown_nickname_never_teach_peer_name(self):
         from wxbot_framework.messaging.mentions import learned_aliases
         self.say("@新 昵称\u2005 @小陶\u2005小陶你先答，A姐不用回。",[BOT,B])

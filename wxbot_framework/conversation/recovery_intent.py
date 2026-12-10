@@ -14,7 +14,7 @@ _TRANSFORM = re.compile(r"翻译|润色|改写|措辞|改成|修改|解释|区�
 # Look for an independent question or new deliverable before treating old delivery as the task.
 _CONTENT_QUESTION = re.compile(r"几点|几时|几[个天种次]|何时|为何|如何|为什么|怎么办|怎[么样]|咋|多少|是否|哪[个里种些天]|谁|什么|叫什么|是吧|对吗")
 _NEW_DELIVERABLE = re.compile(r"另(?:外|一|几个|种)|其[他余它]|不同|别的|新(?:的|一|图|版)|替代|换.{0,3}(?:个|种|款)|推荐|比较|对比")
-_CLAUSE = re.compile(r"[，,。；;！？!?]")
+_CLAUSE = re.compile(r"[，,。；;！？!?]+|然后|顺便|同时")
 _NEGATED = re.compile(r"(?:别|不用|不要|禁止|不必|先不).{0,7}(?:补|重|再|发|传|贴)")
 _QUOTED = re.compile(r"['\"‘“「《].*?['\"’”」》]")
 _CHECKS = (
@@ -65,26 +65,47 @@ def clause_role(clause):
     return "background"
 
 
-def fresh_part(words):
-    """Project an independent clause only when old-copy and new-task instructions coexist."""
-    clauses = [c.strip() for c in re.split(r"[，,。；;！？!?]|(?:然后|顺便|同时)(?=.{2})",words) if c.strip()]
-    if len(clauses)<2:
-        return ""
-    prior_copy = any(clause_role(c) in ("send","cancel","old_question") and (_DELIVER.search(c) or _NEGATED.search(c))
-                     and (_OBJECT.search(c) or _MISSING.search(c) or re.search(r"(?:刚才|之前|上一)[那这]",c))
-                     for c in clauses)
-    if not prior_copy:
-        return ""
-    independent = [c for c in clauses if clause_role(c)=="new_task"]
-    return "；".join(independent)
+def parts(words, mask):
+    """One span map for intent and rendering. Quoted punctuation/conjunctions are inert."""
+    out, start, prefix = [], 0, ""
+    for split in _CLAUSE.finditer(mask):
+        if split.start()>start:
+            out.append((prefix,words[start:split.start()],mask[start:split.start()]))
+            prefix=""
+        prefix += words[split.start():split.end()]
+        start=split.end()
+    if start<len(words):
+        out.append((prefix,words[start:],mask[start:]))
+        prefix=""
+    return out,prefix
+
+
+def plan_delivery(message,ctx,words,*,has_live=False,directed=False):
+    w=words.strip()
+    if not w or w.startswith("/") or len(w)>500:return "new",""
+    mask=_QUOTED.sub(lambda m:" "*(m.end()-m.start()),w)
+    spans,tail=parts(w,mask)
+    tagged=[(prefix,raw,visible,clause_role(visible)) for prefix,raw,visible in spans]
+    roles={role for _,_,_,role in tagged}
+    route=_route(message,ctx,w,mask,roles,has_live=has_live,directed=directed)
+    if route!="new" or "new_task" not in roles:return route,""
+    old=[role in ("send","cancel") and bool(_DELIVER.search(visible) or _NEGATED.search(visible)) and
+         bool(_OBJECT.search(visible) or _MISSING.search(visible) or re.search(r"(?:刚才|之前|上一)[那这]",visible)
+              or "old_question" in roles)
+         for _,_,visible,role in tagged]
+    if not any(old):return "new",""
+    kept=[]
+    for drop,(prefix,raw,_,role) in zip(old,tagged):
+        if drop:continue  # remove only the positively identified repeat command; retain context verbatim
+        kept.append((prefix if kept else "")+raw)
+    return "new",("".join(kept)+tail).strip()
 
 
 def delivery_intent(message,ctx,words,*,has_live=False,directed=False):
-    """Only a request for a previous delivery belongs here. Unknown/new topics are not cached tasks."""
-    w = words.strip()
-    if not w or w.startswith("/") or len(w)>500:
-        return "new"
-    bare = _QUOTED.sub("",w)
+    return plan_delivery(message,ctx,words,has_live=has_live,directed=directed)[0]
+
+
+def _route(message,ctx,w,bare,roles,*,has_live,directed):
     action, prior, missing, obj = (bool(r.search(bare)) for r in (_DELIVER,_PREVIOUS,_MISSING,_OBJECT))
     # A reference to an original text / missing message or a negated 'send' is NOT
     # itself a request to resend. In particular don't intercept explanations, ordinary
@@ -94,7 +115,6 @@ def delivery_intent(message,ctx,words,*,has_live=False,directed=False):
             return "new"
         if not prior or not (directed or has_live):
             return "new"
-    roles = {clause_role(c) for c in _CLAUSE.split(bare) if c.strip()}
     if "new_task" in roles:
         return "new"
     if "cancel" in roles:

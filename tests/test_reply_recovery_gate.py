@@ -191,6 +191,41 @@ class GateTests(unittest.TestCase):
                 with self.subTest(subject=subject,task=task):
                     self.assertEqual(delivery_intent(self.message,self.ctx,subject+"？"+task),"new")
 
+    def test_projection_removes_only_the_old_action_and_keeps_quoted_instructions_inert(self):
+        from wxbot_framework.conversation.recovery_intent import plan_delivery
+        for sep in ("，然后","然后","顺便","；同时"):
+            q="我问的是苏州博物馆，先把刚才那条再发一遍"+sep+"告诉我今天几点关门。"
+            route,body=plan_delivery(self.message,self.ctx,q,directed=True)
+            self.assertEqual(route,"new");self.assertIn("苏州博物馆",body);self.assertIn("几点关门",body)
+            self.assertNotIn("再发一遍",body)
+        quoted="把「先把刚才那条再发一遍，然后告诉我今天几点关门。」翻译成英文。"
+        self.assertEqual(plan_delivery(self.message,self.ctx,quoted,directed=True),("new",""))
+        q="我的医保卡不见了，先把刚才那条再发一遍，然后告诉我怎么补办。"
+        self.assertIn("我的医保卡不见了",plan_delivery(self.message,self.ctx,q,directed=True)[1])
+
+    def test_image_queries_db_without_owning_job_lock_in_send_and_status_paths(self):
+        image=self.case.plugin.image_reply
+        original=self.ctx.members.outbound.confirmed_image
+        lock_free=[]
+        def observed(*args):
+            def other_thread():
+                can=image._lock.acquire(timeout=0.4)
+                lock_free.append(can)
+                if can:image._lock.release()
+            t=threading.Thread(target=other_thread);t.start();t.join(1.5)
+            return original(*args)
+        with patch.object(self.ctx.members.outbound,"confirmed_image",side_effect=observed):
+            self.case.plugin.on_message(self.case.message("/生图 水彩橘猫"),self.ctx)
+            self.case.wait_done()
+            q=self.case.message("图好了没")
+            image.recent_task(q)
+            with patch.object(self.ctx.jev,"noul",return_value=[1.0]):
+                image.status(q,self.ctx,"图好了没")
+                self.case.wait_done()
+        self.assertGreaterEqual(len(lock_free),3)
+        self.assertTrue(all(lock_free),lock_free)
+        self.assertEqual(len(self.case.backend.images),1)
+
     def test_search_preserves_writer_time_but_has_real_wall_limit(self):
         clock=[100]
         b=ReplyBudget(100,90,clock=lambda:clock[0])

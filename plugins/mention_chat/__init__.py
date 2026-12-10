@@ -428,11 +428,12 @@ class Plugin:
         if not message.is_self:
             source = self._source(message)
             clean = self._clean_query(message,source)
-            from wxbot_framework.conversation.recovery_intent import delivery_intent, fresh_part
+            from wxbot_framework.conversation.recovery_intent import plan_delivery
             eligible = bool(source) or not addressed_elsewhere(message)
+            fresh = ""
             intent = "recover" if ReplyWait.is_recovery_request(clean) else "new"
             if intent == "new" and eligible and self._wait is not None and not cold_at_receipt:
-                intent = delivery_intent(message,ctx,clean,has_live=self._wait.has_saved(message),directed=bool(source))
+                intent, fresh = plan_delivery(message,ctx,clean,has_live=self._wait.has_saved(message),directed=bool(source))
             if intent == "stop":
                 self._wait.new_question(message)
                 return
@@ -450,7 +451,6 @@ class Plugin:
                         self.image_reply.status(message,ctx,clean)
                 return
             if self._wait is not None:
-                fresh = fresh_part(clean)
                 if fresh and fresh != clean:
                     # The ordinary writer/tools never receive the old-copy clause.
                     prefix = message.text[:-len(clean)] if clean and message.text.endswith(clean) else ""

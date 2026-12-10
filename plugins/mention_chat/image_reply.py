@@ -84,6 +84,7 @@ class ImageJob:
     delivered_path: str = ""
     submitted_number: str = ""
     read_recovered: bool = False
+    observation_check: int = 0
     bind_delivered: bool = False
     raw_create: bool = False
     plan: object = None
@@ -147,18 +148,30 @@ class ImageReply:
         self._status.submit(message, ctx, facts, personality=job.personality, guard=guard,
                             question=question, receipt_deadline=receipt_deadline, send_status=send_status)
 
-    @staticmethod
-    def _sync_observed(job):
-        if job and job.submitted_number and job.stage in ("submitted","complete"):
-            ok = job.ctx.members.outbound.confirmed_image(job.message.chat_id,job.submitted_number,job.source_id)
-            job.stage = "complete" if ok else "submitted"
+    def _sync_observed(self,job):
+        # Send guards take the member/DB lock before the image lock. Never call SQLite
+        # under the image lock: a delayed progress send can otherwise deadlock both workers.
+        with self._lock:
+            if not job or not job.submitted_number or job.stage not in ("submitted","complete"):
+                return
+            number = job.submitted_number
+            job.observation_check += 1
+            check = job.observation_check
+        ok = job.ctx.members.outbound.confirmed_image(job.message.chat_id,number,job.source_id)
+        with self._lock:
+            if (self._jobs.get(job.key[:3]) is job and check==job.observation_check and
+                    job.submitted_number==number and job.stage in ("submitted","complete")):
+                job.stage = "complete" if ok else "submitted"
 
     def recent_task(self, message):
         with self._lock:
             job = self._jobs.get(turn_key(message))
-            if not job:
+        if not job:
+            return None
+        self._sync_observed(job)
+        with self._lock:
+            if self._jobs.get(turn_key(message)) is not job:
                 return None
-            self._sync_observed(job)
             if job.stage == "complete":
                 elapsed = message.received_at - job.delivered_at
                 if not 0 <= elapsed <= FOLLOW_SECONDS:
@@ -191,10 +204,10 @@ class ImageReply:
             related = text.strip(" ？?！!。") in PROGRESS_WORDS
         if not related:
             return False
+        self._sync_observed(job)
         with self._lock:
             if self._jobs.get(member) is not job:
                 return True
-            self._sync_observed(job)
             can_resume = job.stage in ("failed", "expired") and job.task_id
             retry = text.strip(" ？?！!。") in ("重试", "再试一次") or "重试" in text
             resuming = retry and can_resume and member not in self._members and len(self._members) < 3
@@ -797,5 +810,5 @@ class ImageReply:
             job.stage = "submitted"
             if isinstance(submission, IdentifiedSubmission) and submission.kind == "image":
                 job.submitted_number = submission.native_message_id
-                self._sync_observed(job)
+        self._sync_observed(job)
         job.ctx.logger.info("生图已提交发送，群内出现尚未确认：消息=%s task=%s remote=%s", job.source_id, job.filename, job.task_id)

@@ -197,6 +197,7 @@ class PluginContext:
                 emit("backend_receipt", **delivery, status=status, boundary_ns=boundary,
                      client_message_id=native_id if isinstance(native_id, str) else None)
                 if isinstance(result, PendingText):
+                    result.bind_piece(piece)
                     def confirmed():
                         confirmation = monotonic_ns()
                         try:

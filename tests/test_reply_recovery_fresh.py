@@ -19,10 +19,8 @@ from wxbot_framework.messaging.text_receipts import PendingText, TextNotSubmitte
 class RecoveryTests(unittest.TestCase):
     def chat(self, reply):
         case = chat.MentionDeliveryTests()
-        plugin, ctx = case.build(reply) if hasattr(case, "members") else (None, None)
-        if plugin is None:
-            case.members = chat.FakeMembers()
-            plugin, ctx = case.build(reply)
+        case.members = chat.FakeMembers()
+        plugin, ctx = case.build(reply)
         plugin._wait = ReplyWait(Mock())
         self.addCleanup(plugin._wait.close)
         return plugin, ctx

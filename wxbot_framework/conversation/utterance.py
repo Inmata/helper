@@ -259,6 +259,10 @@ def speak(text, *, tier, byte_budget, send_at, send_plain=None, interjected=None
         if not sent:
             result.failed = True
             if on_unconfirmed is not None:
+                # The outstanding first piece may already be visible, even if its receipt is late.
+                # A later continuation must respect interjections since that original attempt.
+                if plan.gated and arm is not None:
+                    arm()
                 remaining = tuple((body, plan.at_all or offset == 0)
                                   for offset, body in enumerate(plan.parts[index:], start=index))
                 with piece_scope(Piece(operation, index)):

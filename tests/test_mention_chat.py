@@ -668,7 +668,8 @@ class MentionDeliveryTests(unittest.TestCase):
         self.assertEqual(ctx.sent, [("reply_at", "行吧")])
         plugin.on_message(request, ctx)
         plugin.on_message(replace(request, received_at=time.monotonic()), ctx)
-        self.assertEqual(ctx.sent, [("reply_at", "行吧"), ("reply", "那我先睡了")])
+        # Neither the original sender nor another member can prove non-submission by saying it was not seen.
+        self.assertEqual(ctx.sent, [("reply_at", "行吧")])
         self.assertEqual(ctx.completions, 1)
 
     def test_new_question_after_missing_receipt_gets_its_own_answer(self):

@@ -23,7 +23,7 @@ def timeout_reason(stage):
 _RESEND = re.compile(r"(?:我?(?:刚才|刚刚)?(?:那条|上一条|你的回复)?(?:没收到|没看到|没看见))?"
                      r"(?:麻烦你?|请你?)?(?:(?:再|重新|重)(?:给我)?发(?:送)?"
                      r"(?:一下|一次|一遍|一遍给我|给我|上一条|刚才那条)?|补发(?:一下|一次|上一条)?)"
-                     r"(?:刚才的回复|刚才那条|上一条|吧|好吗|可以吗)?")
+                     r"(?:刚才的回复|刚才那条|上一条|吧|好吗|可以吗)?|重试|再试一次")
 
 
 @dataclass
@@ -82,7 +82,7 @@ class ReplyWait:
             if (not parts or self.stopped.is_set() or budget.revision != revision or
                     not budget.recovery_valid or not hasattr(budget, "origin")):
                 return
-            piece = CURRENT_PIECE.get() or Piece.first()
+            piece = CURRENT_PIECE.get() or (submission.piece if isinstance(submission, PendingText) else None) or Piece.first()
             now = time.monotonic()
             self.saved_texts[key] = SavedText(message, budget, revision, guard, parts, submission,
                                               now + TEXT_RECEIPT_SECONDS, budget.origin[0], piece, now + 0.75)
@@ -90,8 +90,12 @@ class ReplyWait:
             if len(self.saved_texts) > 64:
                 self.saved_texts.popitem(last=False)
 
+    @staticmethod
+    def is_recovery_request(question):
+        return bool(_RESEND.fullmatch(re.sub(r"[\s，,。！!？?、]", "", question)))
+
     def note_incoming(self,message,clean_query):
-        if not _RESEND.fullmatch(re.sub(r"[\s，,。！!？?、]", "", clean_query)):
+        if not self.is_recovery_request(clean_query):
             self.new_question(message)
 
     def new_question(self, message):
@@ -116,7 +120,7 @@ class ReplyWait:
         if isinstance(proof, PendingText):
             proof.check_report()
         with self.lock:
-            if not self._valid(key,saved) or saved.used:
+            if not self._valid(key,saved) or saved.used or saved.submission is not proof:
                 return
             if isinstance(proof, PendingText) and proof.confirmed:
                 start = 1  # already submitted; never send this piece, only untouched tail
@@ -132,8 +136,8 @@ class ReplyWait:
                     with self.lock:
                         if not self._valid(key,saved):
                             raise SnapshotExpired("旧回复已失效")
-                    yield
-            piece = Piece(saved.piece.operation, saved.piece.ordinal+i, retry=(i == 0))
+                        yield
+            piece = Piece(saved.piece.operation, saved.piece.ordinal+i, retry=(i == 0), recovery=True)
             try:
                 send = saved.ctx.reply_at if at else saved.ctx.reply
                 token = CURRENT.set(saved.budget)
@@ -149,7 +153,6 @@ class ReplyWait:
                     if self._valid(key,saved):
                         saved.parts = saved.parts[i:]
                         saved.piece, saved.submission = piece, result
-                        saved.checking = False
                         saved.used = piece.retry and isinstance(result, TextNotSubmitted)
                         saved.eligible = time.monotonic() + 0.75
                 return

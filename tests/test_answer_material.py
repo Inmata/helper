@@ -14,6 +14,7 @@ from wxbot_framework.conversation.answer_material import MaterialIntent
 from wxbot_framework.conversation.mention_tools import MentionTools, ToolResult, read_tool_options
 from wxbot_framework.conversation.members import SnapshotExpired
 from wxbot_framework.conversation.reply_wait import ReplyWait
+from wxbot_framework.conversation.turns import turn_key
 from wxbot_framework.integrations.magpie_tools import MagpieTools
 from wxbot_framework.integrations.reply_budget import CURRENT, ReplyBudget, ReplyDraft, remaining
 from wxbot_framework.integrations.wechat import NativeTextBackend
@@ -430,9 +431,11 @@ class ChatEvidenceTests(unittest.TestCase):
                         resend = self.fixture.message("没收到，再发一次")
                         self.assertTrue(waiter.resend(resend, self.ctx, resend.text))
                         self.assertTrue(waiter.resend(resend, self.ctx, resend.text))
-                before_manual = events.index("report") < events.index("resend")
-                expected = [(ROOM, wire)] if clear else ([(ROOM, wire), (ROOM, last)] if before_manual else
-                                                         [(ROOM, wire),(ROOM, wire),(ROOM,last)])
+                # A request to check again is not proof that the first piece was never submitted.
+                # A later positive receipt releases the untouched tail without a second request.
+                if not clear:
+                    waiter._resume(turn_key(request), waiter.saved_texts[turn_key(request)])
+                expected = [(ROOM,wire)] if clear else [(ROOM,wire),(ROOM,last)]
                 self.assertEqual(self.fixture.backend.texts[before:], expected)
                 rows = db.execute("SELECT text FROM messages WHERE bot_generated=1 AND text IN (?, ?)",
                                   (first, last)).fetchall()

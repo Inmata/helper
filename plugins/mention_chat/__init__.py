@@ -425,8 +425,24 @@ class Plugin:
         if (message.type != 1 or "WXBOT_AT_CHAT_PROBE" in message.text or message.data.get("bot_generated")
                 or (message.data.get("profile_confirmation") and not cold_at_receipt)):
             return
-        if self._wait is not None and not message.is_self:
-            self._wait.note_incoming(message, self._clean_query(message,self._source(message)))
+        if not message.is_self:
+            source = self._source(message)
+            clean = self._clean_query(message,source)
+            if ReplyWait.is_recovery_request(clean):
+                # Never reinterpret "send the previous one" as permission for a NEW model/tool job.
+                # In particular, after restart the absence of our in-memory capability proves nothing.
+                if cold_at_receipt or (not source and addressed_elsewhere(message)):
+                    return
+                if self._wait is not None and self._wait.resend(message,ctx,clean):
+                    return
+                if clean.strip(" ？?！!。") in ("重试","再试一次"):
+                    if self._wait is not None and self._wait.followup(message,ctx,clean,addressed=bool(source)):
+                        return
+                    if not message.data.get("quote") and self.image_reply.recent_task(message):
+                        self.image_reply.status(message,ctx,clean)
+                return
+            if self._wait is not None:
+                self._wait.note_incoming(message,clean)
         turns = getattr(self.members, "turns", None) if message.dispatch_sequence else None
         if self.contextual_routing and self.frame_cache.seen((turn_key(message),message.dispatch_epoch,message.dispatch_sequence)):
             return
@@ -819,9 +835,9 @@ class Plugin:
             if not retry:
                 _remember_tool_followup(self._retry, key, message.received_at, message)
         if retry:
-            message = replace(message, data={**message.data, "retry_question": previous.text,
-                                            "quote": previous.data.get("quote")})
-            clean_query = self._clean_query(message, source)
+            # An old question is not a replay credential: it could have sent media, several pieces,
+            # or run a side-effecting tool. Exact-piece recovery and image job lookup run above.
+            return
         if CURRENT.get() is None and self._wait is not None:
             try:
                 waiting = self._wait.accept(message, ctx, reply_seconds(clean_query))

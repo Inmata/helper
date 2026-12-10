@@ -11,6 +11,7 @@ class Piece:
     operation: str
     ordinal: int
     retry: bool = False
+    recovery: bool = False
 
     @classmethod
     def first(cls):

@@ -32,6 +32,16 @@ class PendingText:
         # 调用方收到的是当时的提交结果；迟到的确认通过单独的回调登记。
         return False
 
+    def bind_piece(self, piece):
+        with self._lock:
+            prior = getattr(self, "_piece", piece)
+            self._piece = piece if prior == piece else None
+
+    @property
+    def piece(self):
+        with self._lock:
+            return getattr(self, "_piece", None)
+
     def on_confirmation(self, callback):
         with self._lock:
             if not self.confirmed:

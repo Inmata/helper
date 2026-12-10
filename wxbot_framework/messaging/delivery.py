@@ -43,7 +43,7 @@ class ServiceFacade:
         if self.outbound is None:
             from .reply_piece import CURRENT_PIECE
             piece = CURRENT_PIECE.get()
-            if piece and piece.retry:
+            if piece and piece.recovery:
                 raise RuntimeError("缺少可核对的发送记录")
             return 0
         metadata = getattr(receipt, "_outbound_metadata", None)
@@ -90,7 +90,10 @@ class ServiceFacade:
                 self._check_pending(backend, cancel)
             seconds = self.text_delay.seconds_for(content)
             logger.debug("文本发送等待 %.3f 秒（%d 个字符）", seconds, len(content))
-            for attempt in range(2):
+            from .reply_piece import CURRENT_PIECE
+            piece = CURRENT_PIECE.get()
+            attempts = 1 if piece and piece.recovery else 2
+            for attempt in range(attempts):
                 if cancel.wait(seconds if attempt == 0 else 0.3):
                     raise RuntimeError("微信连接已结束，取消待发送文本")
                 with self._lock:
@@ -103,7 +106,7 @@ class ServiceFacade:
                         except TextNotSubmitted as error:
                             if self.outbound is not None:
                                 self.outbound.finish(ticket, error)
-                            if attempt == 0:
+                            if attempt + 1 < attempts:
                                 continue
                             result = error
                         except (OSError, RuntimeError):

@@ -57,7 +57,7 @@ class OutboundLedger:
         from ..integrations.reply_measure import DELIVERY_PURPOSE
         piece = CURRENT_PIECE.get()
         if not self.enabled(room):
-            if piece and piece.retry:
+            if piece and piece.recovery:
                 raise RuntimeError("没有可核对的原发送记录")
             return 0
         if self.m.database.in_transaction:
@@ -73,6 +73,17 @@ class OutboundLedger:
                 revision = budget.revision if budget else 0
                 purpose = DELIVERY_PURPOSE.get()
                 scope = (self.m.account,room,gen,kind,source_id,str(body))
+                if piece.recovery:
+                    if not source_id:
+                        raise RuntimeError("原问题编号无法核对")
+                    if not piece.retry:
+                        prior = db.execute("""SELECT a.account,a.room,a.generation,a.kind,a.source_id,a.state,
+                            p.revision,p.purpose FROM reply_piece_attempts p JOIN outbound_attempts a ON a.id=p.attempt_id
+                            WHERE operation=? AND ordinal=?""", (piece.operation,piece.ordinal-1)).fetchall()
+                        good = [r for r in prior if r[5] != "not_submitted"]
+                        if (len(good) != 1 or tuple(good[0][:5]) != scope[:5] or
+                            good[0][5] not in ("submitted","observed") or tuple(good[0][6:]) != (revision,purpose)):
+                            raise RuntimeError("原回复的上一段缺少本次提交凭证")
                 if (piece.retry and not rows or
                     any(tuple(r[:6]) != scope or r[6] != "not_submitted" or tuple(r[7:]) != (revision,purpose) for r in rows)):
                     raise RuntimeError("不能确认该段之前未提交")

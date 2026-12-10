@@ -41,6 +41,10 @@ class ServiceFacade:
 
     def _prepare(self, target, kind, body, receipt):
         if self.outbound is None:
+            from .reply_piece import CURRENT_PIECE
+            piece = CURRENT_PIECE.get()
+            if piece and piece.retry:
+                raise RuntimeError("缺少可核对的发送记录")
             return 0
         metadata = getattr(receipt, "_outbound_metadata", None)
         source, body = metadata() if callable(metadata) else (0, body)

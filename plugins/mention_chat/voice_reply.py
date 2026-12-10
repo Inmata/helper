@@ -233,9 +233,12 @@ class VoiceReply:
                 on_outcome("interval")
             return reply
         parts = voice_parts(reply) if split else [reply]
+        from wxbot_framework.messaging.reply_piece import Piece, piece_scope
+        operation = Piece.first().operation
         for index, part in enumerate(parts):
-            submitted = self.send(message, ctx, part, voice=voice, guard=guard, dispatch=dispatch,
-                                  **({"automatic": True} if automatic else {}))
+            with piece_scope(Piece(operation,index)):
+                submitted = self.send(message, ctx, part, voice=voice, guard=guard, dispatch=dispatch,
+                                      **({"automatic": True} if automatic else {}))
             if submitted is None:
                 if on_outcome is not None:
                     on_outcome("failed")
@@ -279,7 +282,8 @@ class VoiceReply:
                         end_to_end_ms=int((finished - arrived) * 1000))
             ctx.logger.info("群聊语音回复：%s，音色=%s，合成到回执 %.2f 秒，合成 %.2f 秒，进入发送到返回 %.2f 秒",
                             "已提交" if sent else "未确认", voice, finished - now, ready - now, finished - ready)
-            return sent
+            # None is reserved for speech not synthesized. A backend returning None is UNKNOWN.
+            return sent if sent is not None else False
 
     def _synthesize(self, ctx, reply, voice, *, automatic):
         with voice_phase("语音合成锁", automatic=automatic):

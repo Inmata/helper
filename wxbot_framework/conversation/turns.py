@@ -191,6 +191,7 @@ class ConversationTurns:
         self._merged = deque(maxlen=128)
         self._active = {}
         self._replied = {}
+        self._recovery_epochs = {}
 
     def observe(self, message):
         if (not message.dispatch_sequence or not message.data.get("dispatch_to_plugins", True)
@@ -306,8 +307,13 @@ class ConversationTurns:
             if self._active.get(turn_key(turn.message)) is turn:
                 return turn.previous_dialogue
 
+    def recovery_epoch(self, room):
+        with self._condition:
+            return self._recovery_epochs.get(room,0)
+
     def invalidate_dialogues(self, room):
         with self._condition:
+            self._recovery_epochs[room] = self._recovery_epochs.get(room,0) + 1
             for key, turn in self._active.items():
                 if key[1] == room:
                     turn.previous_dialogue = None

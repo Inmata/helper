@@ -7,6 +7,7 @@ import threading
 import time
 import logging
 
+SEARCH_WALL_SECONDS = 180  # extra wall time per public search; never pause an answer forever
 CURRENT = ContextVar("reply_budget", default=None)
 _WORK = ContextVar("reply_work_deadline", default=None)
 
@@ -111,6 +112,9 @@ class ReplyBudget:
         self.stage = "排队"
         self.closed = False
         self.sending = False
+        self.recovery_valid = True
+        self.recomputed = False
+        self.authorization_current = lambda: True
         self.attempted = False
         self.sent = False
         self.revision = 0
@@ -120,7 +124,9 @@ class ReplyBudget:
 
     def clock(self):
         with self.lock:
-            now = self._clock() if self._search_started is None else self._search_started
+            now = self._clock()
+            if self._search_started is not None:
+                now -= min(SEARCH_WALL_SECONDS, max(0, now - self._search_started))
             return now - self._search_elapsed
 
     def local_research(self):
@@ -148,7 +154,7 @@ class ReplyBudget:
             yield
         finally:
             with self.lock:
-                self._search_elapsed += self._clock() - self._search_started
+                self._search_elapsed += min(SEARCH_WALL_SECONDS, max(0, self._clock() - self._search_started))
                 self._search_started = None
 
     def revise(self):
@@ -198,7 +204,8 @@ class ReplyBudget:
     @contextmanager
     def delivery(self, revision=None):
         with self.lock:
-            if (self.closed or self.clock() >= self.deadline or
+            if (self.closed or self.clock() >= self.deadline or not self.authorization_current() or
+                    (self.recomputed and not self.recovery_valid) or
                     (revision is not None and revision != self.revision)):
                 raise ReplyExpired("本轮回复已结束")
             self.sending = True

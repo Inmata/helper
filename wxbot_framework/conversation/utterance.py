@@ -243,13 +243,16 @@ def speak(text, *, tier, byte_budget, send_at, send_plain=None, interjected=None
     plain = send_plain or send_at
     result = SpeakResult() if result is None else result
     arm = getattr(interjected, "arm", None)
+    from ..messaging.reply_piece import Piece, piece_scope
+    operation = Piece.first().operation
     for index, part in enumerate(plan.parts):
         if index > 0 and plan.gated and interjected is not None and interjected():
             result.dropped = len(plan.parts) - index
             break
         send = send_at if plan.at_all or index == 0 else plain
         try:
-            sent = send(part)
+            with piece_scope(Piece(operation, index)):
+                sent = send(part)
         except Interjected:
             result.dropped = len(plan.parts) - index
             break
@@ -258,7 +261,8 @@ def speak(text, *, tier, byte_budget, send_at, send_plain=None, interjected=None
             if on_unconfirmed is not None:
                 remaining = tuple((body, plan.at_all or offset == 0)
                                   for offset, body in enumerate(plan.parts[index:], start=index))
-                on_unconfirmed(sent, remaining)
+                with piece_scope(Piece(operation, index)):
+                    on_unconfirmed(sent, remaining)
             break
         result.sent.append(part)
         if index == 0 and plan.gated and arm is not None:

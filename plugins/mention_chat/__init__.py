@@ -425,6 +425,8 @@ class Plugin:
         if (message.type != 1 or "WXBOT_AT_CHAT_PROBE" in message.text or message.data.get("bot_generated")
                 or (message.data.get("profile_confirmation") and not cold_at_receipt)):
             return
+        if self._wait is not None and not message.is_self:
+            self._wait.note_incoming(message, self._clean_query(message,self._source(message)))
         turns = getattr(self.members, "turns", None) if message.dispatch_sequence else None
         if self.contextual_routing and self.frame_cache.seen((turn_key(message),message.dispatch_epoch,message.dispatch_sequence)):
             return
@@ -1061,7 +1063,12 @@ class Plugin:
                                                 personality=personality, guard=ack_guard, question=clean_query)
                     if text:
                         try:
-                            ctx.reply_at(message, text, delivery_guard=ack_guard)
+                            from wxbot_framework.integrations.reply_measure import DELIVERY_PURPOSE
+                            purpose = DELIVERY_PURPOSE.set("progress")
+                            try:
+                                ctx.reply_at(message, text, delivery_guard=ack_guard)
+                            finally:
+                                DELIVERY_PURPOSE.reset(purpose)
                         except (SnapshotExpired, RuntimeError):
                             ctx.logger.info("取材受理回话已失效")
                 self._status.queue.handoff(object(), run())
@@ -1274,8 +1281,13 @@ class Plugin:
                 send_guard = gate.wrap(guard) if gate is not None else guard
                 def keep_text(submission, parts):
                     if active_budget is not None and self._wait is not None:
-                        self._wait.keep_text(message, active_budget, revision,
-                            lambda: self._delivery_guard(message, ctx.response_guard, snapshot, personality),
+                        @contextmanager
+                        def recovery_guard():
+                            with self._delivery_guard(message, ctx.response_guard, snapshot, personality):
+                                if (needs_review is not None and needs_review()) or (gate is not None and gate()):
+                                    raise SnapshotExpired("原回复已有插话或新要求")
+                                yield
+                        self._wait.keep_text(message, active_budget, revision, recovery_guard,
                             tuple((body, use_at and not plain) for body, use_at in parts), submission)
 
                 speak(reply, tier=tier, byte_budget=budget, result=result,
@@ -1677,7 +1689,23 @@ class Plugin:
                 return text, preference
 
             try:
-                reply, voice_preference = generate()
+                try:
+                    reply, voice_preference = generate()
+                except (LLMConnectionError, LLMFormatError):
+                    # Frozen evidence / same question; do not redo routing, tool calls, or sends.
+                    if active_budget is None:
+                        raise
+                    with active_budget.lock:
+                        if (active_budget.attempted or active_budget.closed or not active_budget.recovery_valid
+                                or not active_budget.authorization_current() or active_budget.revision != revision
+                                or active_budget.clock() >= active_budget.answer_until):
+                            raise
+                    active_budget.recomputed = True
+                    if before_send is not None:
+                        before_send()
+                    with ctx.response_guard(snapshot, personality):
+                        self._ensure_running()
+                    reply, voice_preference = generate()
             except LLMContentBlocked:
                 raise
             except LLMConnectionError:
@@ -1687,11 +1715,7 @@ class Plugin:
                     if text:
                         yield from respond(text, QA)
                     return
-                if active_budget is None:
-                    raise
-                if before_send is not None:
-                    before_send()
-                reply, voice_preference = generate()
+                raise
             except (LLMError, ReplyExpired) as error:
                 if not (personal or cited_local):
                     raise

@@ -8,6 +8,7 @@ from time import monotonic_ns
 from types import MappingProxyType
 
 from ..messaging.message import CapabilityError
+from ..messaging.reply_piece import CURRENT_PIECE, scoped_entry
 from ..messaging.text_receipts import PendingText, TextNotSubmitted
 from ..integrations.reply_budget import CURRENT
 from ..integrations.reply_measure import DELIVERY_PURPOSE, emit
@@ -112,10 +113,12 @@ class PluginContext:
         with self.members.delivery_guard(snapshot), self.personality_guard(personality):
             yield
 
+    @scoped_entry
     def reply(self, message, text, *, delivery_guard=None):
         return self._service.send_text(message.chat_id, text, expected_session=message.session_id,
                                        delivery_guard=delivery_guard, receipt=self._receipt(message, "text", text=text))
 
+    @scoped_entry
     def reply_image(self, message, path, *, delivery_guard=None, source_id=0, revision=0):
         if "group.image.send" not in self.capabilities:
             raise CapabilityError("当前后端尚未开放群图片发送")
@@ -123,6 +126,7 @@ class PluginContext:
                                         delivery_guard=delivery_guard, receipt=self._receipt(
                                             message, "image", path=path, source_id=source_id, revision=revision))
 
+    @scoped_entry
     def reply_voice(self, message, path, *, transcript="", delivery_guard=None):
         if "voice.send" not in self.capabilities:
             raise CapabilityError("当前后端尚未开放语音条发送")
@@ -130,6 +134,7 @@ class PluginContext:
                                         delivery_guard=delivery_guard, receipt=self._receipt(message, "voice", text=transcript))
         return bool(sent)
 
+    @scoped_entry
     def reply_at(self, message, text, *, display_name=None, delivery_guard=None):
         if not message.is_group:
             raise ValueError("reply_at 仅用于群消息")
@@ -152,11 +157,12 @@ class PluginContext:
 
     def _receipt(self, message, kind, *, text="", path=None, source_id=0, revision=0):
         purpose = DELIVERY_PURPOSE.get()
+        piece = CURRENT_PIECE.get()
 
         def record(result):
             boundary = monotonic_ns()
             budget = CURRENT.get()
-            if result and budget is not None:
+            if result and budget is not None and purpose == "answer":
                 budget.submitted()
             members = self._members
             if members is None or message.chat_id not in members.groups:
@@ -182,6 +188,9 @@ class PluginContext:
                         VALUES(?,?,?,?,?,?,?,?,?)""", (members.account, room, source, generation,
                         budget.revision if budget is not None else revision, kind, status,
                         output, members.now().isoformat())).lastrowid
+                    if piece:
+                        db.execute("INSERT INTO reply_receipt_context VALUES(?,?,?,?)",
+                                   (row,purpose,piece.operation,piece.ordinal))
                 delivery = dict(source_id=source, receipt_id=row, generation=generation, medium=kind, purpose=purpose,
                                 revision=budget.revision if budget is not None else revision)
                 native_id = getattr(result, "client_message_id", None)

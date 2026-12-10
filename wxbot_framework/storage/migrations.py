@@ -21,6 +21,12 @@ BASE_SCHEMA = """
     CREATE INDEX IF NOT EXISTS outbound_by_provider ON outbound_attempts(account,room,generation,provider_id)
         WHERE provider_id<>'';
     CREATE INDEX IF NOT EXISTS outbound_by_client ON outbound_attempts(account,room,kind,client_id) WHERE client_id<>'';
+    CREATE TABLE IF NOT EXISTS reply_receipt_context (
+        receipt_id INTEGER PRIMARY KEY, purpose TEXT NOT NULL, operation TEXT NOT NULL, ordinal INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS reply_piece_attempts (
+        attempt_id INTEGER PRIMARY KEY, operation TEXT NOT NULL, ordinal INTEGER NOT NULL,
+        revision INTEGER NOT NULL, purpose TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS piece_by_operation ON reply_piece_attempts(operation,ordinal);
     CREATE TABLE IF NOT EXISTS observed_events (
         id INTEGER PRIMARY KEY, account TEXT NOT NULL, room TEXT NOT NULL, generation INTEGER NOT NULL,
         event_key TEXT NOT NULL, local_event TEXT NOT NULL DEFAULT '', native_id TEXT NOT NULL, kind TEXT NOT NULL, sender TEXT NOT NULL,

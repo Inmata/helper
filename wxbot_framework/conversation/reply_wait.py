@@ -4,12 +4,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 
 from ..integrations.reply_budget import CURRENT, ReplyBudget, ReplyCallLimit, ReplyExpired
 from ..integrations.reply_measure import emit
 from ..messaging.text_receipts import PendingText, TEXT_RECEIPT_SECONDS, TextNotSubmitted
+from ..messaging.reply_piece import CURRENT_PIECE, Piece, piece_scope
 from .members import SnapshotExpired
 from .turns import CLARIFICATION_SECONDS, FOLLOW_SECONDS, judge_turn, turn_key
 
@@ -33,18 +35,21 @@ class SavedText:
     parts: tuple
     submission: object
     expires: float
+    ctx: object
+    piece: Piece
+    eligible: float
     used: bool = False
+    checking: bool = False
 
-
-class _AlreadyConfirmed(Exception):
-    pass
 
 
 class ReplyWait:
     def __init__(self, status):
         self.status = status
         self.stopped = threading.Event()
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self.recovery = ThreadPoolExecutor(2, thread_name_prefix="MentionChat.remainder")
+        self.slots = threading.BoundedSemaphore(2)
         self.jobs = {}
         self.outcomes = OrderedDict()
         self.saved_texts = OrderedDict()
@@ -57,6 +62,12 @@ class ReplyWait:
         personality = ctx.personality(message)
         snapshot = ctx.members.conversation_snapshot(message)
         budget.source_id = snapshot.anchor_id
+        budget.origin = (ctx,snapshot,personality)
+        turns = getattr(ctx.members, "turns", None)
+        epoch = getattr(turns, "recovery_epoch", None)
+        initial = epoch(message.chat_id) if callable(epoch) else None
+        budget.authorization_current = lambda: not callable(epoch) or epoch(message.chat_id) == initial
+
         emit("ingress", source_id=budget.source_id, start_ns=int(message.received_at * 1_000_000_000),
              dispatch_sequence=message.dispatch_sequence)
         logging.getLogger(__name__).info("艾特受理：消息=%s 到受理入口=%.1f秒 受理耗时=%.1f秒",
@@ -68,20 +79,101 @@ class ReplyWait:
     def keep_text(self, message, budget, revision, guard, parts, submission):
         key = turn_key(message)
         with self.lock:
-            if self.stopped.is_set() or budget.revision != revision:
+            if (not parts or self.stopped.is_set() or budget.revision != revision or
+                    not budget.recovery_valid or not hasattr(budget, "origin")):
                 return
+            piece = CURRENT_PIECE.get() or Piece.first()
+            now = time.monotonic()
             self.saved_texts[key] = SavedText(message, budget, revision, guard, parts, submission,
-                                             time.monotonic() + TEXT_RECEIPT_SECONDS)
+                                              now + TEXT_RECEIPT_SECONDS, budget.origin[0], piece, now + 0.75)
             self.saved_texts.move_to_end(key)
             if len(self.saved_texts) > 64:
                 self.saved_texts.popitem(last=False)
 
+    def note_incoming(self,message,clean_query):
+        if not _RESEND.fullmatch(re.sub(r"[\s，,。！!？?、]", "", clean_query)):
+            self.new_question(message)
+
     def new_question(self, message):
         key = turn_key(message)
         with self.lock:
+            for b, m, *_ in self.jobs.values():
+                if turn_key(m) == key and message.received_at > m.received_at:
+                    b.recovery_valid = False
             saved = self.saved_texts.get(key)
             if saved and message.received_at > saved.message.received_at:
+                saved.budget.recovery_valid = False
                 self.saved_texts.pop(key)
+
+    def _valid(self, key, saved):
+        return (self.saved_texts.get(key) is saved and not self.stopped.is_set() and
+                saved.budget.recovery_valid and saved.revision == saved.budget.revision and
+                saved.budget.authorization_current() and time.monotonic() < saved.expires)
+
+    def _resume(self, key, saved):
+        # The same arbiter handles automatic and user-initiated checks.
+        proof = saved.submission
+        if isinstance(proof, PendingText):
+            proof.check_report()
+        with self.lock:
+            if not self._valid(key,saved) or saved.used:
+                return
+            if isinstance(proof, PendingText) and proof.confirmed:
+                start = 1  # already submitted; never send this piece, only untouched tail
+            elif isinstance(proof, TextNotSubmitted) and not saved.piece.retry:
+                start = 0
+            else:
+                return  # a timeout, False, missing report, or user saying “not seen” proves nothing
+            saved.used = True
+        for i, (part, at) in enumerate(saved.parts[start:], start):
+            @contextmanager
+            def guard():
+                with saved.guard():
+                    with self.lock:
+                        if not self._valid(key,saved):
+                            raise SnapshotExpired("旧回复已失效")
+                    yield
+            piece = Piece(saved.piece.operation, saved.piece.ordinal+i, retry=(i == 0))
+            try:
+                send = saved.ctx.reply_at if at else saved.ctx.reply
+                token = CURRENT.set(saved.budget)
+                try:
+                    with piece_scope(piece):
+                        result = send(saved.message, part, delivery_guard=guard)
+                finally:
+                    CURRENT.reset(token)
+            except (SnapshotExpired,RuntimeError,OSError):
+                return  # thrown after crossing the gate may be unknown: no re-entry
+            if not result:
+                with self.lock:
+                    if self._valid(key,saved):
+                        saved.parts = saved.parts[i:]
+                        saved.piece, saved.submission = piece, result
+                        saved.checking = False
+                        saved.used = piece.retry and isinstance(result, TextNotSubmitted)
+                        saved.eligible = time.monotonic() + 0.75
+                return
+            saved.budget.submitted()
+
+    def _schedule(self, saved):
+        key = turn_key(saved.message)
+        with self.lock:
+            if (saved.used or saved.checking or not self._valid(key,saved) or
+                    time.monotonic() < saved.eligible or not isinstance(saved.submission, (PendingText,TextNotSubmitted))
+                    or not self.slots.acquire(blocking=False)):
+                return
+            saved.checking = True
+            saved.eligible = time.monotonic()+1
+        def run():
+            try:
+                self._resume(key,saved)
+            except Exception:
+                logging.getLogger(__name__).exception("检查分段回复失败；不盲目重投")
+            finally:
+                with self.lock:
+                    saved.checking = False
+                self.slots.release()
+        self.recovery.submit(run)
 
     def resend(self, message, ctx, question):
         if not _RESEND.fullmatch(re.sub(r"[\s，,。！!？?、]", "", question)):
@@ -89,34 +181,12 @@ class ReplyWait:
         key = turn_key(message)
         with self.lock:
             saved = self.saved_texts.get(key)
-            if (not saved or time.monotonic() >= saved.expires
-                    or message.received_at <= saved.message.received_at):
+            if not saved or time.monotonic() >= saved.expires or message.received_at <= saved.message.received_at:
                 return False
-            if saved.used:
+            quote = message.data.get("quote") or {}
+            if quote and str(quote.get("svrid") or "") != str(saved.message.data.get("native_message_id") or "unmatched"):
                 return True
-            saved.used = True
-        proof = saved.submission if isinstance(saved.submission, PendingText) else None
-        for index, (part, at) in enumerate(saved.parts):
-            @contextmanager
-            def guard():
-                with saved.guard():
-                    with self.lock:
-                        if (self.saved_texts.get(key) is not saved or self.stopped.is_set()
-                                or saved.revision != saved.budget.revision or time.monotonic() >= saved.expires):
-                            raise SnapshotExpired("旧回复已失效")
-                    if index == 0 and proof is not None:
-                        proof.check_report()
-                        if proof.confirmed:
-                            raise _AlreadyConfirmed
-                    yield
-            try:
-                send = ctx.reply_at if at else ctx.reply
-                if not send(message, part, delivery_guard=guard):
-                    break
-            except _AlreadyConfirmed:
-                continue
-            except (SnapshotExpired, RuntimeError, OSError):
-                break
+        self._resume(key,saved)
         return True
 
     def wrap(self, turn, budget):
@@ -258,7 +328,7 @@ class ReplyWait:
         @contextmanager
         def guard():
             with self._guard(job)():
-                if not budget.draft_is_current(draft):
+                if not budget.recovery_valid or not budget.authorization_current() or not budget.draft_is_current(draft):
                     raise SnapshotExpired("已有新条件，原草稿已失效")
                 yield
 
@@ -290,6 +360,9 @@ class ReplyWait:
                 jobs = tuple(self.jobs.values())
                 while self.saved_texts and next(iter(self.saved_texts.values())).expires <= time.monotonic():
                     self.saved_texts.popitem(last=False)
+                saved = tuple(self.saved_texts.values())
+            for item in saved:
+                self._schedule(item)
             for job in jobs:
                 budget = job[0]
                 with budget.lock:
@@ -311,3 +384,4 @@ class ReplyWait:
             self.outcomes.clear()
             self.saved_texts.clear()
         self.thread.join()
+        self.recovery.shutdown(wait=True, cancel_futures=True)

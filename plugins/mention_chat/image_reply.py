@@ -427,11 +427,15 @@ class ImageReply:
         personality = ctx.personality(message)
 
         job = None
+        turns = getattr(ctx.members,"turns",None)
+        epoch = getattr(turns,"recovery_epoch",None)
+        accepted_epoch = epoch(message.chat_id) if callable(epoch) else None
 
         @contextmanager
         def guard():
             with ctx.response_guard(snapshot, personality):
-                if self.stopped.is_set() or (cold is not None and cold.active(message)):
+                if (self.stopped.is_set() or (cold is not None and cold.active(message)) or
+                    (callable(epoch) and epoch(message.chat_id) != accepted_epoch)):
                     raise SnapshotExpired("生图回复已取消")
                 with self._lock:
                     if job is not None and self._jobs.get(job.key[:3]) is not job:
@@ -738,6 +742,7 @@ class ImageReply:
                 return
             job.ctx.logger.info("生图要求已整理：task=%s references=%d", job.filename, len(job.plan.references))
         job.stage = "submitting"
+        read_retries = 1
         while True:
             with job.guard():
                 pass
@@ -746,10 +751,24 @@ class ImageReply:
             if remaining <= 0:
                 raise TimeoutError("生图任务等待超时")
             timeout = min(REQUEST_SECONDS, remaining)
-            result = _within(lambda: self._client.result(job.task_id, filename=job.filename, timeout=timeout)
-                             if job.task_id else self._client.submit(job.plan.instruction, filename=job.filename,
+            # A lost submit result does NOT authorize creating/costing a second image.
+            # Only a read of a confirmed existing job can be tried again.
+            remote = job.task_id
+            try:
+                result = _within(lambda: self._client.result(remote, filename=job.filename, timeout=timeout)
+                                 if remote else self._client.submit(job.plan.instruction, filename=job.filename,
                                                                     references=job.plan.references, timeout=timeout),
-                             timeout, job.cancelled)
+                                 timeout, job.cancelled)
+            except (TimeoutError, MagpieToolsUnavailableError):
+                if not remote or not read_retries:
+                    raise
+                read_retries -= 1
+                job.cancelled.wait(min(0.3, max(0, job.deadline - time.monotonic())))
+                with job.guard():
+                    pass
+                continue
+            if remote and result.task_id and result.task_id != remote:
+                raise ValueError("原生图任务的查询编号发生变化")
             if result.path is not None:
                 break
             job.task_id = result.task_id

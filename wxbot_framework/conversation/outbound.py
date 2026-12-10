@@ -52,16 +52,36 @@ class OutboundLedger:
         db.execute("UPDATE observed_events SET path='',md5='' WHERE " + scope + " AND (path<>'' OR md5<>'')", args)
 
     def prepare(self, room, kind, body, source_id=0):
+        from ..messaging.reply_piece import CURRENT_PIECE
+        from ..integrations.reply_budget import CURRENT
+        from ..integrations.reply_measure import DELIVERY_PURPOSE
+        piece = CURRENT_PIECE.get()
         if not self.enabled(room):
+            if piece and piece.retry:
+                raise RuntimeError("没有可核对的原发送记录")
             return 0
         if self.m.database.in_transaction:
             raise RuntimeError("发送记录还在其他事务里，不能先发后记")
         self.m.transcript.rollover()  # 单独提交初始化；后续写尝试失败，不能回滚聊天状态却留下内存缓存。
         with self.m.transaction() as db:
             gen = self.generation(db, room)
-            return db.execute("""INSERT INTO outbound_attempts(account,room,generation,kind,source_id,body,state,created_at)
+            if piece:
+                rows = db.execute("""SELECT a.account,a.room,a.generation,a.kind,a.source_id,a.body,a.state,
+                    p.revision,p.purpose FROM reply_piece_attempts p JOIN outbound_attempts a ON a.id=p.attempt_id
+                    WHERE operation=? AND ordinal=?""", (piece.operation,piece.ordinal)).fetchall()
+                budget = CURRENT.get()
+                revision = budget.revision if budget else 0
+                purpose = DELIVERY_PURPOSE.get()
+                scope = (self.m.account,room,gen,kind,source_id,str(body))
+                if (piece.retry and not rows or
+                    any(tuple(r[:6]) != scope or r[6] != "not_submitted" or tuple(r[7:]) != (revision,purpose) for r in rows)):
+                    raise RuntimeError("不能确认该段之前未提交")
+            attempt = db.execute("""INSERT INTO outbound_attempts(account,room,generation,kind,source_id,body,state,created_at)
                 VALUES(?,?,?,?,?,?,'unknown',?)""", (self.m.account, room, gen, kind, source_id, str(body),
                                                      iso_utc(self.m.now()))).lastrowid
+            if piece:
+                db.execute("INSERT INTO reply_piece_attempts VALUES(?,?,?,?,?)", (attempt,piece.operation,piece.ordinal,revision,purpose))
+            return attempt
 
     def finish(self, attempt, result):
         if not attempt:

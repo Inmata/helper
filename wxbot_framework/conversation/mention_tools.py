@@ -232,7 +232,7 @@ def _within(work, timeout, stopped=None):
     """在单独线程执行工具，等待指定时限或插件停止。"""
     from contextvars import copy_context
     from ..integrations.deadline_http import HTTP_CANCEL
-    from ..integrations.reply_budget import remaining
+    from ..integrations.reply_budget import SEARCH_WALL_SECONDS, remaining
     context = copy_context()
     cancel = None
     if timeout is None:
@@ -254,13 +254,13 @@ def _within(work, timeout, stopped=None):
     thread.start()
     try:
         if stopped is None:
-            thread.join(timeout)
+            thread.join(SEARCH_WALL_SECONDS if timeout is None else timeout)
         else:
-            deadline = None if timeout is None else time.monotonic() + timeout
+            deadline = time.monotonic() + (SEARCH_WALL_SECONDS if timeout is None else timeout)
             while thread.is_alive():
                 if stopped.is_set():
                     raise SnapshotExpired("艾特插件已停止")
-                interval = 0.05 if deadline is None else min(0.05, deadline - time.monotonic())
+                interval = min(0.05, deadline - time.monotonic())
                 if interval <= 0:
                     raise TimeoutError("超过本轮截止时间")
                 thread.join(interval)

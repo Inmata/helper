@@ -159,6 +159,8 @@ class LLMClient:
                 raw = response.read(1024 * 1024 + 1)
         except HTTPError as error:
             # 不输出响应正文或请求头，避免服务器错误回显密钥。
+            if error.code in (408, 500, 502, 503, 504):
+                raise LLMConnectionError(f"大模型接口暂时不可用 HTTP {error.code}") from None
             if error.code in (401, 403):
                 raise LLMAuthError(f"大模型接口 HTTP {error.code}；请核对密钥与模型配置") from None
             raise LLMError(f"大模型接口 HTTP {error.code}；请核对密钥、余额和模型配置") from None

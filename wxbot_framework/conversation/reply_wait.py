@@ -128,16 +128,18 @@ class ReplyWait:
         if isinstance(proof, PendingText):
             proof.check_report()
         with self.lock:
-            if not self._valid(key,saved) or saved.used or saved.submission is not proof:
-                return
+            if not self._valid(key,saved) or saved.submission is not proof:
+                return "unavailable"
+            if saved.used:
+                return "no_new_copy"
             if isinstance(proof, PendingText) and hasattr(proof,"_piece") and proof.piece != saved.piece:
-                return  # malformed/reused receipt handle cannot release this operation's tail
+                return "unavailable"  # malformed/reused receipt handle cannot release this operation's tail
             if isinstance(proof, PendingText) and proof.confirmed:
                 start = 1  # already submitted; never send this piece, only untouched tail
             elif isinstance(proof, TextNotSubmitted) and not saved.piece.retry:
                 start = 0
             else:
-                return  # a timeout, False, missing report, or user saying “not seen” proves nothing
+                return "pending"  # a timeout, False, missing report, or user saying “not seen” proves nothing
             saved.used = True
             saved.interjected = False
             controls = len(saved.budget.recovery_controls)
@@ -164,15 +166,15 @@ class ReplyWait:
                 with self.lock:
                     if i == start and self._valid(key,saved):
                         saved.used = False
-                return
+                return "pending"
             except Interjected:
                 with self.lock:
                     if i == start and self._valid(key,saved):
                         saved.used = False
                         saved.interjected = len(saved.budget.recovery_controls) == controls
-                return
+                return "pending"
             except (SnapshotExpired,RuntimeError,OSError):
-                return  # thrown after crossing the gate may be unknown: no re-entry
+                return "pending"  # thrown after crossing the gate may be unknown: no re-entry
             if not result:
                 with self.lock:
                     if self._valid(key,saved):
@@ -180,8 +182,10 @@ class ReplyWait:
                         saved.piece, saved.submission = piece, result
                         saved.used = piece.retry and isinstance(result, TextNotSubmitted)
                         saved.eligible = time.monotonic() + 0.75
-                return
+                return "pending"
             saved.budget.submitted()
+        # A late positive receipt can finish the original last piece without a new send.
+        return "resumed" if saved.parts[start:] else "no_new_copy"
 
     def _schedule(self, saved):
         key = turn_key(saved.message)
@@ -208,23 +212,39 @@ class ReplyWait:
             saved = self.saved_texts.get(turn_key(message))
             return bool(saved and not saved.used and time.monotonic()<saved.expires)
 
+    def pending_state(self,message):
+        """Pure status: never consume an outstanding retry capability just to answer a question."""
+        with self.lock:
+            saved=self.saved_texts.get(turn_key(message))
+            if not saved or time.monotonic()>=saved.expires:
+                return None
+            quote=message.data.get("quote") or {}
+            if quote and str(quote.get("svrid") or "")!=str(saved.message.data.get("native_message_id") or "unmatched"):
+                return "wrong_target"
+            if saved.used:
+                return "no_new_copy"
+            return "pending"
+
     def resend(self, message, ctx, question, *, recognized=False):
         if not recognized and not _RESEND.fullmatch(re.sub(r"[\s，,。！!？?、]", "", question)):
             return False
+        return self.resend_result(message,ctx) != "unavailable"
+
+    def resend_result(self,message,ctx):
+        """Tell a *new* explicit caller what happened, separately from claiming an old control message."""
         key = turn_key(message)
         with self.lock:
             saved = self.saved_texts.get(key)
             if not saved or time.monotonic() >= saved.expires or message.received_at <= saved.message.received_at:
-                return False
+                return "unavailable"
             quote = message.data.get("quote") or {}
             if quote and str(quote.get("svrid") or "") != str(saved.message.data.get("native_message_id") or "unmatched"):
-                return True
+                return "wrong_target"
         identifier = ctx.members.message_id(message)
         if identifier:
             with self.lock:
                 saved.budget.recovery_controls.add(identifier)
-        self._resume(key,saved)
-        return True
+        return self._resume(key,saved)
 
     def wrap(self, turn, budget):
         emit("begin", source_id=budget.source_id, stage="插件开始执行")

@@ -1148,11 +1148,14 @@ class MentionChatToolTests(unittest.TestCase):
         magpie.error = None
 
         plugin.on_message(mention("别犟嘴了 重试搜索", received_at=now + 1), ctx)
+        self.assertIn("重试目标：" + original, ctx.last_user)
         plugin.on_message(mention("重试", received_at=now + 2), ctx)
 
-        # Explicit retry-search asks for another lookup; bare retry is not authority to replay a whole answered turn.
+        # An explicit retry-search repeats the query. Bare retry now gets an independent
+        # status answer, never the old prompt and never a third search.
         self.assertEqual(magpie.queries, [original, original])
-        self.assertIn("重试目标：" + original, ctx.last_user)
+        self.assertIn("可核实的处理结果", ctx.last_user)
+        self.assertNotIn(original, ctx.last_user)
 
     def test_retry_cannot_borrow_another_members_query_or_replace_a_new_topic(self):
         plugin, ctx = self.build("查过了。", jev=FakeJev(search=0.9))

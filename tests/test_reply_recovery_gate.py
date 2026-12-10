@@ -167,7 +167,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual((a.anchor_id,b.anchor_id,b.current),(a.anchor_id,a.anchor_id,"今天几点关门？"))
         self.assertGreater(a.anchor_id,0)
 
-    def test_silence_after_restart_not_a_new_request(self):
+    def test_status_after_restart_never_recreates_the_missing_original(self):
         for words in ("没收到，再发一次","重试","再试一次","把刚才那条再发一遍",
                       "我刚没看到，可以重新发一下吗？","刚才的回复能再发我一下吗？",
                       "刚才的回复哪里去了？可以再发一遍吗？","你刚刚发的原文是什么？麻烦再发一下。",
@@ -181,7 +181,9 @@ class GateTests(unittest.TestCase):
                 with patch.object(plugin,"_reply_turn",side_effect=AssertionError("must not start a new answer")):
                     plugin.on_message(m,self.ctx)
             finally:plugin._wait.close()
-        self.assertEqual(self.case.backend.texts,[])
+        self.assertEqual(len(self.case.backend.texts),11)
+        self.assertTrue(all("没有" in body or "未找到" in body for _,body in self.case.backend.texts))
+        self.assertFalse(self.case.backend.images)
 
     def test_frozen_history_source_revocation_fences_recomputed_delivery(self):
         from wxbot_framework.conversation.reply_dependencies import bind_sources

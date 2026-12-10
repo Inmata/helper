@@ -630,14 +630,17 @@ class FixedPersonalityTests(unittest.TestCase):
             plugin.voice_reply._local.synthesize.side_effect = OSError("合成失败")
             provider.return_value = "失败也先把文字发出。"
             plugin.on_message(self.chat("继续", sequence=103), self.ctx)
+            self.assertIn("失败也先把文字发出。", self.backend.sent[-1][1])
             with patch("plugins.mention_chat.voice_reply.LocalVoice") as local:
                 local.return_value.synthesize.return_value = b"audio"
-                provider.return_value = "这次可以正常说话。"
+                provider.return_value = "这次没有可补发的原件。"
                 plugin.on_message(self.chat("再试一次", sequence=104), self.ctx)
+                self.assertIn("这次没有可补发的原件。", self.backend.sent[-1][1])
                 self.assertEqual(self.backend.send_voice.call_count, 3)
+                local.return_value.synthesize.assert_not_called()
+                provider.return_value = "这次可以正常说话。"
                 plugin.on_message(self.chat("今天聊什么游戏？", sequence=105), self.ctx)
         self.assertEqual(self.backend.send_voice.call_count, 4)
-        self.assertIn("失败也先把文字发出。", self.backend.sent[-1][1])
 
     def test_fixed_voice_reads_full_multiline_detail_in_chunks_and_records_context(self):
         text = "第一部分讲清楚事情的来龙去脉。" * 7 + "\n" + "第二部分补充具体做法。" * 5

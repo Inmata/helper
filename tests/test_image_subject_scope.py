@@ -205,7 +205,11 @@ class ImageSubjectScope(unittest.TestCase):
         self.subject, self.route = "unknown", "create"
         self.send("生成一张鲶鱼照片")
         self.subject, self.route = "independent", "silent"
-        self.send("是动物，直接画", sender="wxid_intruder")
+        with patch.object(self.f.ctx._llm,"complete_text",return_value="你想另画一张，还是在说刚才那张？") as writer:
+            before=len(self.f.backend.texts)
+            self.send("是动物，直接画", sender="wxid_intruder")
+            self.assertEqual(len(self.f.backend.texts)-before,1)
+            self.assertIn("是动物，直接画",writer.call_args.args[1])
         self.send("@别人 你看这个还行吗", at=False)
         self.assertFalse(self.draws)
         self.assertEqual(len(self.judged), 1)

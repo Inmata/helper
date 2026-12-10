@@ -13,6 +13,8 @@ from .cold_reply import COMMAND as COLD_COMMAND, LIST_COMMAND as COLD_LIST_COMMA
 from .reply_actions import FORMAT_SECONDS, ReplyActions
 from .conversation_frame import FrameCache, Plan, build_scene, has_anchor
 from .brief import read as decide_frame
+from .direct_address import directly_called, asks_for_silence, first_delivery, restricted_answer
+from wxbot_framework.integrations.reply_measure import emit
 from .song_request import named_song
 from .song_request import SONG_CAPABILITY, Songbook, command_song, follow_song, nickname_call
 from .image_plan import ImageProfiles
@@ -48,7 +50,7 @@ from wxbot_framework.conversation.tool_router import ACCEPTED, REJECTED, JevTool
 from wxbot_framework.recent_images import RECENT_IMAGES
 from wxbot_framework.integrations.llm import LLMConnectionError, LLMContentBlocked, LLMError, LLMFormatError
 from wxbot_framework.conversation.members import BEIJING, SnapshotExpired
-from wxbot_framework.messaging.mentions import addressed_elsewhere, at_source, bot_names, strip_at_labels, typed_at
+from wxbot_framework.messaging.mentions import addressed_elsewhere, at_source, bot_names, strip_at_labels, strip_typed_address, typed_at
 from wxbot_framework.conversation.personality import personality_text
 from wxbot_framework.conversation.reply_voice import reply_in_voice, write_reply
 from wxbot_framework.conversation.utterance import (CHAT, DETAIL, QA, Interjected, InterjectionGate, SpeakResult, classify_tier,
@@ -342,7 +344,7 @@ class Plugin:
             if label and text[1:].casefold() == label.casefold():
                 return ""
             if label and source == "typed":
-                text = text.replace("@" + label, "")
+                text = strip_typed_address(text,self._bot_names(message.chat_id))
         return text.strip()
 
     @staticmethod
@@ -428,31 +430,56 @@ class Plugin:
         if not message.is_self:
             source = self._source(message)
             clean = self._clean_query(message,source)
+            direct = source in ("structural", "typed") and directly_called(
+                message, source, self._bot_names(message.chat_id), self.members.account)
+            if direct and not first_delivery(self,message):
+                return
+            if direct and asks_for_silence(strip_at_labels(self._submitted_words(message)), standalone=True):
+                emit("direct_reply", source_id=self.members.message_id(message), result="requested_silence")
+                return
             from wxbot_framework.conversation.recovery_intent import plan_delivery
             eligible = bool(source) or not addressed_elsewhere(message)
             fresh = ""
             intent = "recover" if ReplyWait.is_recovery_request(clean) else "new"
+            status_only = None
+            if direct and self._wait is not None and not cold_at_receipt:
+                from wxbot_framework.conversation.recovery_intent import asks_delivery_status
+                if asks_delivery_status(clean):
+                    status_only=self._wait.pending_state(message)
+            if status_only is not None:
+                intent="status_only"
             if intent == "new" and eligible and self._wait is not None and not cold_at_receipt:
-                intent, fresh = plan_delivery(message,ctx,clean,has_live=self._wait.has_saved(message),directed=bool(source))
+                intent, fresh = plan_delivery(message,ctx,clean,has_live=self._wait.has_saved(message),directed=bool(source),
+                                              separate_uncertain=direct)
+                if intent == "uncertain":
+                    # Denying a replay does not forbid an ordinary answer. Never feed it to tool routing.
+                    message = replace(message, data={**message.data, "_direct_reply_only": True})
+            recovery_status = status_only
             if intent == "stop":
                 self._wait.new_question(message)
-                return
+                if not direct:
+                    return
+                recovery_status = "cancelled"
             if intent == "recover":
-                # Never reinterpret "send the previous one" as permission for a NEW model/tool job.
-                # In particular, after restart the absence of our in-memory capability proves nothing.
+                # A re-delivery request never authorizes creating a fresh answer or media job.
                 if cold_at_receipt or (not source and addressed_elsewhere(message)):
                     return
-                if self._wait is not None and self._wait.resend(message,ctx,clean,recognized=True):
+                recovery_status = self._wait.resend_result(message,ctx) if self._wait is not None else "unavailable"
+                if recovery_status == "resumed":
                     return
-                if clean.strip(" ？?！!。") in ("重试","再试一次"):
+                if recovery_status == "unavailable" and clean.strip(" ？?！!。") in ("重试","再试一次"):
                     if self._wait is not None and self._wait.followup(message,ctx,clean,addressed=bool(source)):
                         return
                     if not message.data.get("quote") and self.image_reply.recent_task(message):
-                        self.image_reply.status(message,ctx,clean)
-                return
-            if self._wait is not None:
+                        if self.image_reply.status(message,ctx,clean):
+                            return
+                if not direct:
+                    return
+            if recovery_status is not None:
+                # The separate incoming @ gets an explanation. Do not invalidate the old pending reply.
+                message = replace(message,data={**message.data,"_direct_recovery_status":recovery_status})
+            elif self._wait is not None:
                 if fresh and fresh != clean:
-                    # The ordinary writer/tools never receive the old-copy clause.
                     prefix = message.text[:-len(clean)] if clean and message.text.endswith(clean) else ""
                     message = replace(message,text=prefix+fresh,source_text=message.text)
                     clean = fresh
@@ -611,6 +638,16 @@ class Plugin:
             return
         source = self._source(message)
         clean_query = self._clean_query(message, source)
+        recovery_status = message.data.get("_direct_recovery_status")
+        if recovery_status:
+            from .direct_address import explain_recovery
+            snapshot = self.members.conversation_snapshot(message)
+            explain_recovery(self,message,ctx,snapshot,recovery_status)
+            return
+        if message.data.get("_direct_reply_only"):
+            snapshot = self.members.conversation_snapshot(message)
+            restricted_answer(self,message,ctx,clean_query,snapshot,turns,"unproven_replay")
+            return
         previous_song = turns.continuation(message) if turns is not None else None
         if (song_command is None and previous_song and previous_song.voice_action == "点歌"
                 and not previous_song.other_recipient and not message.is_self and not message.data.get("quote")
@@ -663,12 +700,26 @@ class Plugin:
                     return decide_frame(scene,self._context_judge(ctx))
                 frame_plan=self.frame_cache.read(key,interpret)
                 if not self.members.snapshot_is_current(snapshot):
+                    emit("frame_exit", source_id=snapshot.anchor_id, result="snapshot_expired")
+                    return
+                if frame_plan.mode in ("silent","paused","safe_text") and directly_called(
+                        message,source,self._bot_names(message.chat_id),self.members.account
+                        ) and asks_for_silence(strip_at_labels(self._submitted_words(message))):
+                    # Opting out of words is not cancelling a separately authorized media request.
+                    emit("direct_reply",source_id=snapshot.anchor_id,result="requested_silence")
+                    return
+                if frame_plan.mode in ("silent","paused") and directly_called(
+                        message,source,self._bot_names(message.chat_id),self.members.account):
+                    restricted_answer(self,message,ctx,clean_query,snapshot,turns,frame_plan.reason or frame_plan.mode)
                     return
                 if frame_plan.mode=="silent":
+                    emit("frame_exit", source_id=snapshot.anchor_id, result="silent", reason=frame_plan.reason)
                     return
                 if frame_plan.mode!="legacy":
                     # A verified conversational answer may cross speakers; execution still requires its own proof.
-                    if not self.frame_cache.claim((turn_key(message),message.dispatch_epoch,message.dispatch_sequence)):return
+                    if not self.frame_cache.claim((turn_key(message),message.dispatch_epoch,message.dispatch_sequence)):
+                        emit("frame_exit", source_id=snapshot.anchor_id, result="duplicate")
+                        return
                     source=source or "contextual"
                     turns.claim(message)
                     message=replace(message,data={**message.data,"_contextual_frame":frame_plan})

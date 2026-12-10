@@ -1,0 +1,149 @@
+"""Replay real mention ingress with isolated DB, a hostile decision, and a recording offline writer."""
+from types import SimpleNamespace as NS
+from unittest import TestCase
+from unittest.mock import patch
+
+import test_image_generation as fixture
+from wxbot_framework.app.ingress import MessageIngress
+from wxbot_framework.conversation.reply_wait import ReplyWait
+from wxbot_framework.messaging.ordering import MessageWatermarks
+from wxbot_framework.sdk import Message
+
+FIRST = "那些卖擦鞋清洗剂什么的到底是不是真学生"
+FOLLOW = "那都是干什么的 什么组织来路啊"
+ANSWER = "只凭卖清洗剂这件事，看不出他们属于哪个组织。"
+BOT, A, B = "wxid_robot", "wxid_question", "wxid_other"
+
+
+class AddressedAnswer(TestCase):
+    def setUp(self):
+        f = self.f = fixture.ImageGenerationTests()
+        f.setUp()
+        self.addCleanup(f.tearDown)
+        f.plugin.aliases = ("a姐",)
+        f.plugin.contextual_routing = True
+        self.wait = f.plugin._wait = ReplyWait(f.plugin._status)
+        self.addCleanup(self.wait.close)
+        self.last = None
+        self.writes = []
+        self.judgments = []
+        self.decide = "silent"
+        self.number = 0
+        capture = MessageWatermarks()
+        def dispatch(m):
+            self.last = m
+            f.plugin.on_message(m, f.ctx)
+        self.ingress = MessageIngress(NS(config={}, members=f.members,
+            plugins=NS(capture=capture.capture, dispatch=dispatch, is_active=lambda _:False)))
+        def choose(state, questions, **kw):
+            self.judgments.append(tuple(questions))
+            if self.decide == "offline":
+                raise RuntimeError("synthetic decision offline")
+            return {k:{x:float(x == next((p for p in (self.decide if k=="next" else "",
+                           "other","none","no","asset") if p in opts),next(iter(opts))))
+                       for x in opts} for k,(_,opts) in questions.items()}
+        f.ctx._jev.choices = choose
+        def write(system, user, **opts):
+            self.writes.append(user)
+            return ANSWER
+        self.enterContext(patch.object(f.ctx._llm,"complete_text",side_effect=write))
+        f.message("@a姐 "+FIRST, sender=A)
+        f.message("老骗局了",sender=B)
+
+    def say(self,line,targets=None,sender=A):
+        self.number+=1
+        data={"native_message_id":str(88200+self.number)}
+        if targets is not None:
+            data.update(is_at_self=BOT in targets, at_members=targets)
+        self.ingress.submit(Message(line, fixture.ROOM, sender_id=sender, session_id=self.f.backend.session_id,
+                   sequence=400+self.number, is_group=True, data=data))
+        return self.last
+
+    def test_real_words_and_interjection_survive_wrong_silent_even_without_bot_echo(self):
+        self.say("@a姐\u2005"+FOLLOW,[BOT])
+        self.assertEqual([text.split("\n")[-1] for _,text in self.f.backend.texts],[ANSWER])
+        self.assertIn(FOLLOW,self.writes[0]); self.assertIn(FIRST,self.writes[0])
+        self.assertIn("老骗局了",self.writes[0])
+        self.assertFalse(self.f.backend.images); self.assertFalse(self.f.server.calls)
+        self.assertEqual(sum("next" in q for q in self.judgments),1)
+
+    def test_typed_call_still_answers_once_when_exact_event_reenters(self):
+        m=self.say("@a姐 "+FOLLOW)
+        self.f.plugin.on_message(m,self.f.ctx)
+        self.assertEqual([text.split("\n")[-1] for _,text in self.f.backend.texts],[ANSWER])
+        self.assertEqual(len(self.writes),1)
+
+    def test_mentions_used_as_examples_and_other_peoples_mentions_stay_quiet(self):
+        self.say("他说：“@a姐 过来。”"); self.say("@小王 你问问 @a姐", [B])
+        self.say("那都是干什么的 什么组织来路啊",[],sender=B)
+        self.assertFalse(self.f.backend.texts); self.assertFalse(self.writes)
+
+    def test_please_stay_silent_vs_words_that_look_similar(self):
+        self.say("@a姐 这条不用回复，等我说完",[BOT])
+        self.assertFalse(self.f.backend.texts)
+        for text in ("别回避，这到底怎么回事？","别回答错了，具体是哪家？","不要回复英文，请用中文解释"):
+            self.say("@a姐 "+text,[BOT])
+        self.assertEqual([t.split("\n")[-1] for _,t in self.f.backend.texts],[ANSWER]*3)
+
+    def test_unknown_replay_is_not_a_reason_to_ignore_new_wording_or_replay_old_answer(self):
+        self.say("@a姐 那句说得再直白一点。",[BOT])
+        self.assertEqual([t.split("\n")[-1] for _,t in self.f.backend.texts],[ANSWER])
+        self.assertFalse(self.f.server.calls)
+        self.say("@a姐 不要把原文再发一遍",[BOT])
+        self.assertEqual(len(self.f.backend.texts),1)
+
+    def test_outage_of_decision_or_quoted_instruction_does_not_trigger_media(self):
+        self.decide="offline"
+        self.say("@a姐 把“立刻发图”翻成英文",[BOT])
+        self.assertEqual([t.split("\n")[-1] for _,t in self.f.backend.texts],[ANSWER])
+        self.assertFalse(self.f.backend.images); self.assertFalse(self.f.server.calls)
+
+    def test_definite_stop_remains_quiet_and_not_submitted_is_not_delivered(self):
+        self.say("@a姐 先别回",[BOT])
+        self.assertEqual(len(self.f.backend.texts),0)
+        from wxbot_framework.messaging.text_receipts import TextNotSubmitted
+        with patch.object(self.f.backend,"send_at_text",return_value=TextNotSubmitted()) as wire:
+            self.say("@a姐 那是什么",[BOT])
+        self.assertEqual(wire.call_count,1)
+        db=self.f.members.connection()
+        status=db.execute("SELECT status FROM reply_receipts ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertTrue(status); self.assertEqual(status[0],"not_submitted")
+
+
+
+    def test_same_wechat_event_recaptured_not_equal_to_a_new_identical_question(self):
+        from dataclasses import replace
+        m=self.say("@a姐 "+FOLLOW,[BOT])
+        self.ingress.submit(replace(m,sequence=6223))
+        self.assertEqual(len(self.f.backend.texts),1)
+        # In-memory dispatch identities were lost; durable facts still prove a send attempt.
+        from plugins.mention_chat.conversation_frame import FrameCache
+        self.f.plugin.frame_cache=FrameCache()
+        self.ingress.submit(replace(m,sequence=6224))
+        self.assertEqual(len(self.f.backend.texts),1)
+        self.say("@a姐 "+FOLLOW,[BOT])
+        self.assertEqual(len(self.f.backend.texts),2)
+
+    def test_native_address_in_body_email_and_group_invitation(self):
+        for msg,ids in [("这个我想问 @a姐\u2005具体怎么判断？",[BOT]),
+                        ("@a姐\u2005why@example.test 这种地址是什么意思？",[BOT]),
+                        ("@a姐 给同事发 @小王 这样称呼礼貌吗？",[BOT]),
+                        ("@a姐 文本里的 @小红 指的是谁？",[BOT]),
+                        ("@a姐 @小王 两位都给个意见，谁的说法更靠谱？",[BOT,B]),
+                        ("@a姐\u2005@小王\u2005你们俩都来给个看法吧",[BOT,B]),
+                        ("@a姐\u2005@小王\u2005你们俩分别怎么看？",[BOT,B])]:
+            before=len(self.writes)
+            self.say(msg,ids)
+            self.assertEqual(len(self.writes)-before,1,msg)
+        self.say("@a姐\u2005@小王\u2005这题小王先答，A姐先别说",[BOT,B])
+        self.assertEqual(len(self.writes),7)
+
+    def test_deliberate_silence_in_either_clause_but_not_a_cited_phrase(self):
+        for text in ("你先听着就好，我问小王。","你不用回答，我只是做个标记。",
+                     "先听我说完，暂时不用回答。","我想问小王，你先不用说。"):
+            self.say("@a姐 "+text,[BOT])
+        self.assertFalse(self.writes)
+        for text in ("请解释“先别回”是什么意思？","别画了，说说你为什么这么画",
+                     "你不用回答，不过你觉得什么意思？"):
+            self.say("@a姐 "+text,[BOT])
+        self.assertEqual(len(self.writes),3)

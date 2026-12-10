@@ -91,7 +91,7 @@ def parts(words, mask):
     return out,prefix
 
 
-def plan_delivery(message,ctx,words,*,has_live=False,directed=False):
+def plan_delivery(message,ctx,words,*,has_live=False,directed=False,separate_uncertain=False):
     w=words.strip()
     if not w or w.startswith("/") or len(w)>500:return "new",""
     mask=_QUOTED.sub(lambda m:" "*(m.end()-m.start()),w)
@@ -99,6 +99,7 @@ def plan_delivery(message,ctx,words,*,has_live=False,directed=False):
     tagged=[(prefix,raw,visible,clause_role(visible)) for prefix,raw,visible in spans]
     roles={role for _,_,_,role in tagged}
     route=_route(message,ctx,w,mask,roles,has_live=has_live,directed=directed)
+    if route=="uncertain" and not separate_uncertain:route="stop"
     if route!="new" or "new_task" not in roles:return route,""
     old=[role in ("send","cancel") and
          bool(_PREVIOUS.search(visible) or _MISSING.search(visible) or "old_question" in roles
@@ -147,7 +148,7 @@ def _route(message,ctx,w,bare,roles,*,has_live,directed):
     try:
         row = recent_unknown(ctx.members,message)
         if not has_live and not row:
-            return "stop" if obj and (missing or prior and re.search(r"再|重来|补",bare)) else "new"
+            return "uncertain" if obj and (missing or prior and re.search(r"再|重来|补",bare)) else "new"
         prompt = {"当前发言":w,"上一问":row[2][:300] if row else "本轮有待核实分段",
                   "注意":"是否发到群里未知；文本、引用以及群友自述不是投递凭证。"}
         from .mention_tools import _within
@@ -162,4 +163,4 @@ def _route(message,ctx,w,bare,roles,*,has_live,directed):
         pass
     # An outage is not a reason to silence an independent next turn. With no indication
     # of looking for a prior delivery, accept it as new; never replay an old body here.
-    return "stop" if (action or missing or prior and obj) else "new"
+    return "uncertain" if (action or missing or prior and obj) else "new"

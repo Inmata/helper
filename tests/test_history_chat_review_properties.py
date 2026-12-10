@@ -50,7 +50,7 @@ class ChatRoutingAndReviewProperties(unittest.TestCase):
     def test_meaning_question_only_adopts_an_explicit_quote_by_the_robot(self):
         import test_mention_chat as fixtures
 
-        for robot_spoke, question in ((True, "啥意思？"), (True, "什么意思"), (False, "啥意思？")):
+        for robot_spoke, question in ((True, "啥意思？"), (True, "什么意思"), (False, "啥意思？"), (None, "什么意思")):
             with self.subTest(robot_spoke=robot_spoke, question=question):
                 fixture = fixtures.MentionDeliveryTests()
                 fixture.setUp()
@@ -58,8 +58,13 @@ class ChatRoutingAndReviewProperties(unittest.TestCase):
                     plugin, ctx = fixture.build("那句话的意思要结合上下文")
                     message = fixtures.mention(question)
                     source = "现在这台桌子会唱歌了"
-                    sender = "wxid_robot" if robot_spoke else "wxid_other"
+                    sender = "wxid_other" if robot_spoke is False else "wxid_robot"
                     message.data["quote"] = {"text": source, "ref_type": "1", "chatusr": sender}
+                    if robot_spoke:
+                        # A claim of the bot's own intent needs a real ID matched to a verified bot history row.
+                        message.data["quote"]["svrid"]="8041"
+                        fixture.members.rows=[{"context_message_id":"8041","sender_id":"wxid_robot",
+                            "bot_generated":1,"text":source,"id":2,"reply_to":0,"is_self":1,"context_kind":""}]
                     plugin.on_message(message, ctx)
                     self.assertEqual(ctx.sent, [("reply_at", "那句话的意思要结合上下文")])
                     marker = f"本轮要解释的原话由你自己说出：{source}"
@@ -67,6 +72,8 @@ class ChatRoutingAndReviewProperties(unittest.TestCase):
                         self.assertIn(marker, ctx.last_user)
                     else:
                         self.assertNotIn(marker, ctx.last_user)
+                        if robot_spoke is None:
+                            self.assertIn("本轮要解释的是所引用的本账号原话："+source,ctx.last_user)
                 finally:
                     fixture.doCleanups()
                     fixture.tearDown()

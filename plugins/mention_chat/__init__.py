@@ -357,11 +357,12 @@ class Plugin:
         raw_quote = message.data.get("quote")
         if raw_quote:
             ref_type = raw_quote.get("ref_type")
-            if quote_is_bot and quote and (ref_type in (None, "1") or
+            from wxbot_framework.conversation.authorship import ACCOUNT
+            if quote and (quote_is_bot or quote.get("角色") == ACCOUNT) and (ref_type in (None, "1") or
                                           (ref_type == "49" and raw_quote.get("ref_app_type") == "57")):
                 return quote["text"]
             return ""
-        anchor, reference = recent_exchange(snapshot.history, _arrival_time(message.received_at))
+        anchor, reference = recent_exchange(snapshot.history, _arrival_time(message.received_at), verified_only=True)
         if reference and self._turn_judge(ctx, "refer", anchor, previous=reference, new=question):
             return reference
         return ""
@@ -1132,7 +1133,8 @@ class Plugin:
                 if not (inventory or personal):
                     intents = turn_intents(judge, clean_query, quote=quote_hint, previous=previous)
             mark("意图判断")
-            if "correction" in intents and quote_is_bot:
+            if "correction" in intents and origin != MEMBER:
+                # 引用本账号也要先过可见范围；不能因作者未确认绕过去读取已清空语音。
                 quote, missing_quote = None, ""
             else:
                 quote, missing_quote = resolve_reply_quote(raw_quote, lambda mid: self.members.context_text(message.chat_id, mid))
@@ -1166,8 +1168,8 @@ class Plugin:
             if "correction" in intents and not personal:
                 with work("查群聊资料", prepare_until):
                     originals = correction_evidence(judge if can_prepare() else None, self.members, snapshot, message,
-                                                    clean_query, quote=quote_hint if quote_is_bot else None,
-                                                    quote_id=raw_quote.get("svrid", "") if quote_is_bot else "")
+                                                    clean_query, quote=quote_hint if origin != MEMBER else None,
+                                                    quote_id=raw_quote.get("svrid", "") if origin != MEMBER else "")
                 mark("纠错取证")
                 own_lines = [row for row in originals if row["角色"] == BOT]
                 self_facts["原话核对"] = "找到相关聊天原文" if originals else "本群最近14天没有找到对应的聊天原话"
@@ -1600,7 +1602,8 @@ class Plugin:
                 with work("理解这句在接什么", prepare_until):
                     reference = self._meaning_reference(message, ctx, clean_query, snapshot, quote, quote_is_bot=quote_is_bot)
                 if reference:
-                    explanation = (
+                    explanation = (f"本轮要解释的是所引用的本账号原话：{reference}。直接解释这句话的意思，别声称是你说的或猜测手发者是谁。"
+                                   if raw_quote and origin == ACCOUNT else
                         f"本轮要解释的原话由你自己说出：{reference}\n"
                         "直接用一句口语解释这段话想表达的意思。只谈你的本意，省去背景复述和对其他发言者言行、动机的归因。"
                     )

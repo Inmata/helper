@@ -912,7 +912,9 @@ class MentionDeliveryTests(unittest.TestCase):
     def test_meaning_followup_prefers_explicit_bot_text_quote(self):
         plugin, ctx = self.build("就是说换了个音箱")
         message = mention("什么意思")
-        message.data["quote"] = {"text": "现在这台桌子会唱歌了", "ref_type": "1", "chatusr": "wxid_robot"}
+        message.data["quote"] = {"text": "现在这台桌子会唱歌了", "ref_type": "1", "chatusr": "wxid_robot","svrid":"8041"}
+        self.members.rows=[{"context_message_id":"8041","sender_id":"wxid_robot","bot_generated":1,
+                            "text":"现在这台桌子会唱歌了","id":2,"reply_to":0,"is_self":1,"context_kind":""}]
         plugin.on_message(message, ctx)
         self.assertIn("本轮要解释的原话由你自己说出：现在这台桌子会唱歌了", ctx.last_user)
 

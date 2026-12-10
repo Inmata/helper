@@ -14,6 +14,7 @@ def quote_role(members, room, raw, anchor):
     if number:
         rows = members.recent_rows(room,reference=(number,""),before_id=anchor,context=True,
                                    include_bot=True,include_commands=True,limit=1)
-        if rows and rows[0]["sender_id"] == members.account and rows[0]["bot_generated"]:
+        if (rows and str(rows[0].get("context_message_id") or "") == number and
+                rows[0].get("sender_id") == members.account and rows[0].get("bot_generated")):
             return BOT
     return ACCOUNT

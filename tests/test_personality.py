@@ -828,8 +828,10 @@ class FixedPersonalityTests(unittest.TestCase):
     def test_quote_of_bot_message_is_answered_with_quoted_text(self):
         provider = Mock(return_value="刚才说的是晚饭")
         plugin = self.setup_chat(provider)
+        observed_reply(self.store, ROOM, "今晚吃啥")
+        original = self.store.recent_rows(ROOM,include_bot=True,limit=1)[0]
         message = self.message("这个呢", data={"quote": {"name": "机器人", "text": "今晚吃啥",
-                                                         "chatusr": ROBOT, "fromusr": ROOM}})
+                                                         "chatusr": ROBOT, "fromusr": ROOM,"svrid":original["context_message_id"]}})
         self.store.record(message)
         plugin.on_message(message, self.ctx)
         provider.assert_called_once()

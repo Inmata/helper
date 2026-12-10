@@ -320,8 +320,9 @@ class ReplyImprovements(unittest.TestCase):
     def test_rank_correction_rejects_the_invented_motive(self):
         original = "1600 分妥妥的高手分段啦！"
         observed_reply(self.store, daily.ROOM, original)
+        original_number = self.store.recent_rows(daily.ROOM,include_bot=True,limit=1)[0]["context_message_id"]
         current = self.message("全球前十万就是高手是吧", sequence=7,
-                               data={"quote": {"fromusr": daily.ROBOT, "ref_type": "1", "text": original}})
+                               data={"quote": {"fromusr": daily.ROBOT, "ref_type": "1", "text": original,"svrid":original_number}})
         self.store.record(current)
         self.backend.send_at_text = lambda room, text, ids: self.backend.send_text(room, text)
         plugin = MentionPlugin()

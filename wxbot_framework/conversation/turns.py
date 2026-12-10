@@ -114,10 +114,10 @@ class TurnFocus:
         ) if text)
 
 
-def recent_exchange(history, now):
+def recent_exchange(history, now, *, verified_only=False):
     """找最近一次回复和它前面的原话，允许其后夹着几句其他群聊。"""
     rows = history[-8:]
-    bot = lambda row: row.get("bot_generated") or row.get("is_self")
+    bot = lambda row: row.get("bot_generated") or (not verified_only and row.get("is_self"))
     for i in range(len(rows) - 1, 0, -1):
         if not bot(rows[i]):
             continue

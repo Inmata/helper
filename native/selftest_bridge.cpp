@@ -39,6 +39,9 @@ static volatile LONG active_callbacks = 0;
 static volatile LONG triggered_once = 0;
 static volatile LONG live_completions = 0;
 static volatile LONG live_tasks = 0;
+#ifdef WXBOT_EXTENDED_RECEIVE
+static void clear_text_server_hooks();
+#endif
 static bool hook_created = false;
 static bool factory_hook_created = false;
 static bool image_download_factory_hook_created = false;
@@ -643,6 +646,9 @@ extern "C" __declspec(dllexport) DWORD WINAPI WxRemoveSelfTest(void*) {
         hook_created = false; receive_hook_created = false; factory_hook_created = false;
         image_download_factory_hook_created = false;
         if (factory_tls != TLS_OUT_OF_INDEXES) { TlsFree(factory_tls); factory_tls = TLS_OUT_OF_INDEXES; }
+#ifdef WXBOT_EXTENDED_RECEIVE
+        clear_text_server_hooks();
+#endif
     }
     return status == MH_OK ? 0 : 600 + status;
 }

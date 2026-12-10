@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from uuid import UUID, uuid4
-from ..messaging.message import IdentifiedSubmission, VoiceSubmission
+from ..messaging.message import IdentifiedSubmission, Message, VoiceSubmission
 from ..messaging.text_receipts import PendingText, TextNotSubmitted
 from ..timeutil import iso_utc
 
@@ -95,7 +95,7 @@ class OutboundLedger:
                 db.execute("INSERT INTO reply_piece_attempts VALUES(?,?,?,?,?)", (attempt,piece.operation,piece.ordinal,revision,purpose))
             return attempt
 
-    def finish(self, attempt, result):
+    def finish(self, attempt, result, *, session_id=""):
         if not attempt:
             return
         token = voice_token(result.client_message_id) if isinstance(result, VoiceSubmission) else ""
@@ -114,7 +114,27 @@ class OutboundLedger:
             if token:
                 self._link_voice(db, row["room"], row["generation"], token)
         if isinstance(result, PendingText):
-            result.on_confirmation(lambda: self.finish(attempt, True))
+            if not result:
+                result.on_confirmation(lambda: self.finish(attempt, True))
+            if session_id and result.server_ack_path:
+                result.on_server_confirmation(
+                    lambda number: self.record_server_confirmed_text(attempt, number, result.content, session_id))
+
+    def record_server_confirmed_text(self, attempt, number, text, session_id):
+        """微信写入服务器号后，把本次已确认的群文字送入原有聊天记录入口。"""
+        self.m.transcript.rollover()
+        with self.m.transaction() as db:
+            row = db.execute("""SELECT room,body,generation,provider_id FROM outbound_attempts
+                WHERE id=? AND account=? AND kind='text'""", (attempt, self.m.account)).fetchone()
+            if not row or not self.enabled(row["room"]) or not row["body"]:
+                return
+            room = row["room"]
+            if row["generation"] != self.generation(db, room) or row["provider_id"] not in ("", number):
+                return
+            db.execute("UPDATE outbound_attempts SET provider_id=? WHERE id=?", (number, attempt))
+            self.m.record(Message(text, room, sender_id=self.m.account, is_group=True, is_self=True,
+                                  session_id=session_id, data={"native_message_id": number}))
+            self.link_observation(db, room, number)
 
     def observe(self, db, room, kind, sender, number, event="", path="", md5=""):
         """返回 (标准真号, 首次出现, 属于当前上下文)。"""

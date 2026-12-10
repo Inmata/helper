@@ -220,7 +220,7 @@ class AnnouncementQueue:
             return False
         finally:
             self._finish_attempt(notice, attempt_id, status)
-            if isinstance(success, PendingText):
+            if isinstance(success, PendingText) and not success:
                 success.on_confirmation(lambda: self._finish_attempt(notice, attempt_id, "sent"))
 
     def send(self, notice_id=None):

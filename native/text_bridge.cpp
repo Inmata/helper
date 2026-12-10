@@ -1,6 +1,7 @@
 // 通用文本桥接。复用已经实测的版本指纹、字符串分配器、任务调度和卸载保护。
 // 单独生成 text_bridge.dll，不替换仍在运行的 selftest_bridge.dll。
 #define WXBOT_EXTENDED_RECEIVE
+#include <intrin.h>
 #include "selftest_bridge.cpp"
 #include "image_download.h"
 #include "voice_download.h"
@@ -83,7 +84,10 @@ struct TextCompletion {
     void (__fastcall* destroy)(TextCompletion*);
     TextConfig config;
     char members[1024];
+    uint32_t local_id;
 };
+
+#include "text_server_ack.h"
 
 static void __fastcall text_completion_invoke(TextCompletion* self, const unsigned char* result) {
     _InterlockedIncrement(&active_callbacks);
@@ -97,14 +101,18 @@ static void __fastcall text_completion_invoke(TextCompletion* self, const unsign
             write_json_string(log, self->config.base.text);
             std::fputs(",\"at_members\":", log);
             write_json_string(log, self->members);
-            std::fprintf(log, ",\"thread_id\":%lu,\"completion_success\":%s}\n",
+            std::fprintf(log, ",\"thread_id\":%lu,\"completion_success\":%s",
                          GetCurrentThreadId(), success ? "true" : "false");
+            if (success && self->local_id) std::fprintf(log, ",\"local_id\":%u", self->local_id);
+            std::fputs("}\n", log);
             std::fclose(log);
         }
+        finish_text_server_submission(self, success);
     } __finally { _InterlockedDecrement(&active_callbacks); }
 }
 
 static void __fastcall text_completion_destroy(TextCompletion* self) {
+    InterlockedCompareExchangePointer(&text_server_owner, nullptr, self);
     delete self;
     _InterlockedDecrement(&live_completions);
 }
@@ -122,9 +130,11 @@ static DWORD send_text_on_task(const TextConfig* config, const char* members = n
         free_native_string(&request.body);
         return ERROR_INVALID_PARAMETER;
     }
-    TextCompletion* completion = new TextCompletion{1, 0, text_completion_invoke, text_completion_destroy, *config, {}};
+    TextCompletion* completion = new TextCompletion{1, 0, text_completion_invoke, text_completion_destroy, *config, {}, 0};
     if (members) strcpy_s(completion->members, members);
     _InterlockedIncrement(&live_completions);
+    if (text_server_hooks_ready && is_text_server_group(config->target))
+        InterlockedExchangePointer(&text_server_owner, completion);
     TestResult report{};
     MentionContext mention{members, false};
     if (members && !TlsSetValue(factory_tls, &mention)) {
@@ -175,10 +185,8 @@ struct AtTaskLease {
 extern "C" __declspec(dllexport) DWORD WINAPI WxSendAtText(void* parameter) {
     if (!parameter || live_completions != 0 || live_tasks != 0) return ERROR_BUSY;
     const AtTextConfig config = *static_cast<const AtTextConfig*>(parameter);
-    size_t target_length = strnlen_s(config.base.target, sizeof(config.base.target));
     if (config.base.base.size != sizeof(AtTextConfig) || config.base.base.pid != GetCurrentProcessId() ||
-        !valid_target(config.base.target) || target_length < 9 ||
-        std::strcmp(config.base.target + target_length - 9, "@chatroom") || !valid_mentions(config.members))
+        !valid_target(config.base.target) || !is_text_server_group(config.base.target) || !valid_mentions(config.members))
         return ERROR_INVALID_PARAMETER;
     size_t length = strnlen_s(config.base.base.text, sizeof(config.base.base.text));
     if (!length || length >= sizeof(config.base.base.text) ||
@@ -189,6 +197,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI WxSendAtText(void* parameter) {
     core_base = reinterpret_cast<uintptr_t>(core);
     DWORD status = ensure_mention_factory();
     if (status != 0) return status;
+    if (core_profile_id == 5) ensure_text_server_hooks();
     auto lease = std::make_shared<AtTaskLease>(config);
     std::function<void()> task = [lease]() {
         _InterlockedIncrement(&active_callbacks);
@@ -220,6 +229,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI WxSendText(void* parameter) {
     HMODULE core = GetModuleHandleW(L"Weixin.dll");
     if (!core || !core_fingerprint(core)) return 4;
     core_base = reinterpret_cast<uintptr_t>(core);
+    if (core_profile_id == 5 && is_text_server_group(config.target)) ensure_text_server_hooks();
     auto lease = std::make_shared<TextTaskLease>(config);
     std::function<void()> task = [lease]() {
         _InterlockedIncrement(&active_callbacks);

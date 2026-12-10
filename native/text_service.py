@@ -322,6 +322,8 @@ class NativeTextService(NativeFileHelperService):
                     return None
                 data.update(msg=forwarded, content=forwarded, context_kind="forwarded", dispatch_to_plugins=False)
             elif quote is not None:
+                if not data["is_self"] and self.self_wxid in (quote["chatusr"], quote["fromusr"]):
+                    self._sent_texts.check_reports(force=True)
                 # 回复正文在被引用卡片里，群友真正说的话是 title；被引用的原文单独带给模型。
                 data["quote"] = {key: quote[key] for key in ("name", "text", "chatusr", "fromusr", "ref_type",
                                                              "ref_app_type", "svrid", "image_md5", "voice_client_id")}
@@ -500,9 +502,11 @@ class NativeTextService(NativeFileHelperService):
             # 两个文本入口均在接单前返回 ERROR_BUSY (170)。
             if self.last_result.get("code") == 170:
                 raise TextNotSubmitted("微信文字入口正忙")
-            item = self._sent_texts.add(to_wxid, content, mentions, started, self.last_result)
+            watch_server = self.wechat_version == "4.2.0.13" and to_wxid.endswith("@chatroom")
+            item = self._sent_texts.add(to_wxid, content, mentions, started, self.last_result,
+                                        watch_server=watch_server, preserve_report=self.preserve_reports)
             if content.startswith("WXBOT_"):
                 logger.info("测试文本发送完成：chat_id=%s marker=%s success=%s native_thread=%s",
                             to_wxid, content, self.last_result["success"],
                             self.last_result.get("report", {}).get("thread_id"))
-            return True if self.last_result["success"] else item
+            return True if self.last_result["success"] and not item.server_ack_path else item

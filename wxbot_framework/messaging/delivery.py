@@ -114,7 +114,7 @@ class ServiceFacade:
                                 receipt(False)
                             raise
                         if self.outbound is not None:
-                            self.outbound.finish(ticket, result)
+                            self.outbound.finish(ticket, result, session_id=backend.session_id)
                         if receipt is not None:
                             receipt(result)
                         return result

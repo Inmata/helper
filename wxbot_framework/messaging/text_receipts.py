@@ -2,6 +2,7 @@
 from collections import deque
 from dataclasses import dataclass, field
 import json
+import logging
 from pathlib import Path
 from threading import Lock
 from time import monotonic
@@ -25,12 +26,18 @@ class PendingText:
     started: float
     report_path: str = ""
     confirmed: bool = False
+    submitted_on_return: bool = False
+    server_ack_path: str = ""
+    local_id: int = 0
+    preserve_server_ack: bool = False
     _callbacks: list = field(default_factory=list, repr=False)
+    _server_callbacks: list = field(default_factory=list, repr=False)
+    _server_id: str = field(default="", init=False, repr=False)
     _lock: object = field(default_factory=Lock, repr=False)
 
     def __bool__(self):
         # 调用方收到的是当时的提交结果；迟到的确认通过单独的回调登记。
-        return False
+        return self.submitted_on_return
 
     def bind_piece(self, piece):
         with self._lock:
@@ -59,20 +66,57 @@ class PendingText:
             try:
                 callback()
             except Exception:
-                import logging
                 logging.getLogger(__name__).exception("迟到的提交结果未能登记")
 
-    def check_report(self):
-        if self.confirmed or not self.report_path:
-            return
+    def on_server_confirmation(self, callback):
+        with self._lock:
+            if not self._server_id:
+                self._server_callbacks.append(callback)
+                return
+            server_id = self._server_id
+        callback(server_id)
+
+    @staticmethod
+    def _read_report(path):
         try:
-            report = json.loads(Path(self.report_path).read_text(encoding="utf-8"))
+            value = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def check_report(self):
+        if not self.confirmed and self.report_path:
+            report = self._read_report(self.report_path)
+            if (report.get("completion_success") is True and report.get("target") == self.target
+                    and report.get("text") == self.content
+                    and (report.get("at_members") or "") == ",".join(self.mentions)):
+                self.local_id = report.get("local_id") or 0
+                self.confirm()
+        if not self.server_ack_path or not self.confirmed or not self.local_id or self._server_id:
             return
-        if (isinstance(report, dict) and report.get("completion_success") is True
-                and report.get("target") == self.target and report.get("text") == self.content
-                and (report.get("at_members") or "") == ",".join(self.mentions)):
-            self.confirm()
+        from ..conversation.outbound import native_key
+        report = self._read_report(self.server_ack_path)
+        server_id = native_key(report.get("server_id"))
+        if not server_id or report.get("local_id") != self.local_id:
+            return
+        with self._lock:
+            self._server_id = server_id
+            callbacks, self._server_callbacks = self._server_callbacks, []
+        stored = True
+        for callback in callbacks:
+            try:
+                callback(server_id)
+            except Exception:
+                stored = False
+                logging.getLogger(__name__).exception("微信文字服务器编号未能登记")
+        if stored and not self.preserve_server_ack:
+            path = Path(self.server_ack_path)
+            try:
+                archive = path.parent / "done"
+                archive.mkdir(exist_ok=True)
+                path.replace(archive / path.name)
+            except OSError:
+                logging.getLogger(__name__).debug("微信文字服务器编号回执未能归档", exc_info=True)
 
 
 class RecentTextSubmissions:
@@ -84,9 +128,14 @@ class RecentTextSubmissions:
         self._lock = Lock()
         self._next_check = 0
 
-    def add(self, target, content, mentions, started, result):
+    def add(self, target, content, mentions, started, result, *, watch_server=False, preserve_report=False):
+        report_path = result.get("report_path", "")
+        submitted = result.get("success", False)
         item = PendingText(target, content, tuple(mentions or ()), started,
-                           result.get("report_path", ""), result.get("success", False))
+                           report_path, submitted, submitted_on_return=submitted and watch_server,
+                           server_ack_path=report_path + ".server.json" if watch_server and report_path else "",
+                           local_id=result.get("report", {}).get("local_id") or 0,
+                           preserve_server_ack=preserve_report)
         with self._lock:
             self._items.append(item)
         return item
@@ -99,9 +148,9 @@ class RecentTextSubmissions:
         # 同一账号还能在手机上手发相同文字。相似性只供既有分发抑制，不得推进发送状态。
         return bool(matches)
 
-    def check_reports(self):
+    def check_reports(self, *, force=False):
         now = monotonic()
-        if now < self._next_check:
+        if not force and now < self._next_check:
             return
         self._next_check = now + 1
         with self._lock:

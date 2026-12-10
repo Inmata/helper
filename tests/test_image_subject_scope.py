@@ -1,4 +1,5 @@
 """Replay group text at application ingress. Only the external semantic/output services are scripted."""
+import json
 import unittest
 from time import monotonic
 from types import SimpleNamespace
@@ -7,7 +8,7 @@ from unittest.mock import patch
 import test_image_generation as images
 from wxbot_framework.app.ingress import MessageIngress
 from wxbot_framework.messaging.ordering import MessageWatermarks
-from wxbot_framework.messaging.text_receipts import PendingText
+from wxbot_framework.messaging.text_receipts import PendingText, RecentTextSubmissions
 from wxbot_framework.sdk import Message
 from wxbot_framework.integrations.jev import JevError
 
@@ -84,6 +85,49 @@ class ImageSubjectScope(unittest.TestCase):
         self.ingress.submit(msg)
         self.f.wait_done()
         return msg
+
+    def test_server_confirmed_text_can_be_quoted_without_an_at(self):
+        case = self.f
+        case.service.outbound = case.members.outbound
+        server_id = "5601554505033198267"
+        body = "Minds 可以调整自己的行为。"
+        p = case.root / "send.json"
+        receipts = RecentTextSubmissions()
+        ticket = receipts.add(images.ROOM, body, [], monotonic(), {
+            "success": True, "report_path": str(p), "report": {"local_id": 39421}
+        }, watch_server=True, preserve_report=True)
+        ask = case.message("Minds 能调整自己的行为吗？", sender=self.author)
+        with patch.object(case.backend, "send_text", return_value=ticket):
+            self.assertTrue(case.ctx.reply(ask, body))
+        self.assertEqual(case.members.context_text(images.ROOM, server_id), "")
+        p.with_name(p.name + ".server.json").write_text(json.dumps({"local_id": 39421, "server_id": server_id}))
+        receipts.check_reports(force=True)
+        self.assertEqual(case.members.context_text(images.ROOM, server_id), body)
+
+        self.route = "text"
+        marker = case.ctx._llm.complete_text
+        marker.side_effect = None
+        marker.return_value = "还得看它能自己改变到什么程度。"
+        marker.reset_mock()
+        judge = case.ctx._jev.noul
+
+        def verify_reply(state, questions, **options):
+            if "拟发送的回答" in state:
+                return [0.] * len(questions)
+            return judge(state, questions, **options)
+
+        quoted = Message("那它算 AGI 吗？", images.ROOM, sender_id=self.author, is_group=True,
+                         session_id=case.backend.session_id, sequence=2400, data={
+                             "native_message_id": "837082157367947468",
+                             "quote": {"chatusr": "wxid_robot", "fromusr": images.ROOM,
+                                       "ref_type": "1", "svrid": server_id, "text": body},
+                         })
+        with patch.object(case.ctx._jev, "noul", side_effect=verify_reply):
+            self.ingress.submit(quoted)
+            case.wait_done()
+        self.assertTrue(any("还得看它能自己改变" in sent[1] for sent in case.backend.texts))
+        marker.assert_called_once()
+        self.assertIn(body, marker.call_args.args[1])
 
     def test_literal_signed_title_and_exclusions_reach_image_without_portraits(self):
         examples = [("鲶鱼", "生成一张鲶鱼照片"), ("海豹", "画一只海豹趴在浮冰上，像相机拍的"),

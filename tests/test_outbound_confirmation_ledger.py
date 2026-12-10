@@ -215,6 +215,40 @@ class Scenarios(unittest.TestCase):
         self.assertEqual(self.sql("SELECT status FROM reply_receipts"),[("submitted",)])
         self.assertNotIn("收到",[r[0] for r in self.history()])
 
+    def test_server_text_number_follows_exact_send_and_keeps_same_wording_distinct(self):
+        tracker = RecentTextSubmissions()
+        for index, number in enumerate((N, M), start=1):
+            path = self.base / f"send-{index}.json"
+            ack = path.with_name(path.name + ".server.json")
+            ticket = tracker.add(R, "就是这个", [], monotonic(), {
+                "success": True, "report_path": str(path), "report": {"local_id": index}
+            }, watch_server=True, preserve_report=True)
+            self.backend.send_text.return_value = ticket
+            self.ctx.reply(self.group("这条确认了吗？"), "就是这个")
+            self.assertTrue(ticket)
+            self.assertEqual(self.attempts()[-1][1:3], ("submitted", ""))
+            ack.write_text(json.dumps({"local_id": index + 1, "server_id": number}))
+            tracker.check_reports(force=True)
+            self.assertEqual(self.attempts()[-1][1:3], ("submitted", ""))
+            ack.write_text(json.dumps({"local_id": index, "server_id": number}))
+            tracker.check_reports(force=True)
+            self.assertEqual(self.attempts()[-1][1:3], ("observed", number))
+        self.assertCountEqual([v for v in self.history() if v[0] == "就是这个"],
+                              [("就是这个", N, 1), ("就是这个", M, 1)])
+
+    def test_server_text_ack_after_clear_cannot_restore_old_chat(self):
+        p = self.base / "old.json"
+        ticket = RecentTextSubmissions().add(R, "收到", [], monotonic(), {
+            "success": True, "report_path": str(p), "report": {"local_id": 9},
+        }, watch_server=True, preserve_report=True)
+        self.backend.send_text.return_value = ticket
+        self.ctx.reply(self.group("需要回答"), "收到")
+        self.m.reset_context(R)
+        p.with_name(p.name + ".server.json").write_text(json.dumps({"local_id": 9, "server_id": N}))
+        ticket.check_report()
+        self.assertEqual(self.attempts()[0][1:3], ("submitted", ""))
+        self.assertNotIn("收到", [row[0] for row in self.history()])
+
     def test_same_path_late_image_after_reset_never_resurrects(self):
         p=self.base/"drawn.png"; p.write_bytes(b"offline")
         self.images.sent(R,A,p,svrid=N)

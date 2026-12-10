@@ -83,6 +83,7 @@ class ImageJob:
     delivered_at: float = 0
     delivered_path: str = ""
     bind_delivered: bool = False
+    raw_create: bool = False
     plan: object = None
     cancelled: object = field(default_factory=threading.Event)
     feedback_sent: bool = False
@@ -406,7 +407,7 @@ class ImageReply:
                      supplement="已补发照片", portrait_answer=(job.portrait_question.name, record))
 
     def request(self, message, ctx, prompt, *, mode="command", cold=None, prior=None, supplement="", previous_prompt="",
-                edit_job=None, portrait_answer=None):
+                edit_job=None, portrait_answer=None, raw_create=False):
         if message.is_self or self.stopped.is_set() or (cold is not None and cold.active(message)):
             return
         try:
@@ -567,6 +568,7 @@ class ImageReply:
                                material_sources=material_sources,
                                base_reference=base_reference,
                                required_references=required_references,
+                               raw_create=bool(raw_create and mode=="create" and prior is None),
                                edit=edit or bool(prior and (prior.edit or (prior.plan and prior.plan.edit))))
                 if prior is not None:
                     prior.cancelled.set()

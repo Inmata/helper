@@ -174,6 +174,24 @@ def explicit_image_plan(ctx, message, job, sources, references, profiles, *,
 
 def prepare_image(ctx, message, snapshot, sources, references, guard, profiles, *,
                   missing_reference, required_references, edit, job=None):
+    if getattr(job,"raw_create",False):
+        # Pure new work only. Never replace an edit/asset/person with a hallucinated new picture,
+        # or silently fall through to a second LLM that reads the entire room.
+        subject=job.prompt
+        if profiles.bot:
+            for name in [profiles.bot["name"],*profiles.bot["aliases"]]:
+                if name:subject=re.sub(r"(?m)^(\d+\. )@"+re.escape(name)+r"(?=\s|[，,:：])",r"\1",subject)
+        frame=job.message.data.get("_contextual_frame")
+        # A verified delegate can be named as a coordinator without becoming a depicted person.
+        # Asset requirements still have their original routing and objective file checks.
+        names=profiles.mentioned
+        if frame and frame.reason in ("named production mandate","owner confirmation") and not re.search(r"画他|画她|画我|肖像|人像|本人|外貌|样貌|长相|出镜|照片|档案|合影|照着|画成",subject):
+            names=[n for n in names if n not in frame.contract]
+        if (edit or required_references or missing_reference or job.previous_prompt or job.revisions
+                or job.quoted_image or job.previous_image or job.material_sources or any(n in subject for n in names)
+                or SELF_AVATAR_HINT.search(job.prompt) or wants_room_cast(job.prompt,profiles.portraits.room_aliases)):
+            return None, "这次需要用哪张图或哪份人物素材？请指明或引用。"
+        return ImagePlan(job.prompt, ()), ""
     if job is not None and job.portrait_question:
         pending = job.portrait_question
         if any(not Path(path).is_file() for path in pending.plan.references):

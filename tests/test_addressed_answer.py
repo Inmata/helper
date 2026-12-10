@@ -90,7 +90,8 @@ class AddressedAnswer(TestCase):
         self.assertEqual([t.split("\n")[-1] for _,t in self.f.backend.texts],[ANSWER])
         self.assertFalse(self.f.server.calls)
         self.say("@a姐 不要把原文再发一遍",[BOT])
-        self.assertEqual(len(self.f.backend.texts),1)
+        self.assertEqual(len(self.f.backend.texts),2)  # acknowledgment on the NEW @, not an old replay
+        self.assertIn("没有重发原件",self.writes[-1])
 
     def test_outage_of_decision_or_quoted_instruction_does_not_trigger_media(self):
         self.decide="offline"
@@ -161,3 +162,30 @@ class AddressedAnswer(TestCase):
             self.say("@a姐 先不用回复，帮我画一个杯子。",[BOT])
             self.assertEqual(draw.call_count,2)
             self.assertFalse(self.writes)
+
+    def test_recovery_without_copy_explains_current_request_without_disclosing_old_body(self):
+        for text in ("重试","再试一次","把刚才的回复原样再发一遍。","刚刚那段答案可以补发一下吗？",
+                     "不要把原文再发一遍，听见了吗？","别补发原文了，确认一下。"):
+            before=len(self.writes)
+            self.say("@a姐\u2005"+text,[BOT])
+            self.assertEqual(len(self.writes)-before,1,text)
+            self.assertIn("可核实的处理结果",self.writes[-1],text)
+            self.assertNotIn(FIRST,self.writes[-1])
+            self.assertFalse(self.f.backend.images); self.assertFalse(self.f.server.calls)
+
+    def test_status_on_new_source_does_not_destroy_or_repeat_pending_old_piece(self):
+        from wxbot_framework.messaging.text_receipts import PendingText
+        from wxbot_framework.conversation.turns import turn_key
+        import time
+        pending=PendingText(fixture.ROOM,"old answer",(),time.monotonic())
+        with patch.object(self.f.backend,"send_at_text",return_value=pending) as old_wire:
+            original=self.say("@a姐\u2005"+FOLLOW,[BOT])
+        self.assertEqual(old_wire.call_count,1)
+        saved=self.wait.saved_texts[turn_key(original)]
+        for text in ("把刚才的回复原样再发一遍。","上一条发出去了没、能确认吗？","刚才的回复确实发出去了吗？可以确认吗？"):
+            m=self.say("@a姐\u2005"+text,[BOT])
+            self.assertIn("先前发送结果不能确定",self.writes[-1],text)
+            self.assertIs(self.wait.saved_texts[turn_key(original)],saved)
+            self.assertEqual(old_wire.call_count,1)
+            last=self.f.members.connection().execute("SELECT source_id FROM reply_receipts ORDER BY id DESC LIMIT 1").fetchone()[0]
+            self.assertEqual(last,self.f.members.message_id(m))

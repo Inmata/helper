@@ -68,7 +68,7 @@ def asks_for_silence(words, *, standalone=False):
 def first_delivery(plugin, message):
     """A repeated packet is the same request; two separately sent identical questions are not."""
     members = plugin.members
-    if not getattr(members,"history_enabled",False):
+    if not getattr(members,"history_enabled",False) or not callable(getattr(members,"transaction",None)):
         return True
     pid = members.message_id(message)
     if type(pid) is not int or not pid:
@@ -146,3 +146,34 @@ def restricted_answer(plugin, message, ctx, raw, snapshot, turns, why):
                  send_plain=lambda part: ctx.reply(message,part,delivery_guard=send_guard),
                  on_unconfirmed=unconfirmed)
     emit("direct_reply", source_id=pid, result="submission_unconfirmed" if sent.failed else "submitted")
+
+_RECOVERY_FACT = {
+    "unavailable": "未找到属于当前提问人、可以安全补发的原件；可以询问要重新回答的是哪个问题。",
+    "wrong_target": "所引用的消息并不是可补发的那份；不能代发另一条，可请对方明确原问题。",
+    "pending": "先前发送结果不能确定；没有重新生成原件，也不会凭猜测再发一份。",
+    "no_new_copy": "没有另外发一份原件；不能据此声称对方一定收到了。",
+    "cancelled": "已经收到这次要求；没有重发原件，也没有重新执行旧任务。",
+}
+def explain_recovery(plugin,message,ctx,snapshot,state):
+    # The approved copy and the old prompt never enter this writer. A status for the new
+    # question must not masquerade as an old answer, or win ownership of that old piece.
+    from wxbot_framework.conversation.reply_voice import write_reply
+    from wxbot_framework.messaging.reply_piece import Piece, piece_scope
+    personality=ctx.personality(message)
+    budget=CURRENT.get()
+    def guard():
+        return plugin._delivery_guard(message,ctx.response_guard,snapshot,personality)
+    out=write_reply(ctx,message,personality=personality,delivery_guard=guard,
+                    intent="回应当前点名的追问，用自己的话说明原件处理状态；不是重写原答案",
+                    facts={"可核实的处理结果":_RECOVERY_FACT[state]})
+    if not out:
+        emit("direct_reply",source_id=snapshot.anchor_id,cause=state,result="status_writer_unavailable")
+        return
+    @contextmanager
+    def send_guard():
+        with guard(), budget.delivery() if budget else nullcontext():
+            yield
+    with piece_scope(Piece.first()):
+        ok=ctx.reply_at(message,out,delivery_guard=send_guard)
+    emit("direct_reply",source_id=snapshot.anchor_id,cause=state,
+         result="status_submitted" if ok else "status_not_confirmed")

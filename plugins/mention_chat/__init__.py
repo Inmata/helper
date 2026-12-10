@@ -441,31 +441,45 @@ class Plugin:
             eligible = bool(source) or not addressed_elsewhere(message)
             fresh = ""
             intent = "recover" if ReplyWait.is_recovery_request(clean) else "new"
+            status_only = None
+            if direct and self._wait is not None and not cold_at_receipt:
+                from wxbot_framework.conversation.recovery_intent import asks_delivery_status
+                if asks_delivery_status(clean):
+                    status_only=self._wait.pending_state(message)
+            if status_only is not None:
+                intent="status_only"
             if intent == "new" and eligible and self._wait is not None and not cold_at_receipt:
                 intent, fresh = plan_delivery(message,ctx,clean,has_live=self._wait.has_saved(message),directed=bool(source),
                                               separate_uncertain=direct)
                 if intent == "uncertain":
                     # Denying a replay does not forbid an ordinary answer. Never feed it to tool routing.
                     message = replace(message, data={**message.data, "_direct_reply_only": True})
+            recovery_status = status_only
             if intent == "stop":
                 self._wait.new_question(message)
-                return
+                if not direct:
+                    return
+                recovery_status = "cancelled"
             if intent == "recover":
-                # Never reinterpret "send the previous one" as permission for a NEW model/tool job.
-                # In particular, after restart the absence of our in-memory capability proves nothing.
+                # A re-delivery request never authorizes creating a fresh answer or media job.
                 if cold_at_receipt or (not source and addressed_elsewhere(message)):
                     return
-                if self._wait is not None and self._wait.resend(message,ctx,clean,recognized=True):
+                recovery_status = self._wait.resend_result(message,ctx) if self._wait is not None else "unavailable"
+                if recovery_status == "resumed":
                     return
-                if clean.strip(" ？?！!。") in ("重试","再试一次"):
+                if recovery_status == "unavailable" and clean.strip(" ？?！!。") in ("重试","再试一次"):
                     if self._wait is not None and self._wait.followup(message,ctx,clean,addressed=bool(source)):
                         return
                     if not message.data.get("quote") and self.image_reply.recent_task(message):
-                        self.image_reply.status(message,ctx,clean)
-                return
-            if self._wait is not None:
+                        if self.image_reply.status(message,ctx,clean):
+                            return
+                if not direct:
+                    return
+            if recovery_status is not None:
+                # The separate incoming @ gets an explanation. Do not invalidate the old pending reply.
+                message = replace(message,data={**message.data,"_direct_recovery_status":recovery_status})
+            elif self._wait is not None:
                 if fresh and fresh != clean:
-                    # The ordinary writer/tools never receive the old-copy clause.
                     prefix = message.text[:-len(clean)] if clean and message.text.endswith(clean) else ""
                     message = replace(message,text=prefix+fresh,source_text=message.text)
                     clean = fresh
@@ -624,6 +638,12 @@ class Plugin:
             return
         source = self._source(message)
         clean_query = self._clean_query(message, source)
+        recovery_status = message.data.get("_direct_recovery_status")
+        if recovery_status:
+            from .direct_address import explain_recovery
+            snapshot = self.members.conversation_snapshot(message)
+            explain_recovery(self,message,ctx,snapshot,recovery_status)
+            return
         if message.data.get("_direct_reply_only"):
             snapshot = self.members.conversation_snapshot(message)
             restricted_answer(self,message,ctx,clean_query,snapshot,turns,"unproven_replay")

@@ -91,6 +91,15 @@ def parts(words, mask):
     return out,prefix
 
 
+def asks_delivery_status(words):
+    """Question about the prior delivery, not about its subject or a request to repeat it."""
+    outer = _QUOTED.sub(" ",words)
+    if _NEGATED.search(outer) or _DELIVER.search(outer) or _TRANSFORM.search(outer) or _NEW_DELIVERABLE.search(outer):
+        return False
+    return bool(_PREVIOUS.search(outer) and re.search(
+        r"发(?:出去了?|成功|到了?|了)(?:没(?:有)?|[吗么嘛])|(?:是否|到底有没有|有没有)(?:发出|送到|发到)|(?:发出|发送|投递|送达).{0,3}(?:成功|状态|结果)",outer)
+        and not any(clause_role(c)=="new_task" for c in _CLAUSE.split(outer)))
+
 def plan_delivery(message,ctx,words,*,has_live=False,directed=False,separate_uncertain=False):
     w=words.strip()
     if not w or w.startswith("/") or len(w)>500:return "new",""

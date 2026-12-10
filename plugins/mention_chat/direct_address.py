@@ -48,12 +48,15 @@ _QUIET = re.compile(r"(?:你|这(?:一)?(?:条|次)|请|先|暂时|就|也|都|�
                     r"(?:回(?:答|应|复|我|话)?|说(?:话)?|出声|插话)(?:我|这(?:一)?(?:条|句|个问题))?"
                     r"(?:了|啦|哈|啊|哦|吧|谢谢|就好)*|(?:你)?(?:先)?听(?:着|听)(?:就好|就行|即可)")
 _REOPEN = re.compile(r"[?？]|吗[吧呢呀啊]?\s*$|(?:你(?:再|先|也)?|请|麻烦|还是|不过|但是)(?:说|讲|答|告诉|解释|查|帮)|怎么|什么|为啥|为什么|具体哪")
-def asks_for_silence(words):
+def asks_for_silence(words, *, standalone=False):
     # Look at the sender's unquoted clauses, not their order or words inside an example.
     outer = re.sub(r"""“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|`[^`]*`""", "〈引文〉", words)
     outer = re.sub(r"^(?:你们(?:俩|两位|两个)?|你俩|两位|各位|大家)\s*", "",outer)
+    clauses = [part.strip() for part in re.split(r"[，,。；;！!]",outer) if part.strip()]
+    if standalone:
+        return len(clauses)==1 and bool(_QUIET.fullmatch(clauses[0]))
     quiet = False
-    for clause in re.split(r"[，,。；;！!]", outer):
+    for clause in clauses:
         clause = clause.strip()
         if _QUIET.fullmatch(clause):
             quiet = True

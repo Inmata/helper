@@ -147,3 +147,17 @@ class AddressedAnswer(TestCase):
                      "你不用回答，不过你觉得什么意思？"):
             self.say("@a姐 "+text,[BOT])
         self.assertEqual(len(self.writes),3)
+
+    def test_no_text_does_not_cancel_an_independent_authorized_action(self):
+        # The existing judge+action must still run; the fallback has no ability to create.
+        def intend(st,qs,**kw):
+            values={"next":"create","source":"present","authority":"yes","ref":"none"}
+            return {k:{c:float(c == (values.get(k) if values.get(k) in o else
+                                next((i for i in ("other","none") if i in o),next(iter(o)))))
+                       for c in o} for k,(_,o) in qs.items()}
+        self.f.ctx._jev.choices=intend
+        with patch.object(self.f.plugin.image_reply,"request") as draw:
+            self.say("@a姐 不用回复，直接画一张橙色的猫。",[BOT])
+            self.say("@a姐 先不用回复，帮我画一个杯子。",[BOT])
+            self.assertEqual(draw.call_count,2)
+            self.assertFalse(self.writes)

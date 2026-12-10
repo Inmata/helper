@@ -434,7 +434,7 @@ class Plugin:
                 message, source, self._bot_names(message.chat_id), self.members.account)
             if direct and not first_delivery(self,message):
                 return
-            if direct and asks_for_silence(strip_at_labels(self._submitted_words(message))):
+            if direct and asks_for_silence(strip_at_labels(self._submitted_words(message)), standalone=True):
                 emit("direct_reply", source_id=self.members.message_id(message), result="requested_silence")
                 return
             from wxbot_framework.conversation.recovery_intent import plan_delivery
@@ -681,6 +681,12 @@ class Plugin:
                 frame_plan=self.frame_cache.read(key,interpret)
                 if not self.members.snapshot_is_current(snapshot):
                     emit("frame_exit", source_id=snapshot.anchor_id, result="snapshot_expired")
+                    return
+                if frame_plan.mode in ("silent","paused","safe_text") and directly_called(
+                        message,source,self._bot_names(message.chat_id),self.members.account
+                        ) and asks_for_silence(strip_at_labels(self._submitted_words(message))):
+                    # Opting out of words is not cancelling a separately authorized media request.
+                    emit("direct_reply",source_id=snapshot.anchor_id,result="requested_silence")
                     return
                 if frame_plan.mode in ("silent","paused") and directly_called(
                         message,source,self._bot_names(message.chat_id),self.members.account):

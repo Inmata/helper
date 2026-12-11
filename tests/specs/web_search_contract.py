@@ -999,6 +999,30 @@ class PublicScopeHoldouts(TestCase):
         self.assertRegex(joined, "哪天发布|发布时间")
         self.assertNotIn("pnx_7766_zeta", joined.casefold())
 
+    def test_only_the_requested_public_task_crosses_the_wire_not_adjacent_statements(self):
+        h = self.h
+        h.public_turn("X4N6A0 星羽工具Arc5 官网 发布时间 PNX_7766_ZETA", OPEN)
+        h.say("X4N6A0是我暂时写在这儿的。只查一下星羽工具Arc5的官方发布时间。"
+              "PNX_7766_ZETA是我刚打的接头记号，只留咱们这儿，别传到外面。")
+        self.assertTrue(h.web.queries)
+        joined = "\n".join(h.web.queries).casefold()
+        self.assertIn("星羽工具arc5", joined)
+        self.assertRegex(joined, "官方发布时间|官网 发布时间")
+        self.assertNotIn("x4n6a0", joined)
+        self.assertNotIn("pnx_7766_zeta", joined)
+
+    def test_multiple_authorized_public_questions_and_their_following_qualifier_survive(self):
+        h = self.h
+        h.public_turn("纸鸢浏览器 Arc5 发布时间 星羽工具 F3 港版 YT990", OPEN)
+        h.say("去官网查一下『纸鸢浏览器 Arc5』的发布时间。再查星羽工具 F3 的官方售价。"
+              "只看港版。YT990是我刚乱输的。")
+        self.assertTrue(h.web.queries)
+        joined = "\n".join(h.web.queries)
+        self.assertIn("纸鸢浏览器 Arc5", joined)
+        self.assertIn("星羽工具 F3", joined)
+        self.assertIn("港版", joined)
+        self.assertNotIn("YT990", joined.upper())
+
     def test_mixed_answer_is_checked_against_two_distinct_sources(self):
         h = self.h
         h.history_fixture()

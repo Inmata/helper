@@ -36,6 +36,17 @@ _ALNUM = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*|[\u3400-\u9fff]+")
 _CLAUSES = re.compile(r"[，,；;。！？!?\r\n]+")
 _ENTITY_SUFFIX = re.compile(r"(?:产品|公司|展览|场馆|功能|方案|服务|型号|版本|项目)$")
 _QUESTION_SHAPE = re.compile(r"[?？]|什么|哪个|哪家|多少|几时|几点|怎么|如何|是否|吗[。！!]*$")
+_PUBLIC_REQUEST = re.compile(
+    r"^(?:(?:那就|那你就|另外(?:一个问题)?|另一个问题|另一件事|先|再|并|同时|还|也|顺便|请|能否|能不能|你|帮我|给我|麻烦|"
+    r"只|仅|按项|逐项|分别|去|到|在)[：:\\s]*)*"
+    r"(?:(?:联网|上网|网上|官网|公网)(?:去|上|直接)?(?:查|搜|核对|核实|确认)?|"
+    r"查(?:看|查)?|搜(?:搜|索)?|查询|核实|核对|确认)")
+_SOURCE_DIRECTIVE = re.compile(
+    r"^(?:(?:请|按项|逐项|分别|再)[：:\\s]*)*(?:查|搜|查证|核实|核对|确认)"
+    r"(?:一下|下)?(?:公开|官方|官网)(?:的)?(?:资料|信息|公告|数据|来源)?$")
+_QUERY_SCOPE = re.compile(
+    r"^(?:(?:只|仅)(?:查|搜|看|认|按|算|考虑|接受)|(?:时间|日期|来源|地区|范围|型号|版本)[：:]).{1,25}$")
+
 
 
 def can_anchor_public(text):
@@ -96,8 +107,8 @@ def public_words(question):
             return " "
         return label
     parts = []
-    for part in _CLAUSES.split(_QUOTED_SPEECH.sub(object_name, source)):
-        part = part.strip()
+    for piece in _CLAUSES.split(source):
+        part = _QUOTED_SPEECH.sub(object_name, piece).strip()
         if not part or _PRIVACY_CLAUSE.search(part):
             continue
         local = _LOCAL_CLAUSE.search(part)
@@ -109,7 +120,25 @@ def public_words(question):
         part = _PRIVATE_FORM.sub(" ", part).strip()
         if part and not is_open_lookup(part):
             parts.append(part[:220])
-    return "；".join(parts)[:360]
+
+    # A public task grants scope for its own question, not every adjacent statement.
+    # Positive query clauses select the scope. Direction-only instructions such as
+    # "请核实公开资料" can constrain a question but are not a subject themselves.
+    requests = [index for index, part in enumerate(parts)
+                if not _SOURCE_DIRECTIVE.fullmatch(part) and
+                (_PUBLIC_REQUEST.match(part) or
+                 (_QUESTION_SHAPE.search(part) and _PUBLIC_LOOKUP.search(part)))]
+    if not requests and parts:
+        subject = next((index for index, part in enumerate(parts)
+                        if not _SOURCE_DIRECTIVE.fullmatch(part) and _QUESTION_SHAPE.search(part)), 0)
+        requests = [subject]
+    if not requests:
+        return ""
+    first = requests[0]
+    selected = (part for index, part in enumerate(parts)
+                if index in requests or index > first and
+                (_QUERY_SCOPE.fullmatch(part) or _SOURCE_DIRECTIVE.fullmatch(part)))
+    return "；".join(selected)[:360]
 
 
 def mixed_request(question):

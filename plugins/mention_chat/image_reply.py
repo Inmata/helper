@@ -632,6 +632,8 @@ class ImageReply:
                     action, _ = image_choice.outcome(scores, offered, directed=addressed or item.relation == "quoted")
                 except (JevError, TimeoutError, ValueError, KeyError, TypeError):
                     return False
+                if action in ("new", "replace"):
+                    return False  # The normal router must validate the independent image before any replacement.
                 result, _ = self.use_waiting_input(item, message, ctx, text, action, cold=cold)
                 return result in ("queued", "waiting", "cancel", "status")
             if not supplies_picture:

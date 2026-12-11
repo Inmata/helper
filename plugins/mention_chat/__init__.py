@@ -805,7 +805,8 @@ class Plugin:
                         ctx.logger.info("生图追问处理：消息=%s 建议=%s 判定=%s", snapshot.anchor_id, action, result)
                         if result in ("new", "replace"):
                             independent = replace(message, data={**message.data, "quote": {}})
-                            queued = self.image_reply.request(independent, ctx, clean_query, mode="create", cold=self.cold,
+                            queued = self.image_reply.request(independent, ctx, frame_plan.new_image_request or clean_query,
+                                                              mode="create", cold=self.cold,
                                                               recovery_epoch=image_input.question.epoch)
                             ctx.logger.info("生图独立任务处理：消息=%s 是否入队=%s", snapshot.anchor_id, bool(queued))
                             return
@@ -824,7 +825,7 @@ class Plugin:
                                                "no_longer_waiting": "原先等待补充的生图任务已经变化或取消",
                                                "not_queued": "这次没有成功加入绘图队列",
                                                "cancel_format": "原先等待选择图片或文字的任务已经取消",
-                                               "replace_blocked": "原任务已取消；新图还缺必要素材，尚未开始",
+                                               "replace_blocked": "原任务已取消；新图的具体要求或素材还没确认，尚未开始",
                                                "incompatible": "没有收到这个任务需要的内容"}.get(result, "无法确认原生图任务")}
                         reply_in_voice(ctx, message, intent="说明没有开始画图的原因，并在需要时问一句最必要的问题",
                                        facts=facts, delivery_guard=lambda: self._delivery_guard(

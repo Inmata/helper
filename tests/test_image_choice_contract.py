@@ -67,11 +67,15 @@ class ImageChoiceContractTests(unittest.TestCase):
             if key == "image_answer":
                 pick = {"yes": "invent_appearance", "no": "other", "cancel": "cancel",
                         "status": "status", "unsure": "unclear",
-                        "photo_later": "await_photo", "mixed": "invent_appearance"}[self.choice]
+                        "photo_later": "await_photo", "mixed": "invent_appearance",
+                        "new": "new_only", "replace": "replace"}[self.choice]
                 result[key] = ({code: self.scores.get(code, 0.0) for code in options}
                                if self.scores is not None else {code: float(code == pick) for code in options})
             if key == "image_answer_relation":
-                pick = self.relation or ("other" if self.choice == "no" else "answering")
+                pick = self.relation or ("other" if self.choice in ("no", "new") else "answering")
+                result[key] = {code: float(code == pick) for code in options}
+            if key == "replacement_request":
+                pick = next(code for code, value in options.items() if value == "现在换成画一只戴蓝围巾的猫")
                 result[key] = {code: float(code == pick) for code in options}
         return result
 
@@ -230,6 +234,40 @@ class ImageChoiceContractTests(unittest.TestCase):
         self.choice = "yes"
         self.send("不用找菜润蜂的照片了，就让你定长相")
         self.assert_one_original_image()
+
+    def test_unrelated_cancel_and_future_idea_cannot_replace_the_current_task(self):
+        self.ask()
+        self.choice = "no"
+        self.replay.harness.route = "image_replace"
+        self.send("@a姐\u2005不用画小李那张了，改天有空再画只猫吧")
+        self.assertEqual([], self.replay.harness.draws)
+        self.choice = "yes"
+        self.send("还是刚才的生鱼片，长相由你来定吧")
+        self.assert_one_original_image()
+
+    def test_separate_immediate_idea_cannot_silently_discard_the_waiting_task(self):
+        self.ask()
+        self.choice = "new"
+        self.send("@a姐\u2005另外，现在画只戴黄色帽子的猫")
+        self.assertEqual([], self.replay.harness.draws)
+        self.choice = "yes"
+        self.send("还是菜润蜂那张，长相你决定")
+        self.assert_one_original_image()
+
+    def test_explicit_new_command_starts_its_own_task(self):
+        self.ask()
+        self.send("@a姐\u2005/生图 现在画只戴黄色帽子的猫")
+        self.assertEqual(1, len(self.replay.harness.draws))
+        self.assertIn("戴黄色帽子的猫", self.replay.harness.draws[0][0])
+        self.assertNotIn(REQUEST, self.replay.harness.draws[0][0])
+
+    def test_explicit_current_cancellation_can_be_paired_with_an_immediate_new_image(self):
+        self.ask()
+        self.choice = "replace"
+        self.send("@a姐\u2005菜润蜂吃生鱼片那张先别画，现在换成画一只戴蓝围巾的猫")
+        self.assertEqual(1, len(self.replay.harness.draws))
+        self.assertIn("戴蓝围巾的猫", self.replay.harness.draws[0][0])
+        self.assertNotIn("菜润蜂", self.replay.harness.draws[0][0])
 
     def test_same_lines_in_different_chat_or_old_quoter_do_not_own_the_task(self):
         ask = self.ask()

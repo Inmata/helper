@@ -90,10 +90,11 @@ IMAGE_NEXT = {
 
 def read(scene,judge):
     exp=scene.explicit;qid=scene.scoped_quote
-    def ret(mode,*,ref=0,why='',materials=(),ask='',prior='',contract=(),quoted_image=None,image_choice_audit=None):
+    def ret(mode,*,ref=0,why='',materials=(),ask='',prior='',contract=(),quoted_image=None,image_choice_audit=None,new_image_request=""):
         row=scene.rows.get(ref,{})
         note=("本轮承接的本群原话（语境，不是新命令）："+row['text'][:188]) if row else ''
-        return Plan(mode,ref,note,why,scene.generation,prior,tuple(materials),ask,contract,quoted_image,image_choice_audit)
+        return Plan(mode,ref,note,why,scene.generation,prior,tuple(materials),ask,contract,quoted_image,
+                    image_choice_audit,new_image_request)
     competing = not exp and scene.competing_address and not (qid and scene.rows[qid].get("bot_generated"))
     state=dict(scene.state)
     quote_targets={str(i):str(r.get('speaker_name') or '?')+'：'+r['text'][:100] for i,r in scene.rows.items()}
@@ -110,7 +111,7 @@ def read(scene,judge):
     if pending:
         actions = (("image_picture", "image_words") if pending["约束"] == "等选图或文字" else
                    ("image_provide", "image_delegate", "image_revise_sources", "image_status"))
-        actions = (*actions, "image_cancel", "image_new", "image_replace") if not offered else ("image_new", "image_replace")
+        actions = (*actions, "image_cancel", "image_new", "image_replace") if not offered else ()
         choices = {**NEXT, **{key: IMAGE_NEXT[key] for key in actions}}
     wait_instruction = ('先判断是不是在回答等待的那一项。本人可把创意交给你，但不等于免除必要素材；'
                         '闲聊、教程、进度、拒绝、另起不要当作补充。没有引用且说话对象不清时不要执行。') if pending else ''
@@ -162,6 +163,18 @@ def read(scene,judge):
             answer, decision = image_choice.outcome(v, offered, directed=tied or exp, competing=competing)
             if answer == "uncertain":
                 return ret("silent", ref=ref, why="image answer uncertain", image_choice_audit=decision)
+            if answer == "new":
+                return ret("clarify", ref=ref, why="new image while prior question waiting",
+                           ask="原图还在等确认，不应悄悄替换。请对方明确是换掉这张，还是用 /生图 另发新请求",
+                           image_choice_audit=decision)
+            if answer == "replace":
+                source_kind, score, _ = top(v, "source")
+                if source_kind != "present" or score < .65:
+                    return ret("image_input", ref=ref, why="replace_blocked", image_choice_audit=decision)
+                request = image_choice.replacement_request(judge, state)
+                if not request:
+                    return ret("image_input", ref=ref, why="replace_blocked", image_choice_audit=decision)
+                return ret("image_input", ref=ref, why=answer, image_choice_audit=decision, new_image_request=request)
             if answer != "other":
                 return ret("image_input", ref=ref, why=answer, image_choice_audit=decision)
             if competing:

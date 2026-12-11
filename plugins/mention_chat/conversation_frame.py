@@ -41,6 +41,7 @@ class Plan:
     contract: tuple = ()
     quoted_image: QuotedImage | None = None
     image_choice_audit: tuple[str, float, float] | None = None
+    new_image_request: str = ""
 
 
 def _public(t):

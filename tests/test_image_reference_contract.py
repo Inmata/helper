@@ -319,3 +319,15 @@ class QuotedImageContracts(TestCase):
         self.route, self.mandate = "image_revise_sources", False
         self.ask("这张只是给你看看，不用接着画")
         self.assertFalse(self.assets())
+
+    def test_reconnecting_does_not_edit_again_but_a_new_native_request_can(self):
+        original = self.picture()
+        text = "a姐，能不能把右上角勾掉，保留其他区域？"
+        first = self.ask(text, at=False)
+        self.assertEqual([{str(original)}], self.assets())
+        self.f.backend.session_id = "connection-two"
+        self.case.ingress.submit(replace(first, session_id=self.f.backend.session_id, sequence=self.sequence_next()))
+        self.f.wait_done()
+        self.assertEqual([{str(original)}], self.assets())
+        self.ask(text, at=False)
+        self.assertEqual([{str(original)}, {str(original)}], self.assets())

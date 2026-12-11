@@ -432,7 +432,10 @@ class Plugin:
             clean = self._clean_query(message,source)
             direct = source in ("structural", "typed") and directly_called(
                 message, source, self._bot_names(message.chat_id), self.members.account)
-            if direct and not first_delivery(self,message):
+            # A known nickname can directly commission a quoted edit without an @.
+            # The same native incoming request is still one request after reconnect.
+            named_image_turn = source == "nickname" and str((message.data.get("quote") or {}).get("ref_type")) == "3"
+            if (direct or named_image_turn) and not first_delivery(self, message):
                 return
             if direct and asks_for_silence(strip_at_labels(self._submitted_words(message)), standalone=True):
                 emit("direct_reply", source_id=self.members.message_id(message), result="requested_silence")

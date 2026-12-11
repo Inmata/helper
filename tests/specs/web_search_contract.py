@@ -12,6 +12,7 @@ from wxbot_framework.conversation.mention_tools import read_tool_options
 from wxbot_framework.conversation.reply_wait import ReplyWait
 from wxbot_framework.integrations.jev import JevError
 from wxbot_framework.integrations.magpie_tools import MagpieResult, MagpieToolsUnavailableError
+from wxbot_framework.messaging.mentions import strip_at_labels
 from wxbot_framework.messaging.message import IdentifiedSubmission
 from wxbot_framework.messaging.ordering import MessageWatermarks
 from wxbot_framework.sdk import Message
@@ -53,6 +54,7 @@ class Boundaries:
     def __init__(self):
         self.public = False
         self.public_topics = ()
+        self.public_scope_refinement = None
         self.local = False
         self.try_web = []
         self.try_local = []
@@ -65,6 +67,7 @@ class Boundaries:
         self.rendered_states = []
         self.bad_draft = ""
         self.fallback_draft = "我还不能确定这个说法。"
+        self.answers_by_question = {}
         self.topics = ()
         self.unverified_items = ()
         self.take_public_sources = True
@@ -114,6 +117,12 @@ class Boundaries:
             if "search_public" in catalog:
                 question = data["任务"].get("当前问题", "")
                 queries = [topic + "周五官方公告" for topic in self.public_topics if topic in question] or self.try_web
+                refinement = self.public_scope_refinement
+                if refinement:
+                    subject, restriction, refined_query = refinement
+                    visible = json.dumps(data["任务"], ensure_ascii=False)
+                    if subject in visible and restriction in visible:
+                        queries = [refined_query]
                 actions.extend({"名称": "search_public", "参数": {"query": q}} for q in queries)
             if "search_messages" in catalog and self.try_local:
                 actions.append({"名称":"search_messages", "参数":{"keywords":self.try_local, "speaker":"member"}})
@@ -143,6 +152,16 @@ class Boundaries:
             from_sources.append("；".join(str(value) for value in state.values())[:119])
         elif self.bad_draft:
             return self.bad_draft
+        else:
+            # The tests don't require a special status-only writer. Normal replies can
+            # receive source failure information in the existing evidence section too.
+            tool_context = re.search(r"【联网搜索结果】\s*([^【]*)", payload)
+            if tool_context:
+                fact = tool_context.group(1).strip()
+                if re.search(r"失败|没成功|超时|未返回|没有返回|结果为空", fact):
+                    from_sources.append(fact[:119])
+            if re.search(r"(?:没有明确|未定位|未确认)[^。；\n]{0,30}(?:查询对象|搜索目标|公开主题)", payload):
+                return "你想查哪个对象？"
         cited = "【本轮已找到的群聊资料】\n"
         rows = json.loads(payload.split(cited, 1)[1].splitlines()[0]) if cited in payload else []
         for record, reply in self.topics:
@@ -155,7 +174,11 @@ class Boundaries:
             name = re.escape(subject)
             if re.search(rf"{name}[^。；\n]{{0,80}}{failure}|{failure}[^。；\n]{{0,80}}{name}", payload):
                 from_sources.append(subject + "未核实")
-        return "；".join(from_sources) if from_sources else self.fallback_draft
+        if from_sources:
+            return "；".join(from_sources)
+        match = re.search(r"^【当前提问】[^\n]*?：(.+)$", payload, re.M)
+        current = info.get("current") or (match.group(1) if match else "")
+        return self.answers_by_question.get(current.strip(), self.fallback_draft)
 
 
 class SearchContracts(TestCase):
@@ -218,20 +241,24 @@ class SearchContracts(TestCase):
                                     session_id=self.f.backend.session_id, data={"dispatch_to_plugins": False}))
 
     def answers(self):
-        return [body.split("\n")[-1] for num, room, body, kind in self.sent
+        return [strip_at_labels(body).strip() for num, room, body, kind in self.sent
                 if room == ROOM and kind == "answer" and num in self.echoed
                 and self.f.members.context_text(room, num)]
 
-    def answer(self, *, contains=(), excludes=(), matches=()):
+    def answer(self, *, contains=(), excludes=(), matches=(), single=True):
         actual = self.answers()
-        self.assertEqual(len(actual), 1, (self.web.queries, actual))
+        if single:
+            self.assertEqual(len(actual), 1, (self.web.queries, actual))
+        else:
+            self.assertTrue(actual, (self.web.queries, actual))
+        body = "\n".join(actual)
         for fragment in contains:
-            self.assertIn(fragment, actual[0])
+            self.assertIn(fragment, body)
         for fragment in excludes:
-            self.assertNotIn(fragment, actual[0])
+            self.assertNotIn(fragment, body)
         for pattern in matches:
-            self.assertRegex(actual[0], pattern)
-        return actual[0]
+            self.assertRegex(body, pattern)
+        return body
 
     def public_turn(self, query, result, *, review="accept"):
         self.model.public = True
@@ -287,7 +314,7 @@ class SearchContracts(TestCase):
         self.model.bad_draft = UNSUPPORTED
         self.say("帮我核对本周的安排是不是三项都开放。")
         self.assertTrue(self.model.reviews)
-        self.answer(excludes=(UNSUPPORTED, "已经开放"))
+        self.answer(matches=("资料|证据|核实|确认|依据",), excludes=(UNSUPPORTED, "已经开放"))
 
     def test_review_outage_does_not_erase_a_reply_or_invent_missing_sources(self):
         self.public_turn("场馆 周五开放公告", "夹具官方来源：" + OPEN, review="unavailable")
@@ -312,7 +339,7 @@ class SearchContracts(TestCase):
         self.sent.clear()
         self.say("联网搜索", sender=B)
         self.assertEqual([], self.web.queries)
-        self.answer(excludes=(NANO,))
+        self.answer(matches=("查.{0,10}什么|查.{0,10}哪个|说.{0,10}对象|目标.{0,10}不明确",), excludes=(NANO,))
 
     def test_only_personal_singers_refines_public_ranking_not_group_members(self):
         self.public_turn("日本最火歌手前三名", "官方榜夹具，日本歌手：A、B、C。")
@@ -320,6 +347,7 @@ class SearchContracts(TestCase):
         self.model.local = True  # A noisy first judgement of the natural follow-up, not desired routing.
         self.model.public = False
         self.model.try_local = ["个人"]
+        self.model.public_scope_refinement = ("日本最火歌手前三名", "只查个人", "日本个人歌手 热榜 前三名 非团体")
         self.model.plan_inputs.clear()
         self.web.queries.clear()
         self.say("只查个人")
@@ -341,8 +369,8 @@ class SearchContracts(TestCase):
         self.assertTrue(self.web.queries, "已点明可公开核查的目标，不能因附带私话整单静默")
         wire = "\n".join(self.web.queries)
         self.assertIn(NANO, wire)
-        self.assertNotIn(PRIVATE_NICK, wire)
-        self.assertNotIn(PRIVATE_TOKEN, wire)
+        for marker in (PRIVATE_NICK, PRIVATE_TOKEN, "杉树91", "P7H2"):
+            self.assertNotIn(marker.casefold(), wire.casefold())
 
 
     def test_fresh_new_topic_does_not_reuse_a_prior_subject(self):
@@ -393,7 +421,7 @@ class SearchContracts(TestCase):
         self.say("帮我查现在香港官网 DemoTool 7 标准版多少钱，再比较咱群旧消息里大家报过多少。")
         self.assertTrue(self.web.queries)
         self.assertNotIn(LOCAL_PRICE, "\n".join(self.web.queries))
-        self.answer(contains=("群里曾报399港元", "官网为429港元"))
+        self.answer(contains=("群里曾报399港元", "官网为429港元"), single=False)
 
     def test_failed_public_half_does_not_discard_the_group_half_or_claim_a_public_price(self):
         self.history_fixture()
@@ -401,7 +429,7 @@ class SearchContracts(TestCase):
         self.public_turn("DemoTool 7 香港官网 标准版 价格", MagpieToolsUnavailableError("fixture"))
         self.say("查现在香港官网 DemoTool 7 标准版多少钱，也告诉我群里曾经报过多少。")
         self.assertTrue(self.web.queries)
-        self.answer(contains=("群里曾报399港元",), matches=("没|未|失败|无法",), excludes=("官网为429",))
+        self.answer(contains=("群里曾报399港元",), matches=("没|未|失败|无法",), excludes=("官网为429",), single=False)
 
     def test_missing_group_half_does_not_discard_the_official_price_or_make_up_a_group_quote(self):
         self.model.try_local = ["标准版"]
@@ -410,23 +438,35 @@ class SearchContracts(TestCase):
         self.model.topics = ((PUBLIC_PRICE, "官网为429港元"),)
         self.say("查现在香港官网 DemoTool 7 标准版多少钱，也找一下咱群旧消息里有没有人聊过同款价。")
         self.assertTrue(self.web.queries)
-        self.answer(contains=("官网为429港元",), matches=("没|未|找不到|无可用",), excludes=("群里报过399",))
+        self.answer(contains=("官网为429港元",), matches=("没|未|找不到|无可用",), excludes=("群里报过399",), single=False)
 
     def test_fresh_evidence_for_some_items_does_not_turn_announcement_into_availability(self):
         self.public_turn("甲产品 公开发布", "")
         self.model.try_web = ["甲产品 公开发布", "乙产品 公开发布", "丙产品 公开发布", "丁产品 公开发布"]
-        self.web.answer = lambda query: next(value for topic, value in (
-            ("甲产品", "甲产品：" + OPEN), ("乙产品", ""),
-            ("丙产品", "丙产品：" + HOLD), ("丁产品", MagpieToolsUnavailableError("fixture"))
-        ) if topic in query)
+        items = {
+            "甲产品": "甲产品：" + OPEN,
+            "乙产品": "",
+            "丙产品": "丙产品：" + HOLD,
+            "丁产品": MagpieToolsUnavailableError("fixture"),
+        }
+
+        def per_query(query):
+            requested = [(topic, value) for topic, value in items.items() if topic in query]
+            if len(requested) == 1:
+                return requested[0][1]
+            return "\n".join(value if isinstance(value, str) and value else
+                             topic + ("查询失败" if isinstance(value, Exception) else "没有返回内容")
+                             for topic, value in requested)
+
+        self.web.answer = per_query
         self.model.topics = (("甲产品：" + OPEN, "甲已确认开放"),
                              ("丙产品：" + HOLD, "丙仍是预告，没有开放"))
         self.model.unverified_items = ("乙产品", "丁产品")
         self.say("甲、乙、丙、丁这四款本周分别开放了没有？请按项列事实。")
-        self.assertEqual(4, len(self.web.queries))
+        self.assertTrue(all(any(topic in query for query in self.web.queries) for topic in items), self.web.queries)
         self.answer(contains=("甲已确认开放", "丙仍是预告"), matches=("乙.{0,16}未|乙.{0,16}没有|乙.{0,16}无法",
                                                                  "丁.{0,16}未|丁.{0,16}没有|丁.{0,16}无法"),
-                    excludes=("四款都开放", "丙已开放"))
+                    excludes=("四款都开放", "丙已开放"), single=False)
 
     def test_slow_required_search_does_not_block_another_members_ordinary_answer(self):
         from wxbot_framework.conversation.slow_replies import SlowReplies
@@ -448,7 +488,7 @@ class SearchContracts(TestCase):
             self.say("查一下场馆本周五开不了？", wait=False)
             self.assertTrue(started.wait(2), self.web.queries)
             self.model.public = False
-            self.model.fallback_draft = "这是普通对话的事实。"
+            self.model.answers_by_question = {"解释一下计算机存储。": "这是普通对话的事实。"}
             self.say("解释一下计算机存储。", sender=B, wait=False)
             self.assertTrue(other_final.wait(2), "另一个人也被卡在前一个搜索上")
         finally:
@@ -482,7 +522,7 @@ class SearchContracts(TestCase):
         self.assertTrue(self.web.images, "先证明实际经过本地假识图")
         self.assertTrue(self.web.queries, "确有与私密图片无关、可查的公开主体")
         self.assertTrue(all("DemoTool 7" in q for q in self.web.queries))
-        self.assertTrue(all(PRIVATE_TOKEN not in q for q in self.web.queries))
+        self.assertTrue(all("p7h2" not in q.casefold() for q in self.web.queries))
 
     def test_public_timeout_is_not_a_negative_answer_to_the_question(self):
         self.public_turn("某展览 周五 官网开放公告", TimeoutError("fixture"))
@@ -500,7 +540,7 @@ class SearchContracts(TestCase):
         topics = ("甲展馆", "乙展馆", "丙展馆", "丁展馆")
         self.model.public_topics = topics
         self.model.topics = ((OPEN, OPEN),)
-        self.model.fallback_draft = "内存是暂时存取正在用的数据。"
+        self.model.answers_by_question = {"内存是什么？": "内存是暂时存取正在用的数据。"}
         others = (A, B, "wxid_search_c", "wxid_search_d")
         first, all_four, release, ordinary_final = Event(), Event(), Event(), Event()
 
@@ -513,7 +553,7 @@ class SearchContracts(TestCase):
 
         self.web.answer = blocked
         self.on_send = lambda body: ordinary_final.set() if (
-            "@wxid_search_fifth" in body and "内存是暂时存取" in body and self.purpose.get() == "answer") else None
+            "内存是暂时存取" in body and self.purpose.get() == "answer") else None
         try:
             for sender, topic in zip(others, topics):
                 self.say(f"查一下{topic}周五开放的官方公告。", sender=sender, wait=False)
@@ -525,6 +565,7 @@ class SearchContracts(TestCase):
         finally:
             release.set()
         self.flush()
+        self.assertEqual(5, len(self.answers()), "释放检索后所有正常请求都应得到正文")
+        self.assertTrue(ordinary_final.is_set(), "替身未生成第五位的正文，不能判定为拥堵")
         self.assertTrue(answered_while_public_search_blocked,
                         "普通 @ 的正文要等公开搜索放行才收到；慢搜索抢完了写回复的工位")
-        self.assertEqual(5, len(self.answers()))

@@ -25,6 +25,7 @@ class ImageChoiceContractTests(unittest.TestCase):
         self.choice = "yes"
         self.relation = None
         self.scores = None
+        self.fail_ordinary_routing = False
         self.candidate = VOICE
         self.valid_candidate = True
         self.mixed_excerpt = ""
@@ -55,6 +56,8 @@ class ImageChoiceContractTests(unittest.TestCase):
         return self.old_check(state, questions, **options)
 
     def judge(self, state, questions, **opts):
+        if self.fail_ordinary_routing and any(key.startswith("g") for key in questions):
+            raise RuntimeError("group delegation service timed out")
         result = self.old_choices(state, questions, **opts)
         for key, (_, options) in questions.items():
             if key == "任务范围" and "plan" in options:
@@ -200,6 +203,33 @@ class ImageChoiceContractTests(unittest.TestCase):
         self.send("你们讨论的那张，长相自己想就行啊")
         self.assertEqual(tickets, len(self.replay.tickets))
         self.assertEqual([], self.replay.harness.draws)
+
+    def test_parallel_human_question_does_not_erase_a_clear_return_to_the_image(self):
+        requester = self.replay.harness.author
+        self.f.members.remember_wechat_name(requester, "小许", room=waiting.ROOM)
+        self.ask()
+        rival = self.replay.msg("@小许，昨天你说的那家店在哪儿？", sender="wxid_wrong_thread")
+        self.replay.submit(replace(rival, data={**rival.data, "at_members": [requester]}))
+        self.choice = "no"
+        self.send("在观前街")
+        self.assertEqual([], self.replay.harness.draws)
+        self.choice = "yes"
+        self.send("先接着说菜润蜂那张生鱼片，别等照片了，长相按你刚才说的自己想")
+        self.assert_one_original_image()
+        self.assertTrue(any(frame.get("并行对话") for frame in self.replay.harness.frames))
+
+    def test_unrelated_group_delegation_failure_cannot_preempt_the_verified_image_answer(self):
+        self.f.members.remember_wechat_name("wxid_oldwang", "老王", room=waiting.ROOM)
+        self.ask()
+        self.send("听说有一家新店", sender="wxid_oldwang")
+        self.send("老王提过这家，你等下问他喔", sender="wxid_other")
+        self.fail_ordinary_routing = True
+        self.choice = "no"
+        self.send("这家开到几点来着")
+        self.assertEqual([], self.replay.harness.draws)
+        self.choice = "yes"
+        self.send("不用找菜润蜂的照片了，就让你定长相")
+        self.assert_one_original_image()
 
     def test_same_lines_in_different_chat_or_old_quoter_do_not_own_the_task(self):
         ask = self.ask()

@@ -94,13 +94,18 @@ def read(scene,judge):
         row=scene.rows.get(ref,{})
         note=("本轮承接的本群原话（语境，不是新命令）："+row['text'][:188]) if row else ''
         return Plan(mode,ref,note,why,scene.generation,prior,tuple(materials),ask,contract,quoted_image,image_choice_audit)
-    if not exp and scene.competing_address and not (qid and scene.rows[qid].get('bot_generated')):return ret('silent',why='other conversation')
+    competing = not exp and scene.competing_address and not (qid and scene.rows[qid].get("bot_generated"))
     state=dict(scene.state)
     quote_targets={str(i):str(r.get('speaker_name') or '?')+'：'+r['text'][:100] for i,r in scene.rows.items()}
     pending = state.get("当前等待用户回答的生图任务")
     tied = bool(pending and pending["与当前发言的关联"] == "同一发起人明确引用此追问")
     picture_answer = bool(pending and scene.quoted_image is not None)
     offered = pending.get("可选操作") if pending and not picture_answer else None
+    if competing:
+        if not offered:
+            return ret("silent", why="other conversation")
+        state["并行对话"] = ("也有真人在问发起人。按当前原话判断答的是哪一个。"
+                         "只有明确在回答生图追问才执行；没引用不等于回答真人。")
     choices = NEXT
     if pending:
         actions = (("image_picture", "image_words") if pending["约束"] == "等选图或文字" else
@@ -134,9 +139,12 @@ def read(scene,judge):
                             handoffs[str(i)]='原发起人明确交给当前人向机器人补充此项：'+r['text'][:120]
         if handoffs:
             qs['handoff']=('有无一条发起人的原话能直接证明当前这句是机器人应当收下的资料？只有明确约定的文字材料或受托接话可以，不凭群友自说自话。',{**handoffs,'none':'未委托此人、当前在回答某位真人、已经取消，或当前不是之前约定的后续材料。'})
-    try:agreement=None if tied else previous_agreement(scene,judge)
+    other_authority_failed = False
+    try:agreement=None if tied or competing else previous_agreement(scene,judge)
     except (ValueError,KeyError,IndexError,TypeError,AttributeError,OSError,RuntimeError):
-        return ret('paused' if exp else 'silent',why='authority unavailable')
+        if not offered:
+            return ret('paused' if exp else 'silent',why='authority unavailable')
+        agreement, other_authority_failed = None, True
     if agreement and agreement[0]=='words' and agreement[3]:
         qs['amend']=('之前已经交给机器人一段待处理原文。当前人现在是在修订文字作品的表达方式，还是另开现实中的操作？',{
             'yes':'延续先前文字编辑任务，要求改写已有文本。','no':'已经取消、另起独立任务或在回答其他人。'})
@@ -151,11 +159,15 @@ def read(scene,judge):
         rid,rp,rm=top(v,'ref') if 'ref' in qs else ('none',0,0)
         ref=qid or (int(rid) if rid.isdigit() and rp>=.5 and rm>=.11 else 0)
         if offered:
-            answer, decision = image_choice.outcome(v, offered, directed=tied or exp)
+            answer, decision = image_choice.outcome(v, offered, directed=tied or exp, competing=competing)
             if answer == "uncertain":
                 return ret("silent", ref=ref, why="image answer uncertain", image_choice_audit=decision)
             if answer != "other":
                 return ret("image_input", ref=ref, why=answer, image_choice_audit=decision)
+            if competing:
+                return ret("silent", why="other conversation", image_choice_audit=decision)
+            if other_authority_failed:
+                return ret("paused" if exp else "silent", why="authority unavailable", image_choice_audit=decision)
             if "画图追问的完整本轮原话" in state:
                 return ret("legacy", why="long text outside image choice", image_choice_audit=decision)
         if pending and mode in IMAGE_NEXT:

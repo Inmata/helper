@@ -44,19 +44,19 @@ def questions_for(offered):
     }
 
 
-def outcome(scores, offered, *, directed):
+def outcome(scores, offered, *, directed, competing=False):
     answer, probability = max(scores["image_answer"].items(), key=lambda item: item[1])
     gap = probability - max(value for key, value in scores["image_answer"].items() if key != answer)
     attached = scores["image_answer_relation"]["answering"]
     audit = (answer, round(probability, 3), round(gap, 3))
     if attached <= .28 or (answer == "other" and probability >= .72):
         return "other", audit
-    threshold, margin = (.65, .15) if directed else (.72, .20)
+    threshold, margin = (.65, .15) if directed else (.80, .22) if competing else (.72, .20)
     if attached >= threshold and probability >= threshold and gap >= margin:
         if answer in offered:
             return ("portrait_fiction" if answer == "invent_appearance" else answer), audit
         if answer in ("status", "cancel", "unclear"):
             return ("clarify_choice" if answer == "unclear" else answer), audit
-    if attached >= .80 or (directed and attached >= .60):
+    if attached >= (.90 if competing else .80) or (directed and attached >= .60):
         return "clarify_choice", audit
     return "uncertain", audit

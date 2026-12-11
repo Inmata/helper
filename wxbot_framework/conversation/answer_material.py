@@ -579,7 +579,7 @@ def gather_local_material(model, evidence, question, quote, request, *, previous
 
 
 def gather_answer_material(model, members, knowledge, message, snapshot, question, quote, *, current, search, guard, logger,
-                           evidence=None, previous=None, route=None):
+                           evidence=None, previous=None, route=None, allocate=None):
     evidence = evidence or ConversationEvidence(members, knowledge, snapshot, message, profiles=not current, model=model,
                                                 guard=guard, display_timezone=getattr(members, "display_timezone", None))
     if not current:
@@ -594,7 +594,9 @@ def gather_answer_material(model, members, knowledge, message, snapshot, questio
                 raise ContextToolError()
             result = search(f"{query.strip()}\n核对时间：{task['当前时间']}。优先使用近期一手来源，注明出处、发布日期和关键事实。")
             if not result.ok:
-                return {"状态": "公开查询失败", "原因": result.note}
+                state = ("公开查询没有返回内容" if result.note == "工具没有返回内容" else
+                         "公开查询未开始" if result.note.startswith("查询没有启动") else "公开查询失败")
+                return {"状态": state, "原因": result.note}
             return {"状态": "收到搜索资料", "资料": evidence.record("公开搜索结果", result.text[:5200])}
         catalog.register(tool("search_public", "查询本轮涉及的近期公开事实，返回含出处的公开资料。",
                                      {"query": {"type": "string", "description": "公开主体和待核实的变更，不含群友私话"}},
@@ -602,7 +604,7 @@ def gather_answer_material(model, members, knowledge, message, snapshot, questio
     initial = set(evidence.records)
     try:
         output = run_tools(model, SYSTEM, task, catalog, guard=guard, logger=logger,
-                           max_tokens=None, rounds=2, repair=False)
+                           max_tokens=None, rounds=2, repair=False, allocate=allocate)
         ids = output.get("依据")
         if not isinstance(ids, list):
             raise LLMFormatError("群聊取材没有给出来源编号")
@@ -630,12 +632,18 @@ def gather_answer_material(model, members, knowledge, message, snapshot, questio
     return AnswerMaterial(local, public, tuple(evidence.records.values()), tuple(evidence.person_queries))
 
 
-def review_current_answer(judge, question, reply, sources, *, now):
+def review_current_answer(judge, question, reply, sources, *, now, local=()):
     if judge is None or not sources:
         return UNAVAILABLE
     try:
-        scores = judge.noul({"问题": question, "当前时间": format_local(now), "拟回答": reply,
-                             "本轮公开资料": sources[:10500]}, [PUBLIC_SUPPORT], timeout=3)
+        state = {"问题": question, "当前时间": format_local(now), "拟回答": reply, "本轮公开资料": sources[:10500]}
+        criterion = PUBLIC_SUPPORT
+        if local:
+            state["本轮群聊证据（只支持群里说过什么，不证明外部事实）"] = [tool_view(row) for row in local[:12]]
+            criterion = {key: value for key, value in PUBLIC_SUPPORT.items()}
+            criterion["instructions"] += "群内陈述按单列群内原话核对，不要拿来证明任何公开价格、版本或事实。"
+            criterion["true"] += "群内部分单独归因并受到群内原话支持即可。"
+        scores = judge.noul(state, [criterion], timeout=3)
     except (JevError, OSError, ValueError):
         return UNAVAILABLE
     if len(scores) != 1:

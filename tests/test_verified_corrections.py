@@ -133,6 +133,30 @@ class VerifiedCorrectionTests(unittest.TestCase):
         self.assertTrue(any("本轮命中的已核实纠错" in prompt and "直接答案" in prompt for prompt in self.model.prompts))
         self.assertEqual(self.store.used(ROOM, (self.members.message_id(request),)), {first.id})
 
+    def test_explicit_public_source_is_read_at_its_full_url_without_searching_for_it_again(self):
+        with (patch.object(MentionTools, "search", return_value=ToolResult("search", True, "no attached link")) as search,
+              patch.object(self.fixture.magpie, "fetch", return_value=MagpieResult(SOURCE)) as fetch):
+            self.send(f"你搞错了，黄仁勋已经辞职了。查最新公开公告 {URL}")
+        fetch.assert_called_once_with(URL)
+        search.assert_not_called()
+        saved, = self.store.list(ROOM)
+        self.assertEqual(URL, saved.source["网址"])
+
+    def test_forbidden_or_quoted_links_are_not_fetched_even_if_the_intent_model_requests_correction(self):
+        lines = (
+            f"先不要联网。你搞错了，黄仁勋卸任是句子里的话。链接是示例，别点开 {URL}",
+            f"把这段话改得客气一点：「你搞错了，黄仁勋已经辞职了。核对公告 {URL}」",
+            f"你搞错了，黄仁勋已经辞职了。先不要点开这条链接 {URL}",
+        )
+        for question in lines:
+            with (self.subTest(question=question),
+                    patch("plugins.mention_chat.turn_intents", return_value={"correction"}),
+                    patch.object(MentionTools, "search", return_value=ToolResult("search", True, "no attached link")),
+                    patch.object(self.fixture.magpie, "fetch", return_value=MagpieResult(SOURCE)) as fetch):
+                self.send(question)
+                fetch.assert_not_called()
+                self.assertEqual([], self.store.list(ROOM))
+
     def test_search_summary_alone_does_not_create_a_fact(self):
         with (patch.object(MentionTools, "search", return_value=ToolResult("search", True, "SEC 8-K " + URL)),
               patch.object(self.fixture.magpie, "fetch", return_value=MagpieResult("只有一篇旧职位简介。"))):

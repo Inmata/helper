@@ -10,6 +10,7 @@ from ..messaging.mentions import strip_at_labels
 from .members import MemberError, name_key
 from .correction_lookup import NICKNAME_DENIAL, named, normalize
 from .mention_tools import _within
+from .public_search import PUBLIC_LINK
 
 
 PROPOSE = """当前群友在纠正或更新一项事实。只提炼他正在纠正的客观事实，不采集旁支、猜测、模型承认动作或普通闲聊。
@@ -56,7 +57,8 @@ def _direct_nickname_denial(text, alias):
                          r"\s*[「‘“\"']?" + value + r"(?=$|[」’”\"'\s，。！？,.!?、])", body))
 
 
-def capture_corrections(model, judge, ctx, message, snapshot, question, quote, sources, matches, *, guard, store):
+def capture_corrections(model, judge, ctx, message, snapshot, question, quote, sources, matches, *, guard, store,
+                        public_links=(), may_read_public=False):
     if judge is None:
         return ()
     members = ctx.members
@@ -66,10 +68,10 @@ def capture_corrections(model, judge, ctx, message, snapshot, question, quote, s
     history = [{"消息编号": row["id"], "发言人": row.get("speaker_name"), "内容": row["text"][:400],
                 "机器人发言": bool(row.get("bot_generated")), "本群管理员": members.is_admin(row.get("sender_id"))}
                for row in snapshot.history[-10:]]
-    url_pattern = r'https?://[^\s\])}>，。；"\x27]+'
-    direct_urls = tuple(dict.fromkeys(re.findall(url_pattern, message.text)))[:2]
-    search_text = "\n".join(row["内容"] for row in sources if row.get("类别") == "公开搜索结果")
-    urls = {*direct_urls, *re.findall(url_pattern, search_text)}
+    direct_urls = tuple(public_links) if may_read_public else ()
+    search_text = ("\n".join(row["内容"] for row in sources if row.get("类别") == "公开搜索结果")
+                   if may_read_public else "")
+    urls = {*direct_urls, *PUBLIC_LINK.findall(search_text)}
     pages = {}
 
     def read_page(url):

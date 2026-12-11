@@ -859,7 +859,7 @@ class MentionChatToolTests(unittest.TestCase):
         plugin, ctx = self.build("IG 对手是 Gen.G。", jev=jev)
         now = datetime.now(timezone.utc)
         base = {"received_at": now - timedelta(seconds=20), "speaker_name": "群友"}
-        history = ({**base, "text": "ig打谁", "sender_id": OTHER, "bot_generated": 0},
+        history = ({**base, "text": "ig打谁", "sender_id": SENDER, "bot_generated": 0},
                    {**base, "text": "你问的是哪个比赛啊", "sender_id": ROBOT, "bot_generated": 1},
                    {**base, "text": "老头杯还是德杯？", "sender_id": ROBOT, "bot_generated": 1},
                    {**base, "text": "[笑哭]", "sender_id": OTHER, "bot_generated": 0})
@@ -1186,10 +1186,10 @@ class MentionChatToolTests(unittest.TestCase):
         plugin, ctx = self.build(["他现编个假百科，压根没这游戏。", "这次只搜到不相关的新闻，你说的是哪个发行商？"],
                                  magpie=FakeMagpie(search="搜索引擎接口新闻"))
         stamp = datetime.now(timezone.utc).isoformat()
-        history = ({"text": "《星海旅人0》由示例公司发行。", "received_at": stamp},
-                   {"text": "我之前查过，根本没有。", "received_at": stamp, "bot_generated": True})
+        own_question = {"text": "《星海旅人0》这游戏是哪家出的？", "received_at": stamp, "sender_id": SENDER}
+        history = (own_question, {"text": "我之前查过，根本没有。", "received_at": stamp, "bot_generated": True})
         ctx.members.conversation_snapshot = lambda message: ConversationSnapshot(
-            ROOM, "2026-11-10", 0, "小明", (), message.text, history=history)
+            ROOM, "2026-11-10", 0, "小明", (own_question,), message.text, history=history)
 
         plugin.on_message(mention("那你联网查询重新讲讲", received_at=time.monotonic()), ctx)
 

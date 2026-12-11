@@ -121,7 +121,7 @@ class ImageWaitingTests(unittest.TestCase):
         self.submit(self.msg(CONTINUATION, quoted=True))
         self.assertEqual(1, len(self.f.backend.images))
 
-    def delayed(self, *, revoke=None, confirm=True, other_number=NUMBER):
+    def delayed(self, *, revoke=None, confirm=True, other_number=NUMBER, replace_task=False):
         self.ask(ack=False)
         self.harness.route = "image_delegate"
         msg = self.msg(CONTINUATION, quoted=True)
@@ -139,12 +139,12 @@ class ImageWaitingTests(unittest.TestCase):
             process.start()
             try:
                 self.assertTrue(entered.wait(3))
-                if revoke == "reply":
-                    self.f.members.turns.invalidate_dialogues(ROOM, revoked_number=msg.data["native_message_id"])
-                elif revoke == "question":
-                    self.f.members.turns.invalidate_dialogues(ROOM, revoked_number=NUMBER)
-                elif revoke == "unrelated":
-                    self.f.members.turns.invalidate_dialogues(ROOM, revoked_number=OLD_NUMBER)
+                if revoke:
+                    target = {"reply": msg.data["native_message_id"], "question": NUMBER, "unrelated": OLD_NUMBER}[revoke]
+                    self.harness.ingress.submit(replace(self.msg(f"<revokemsg><newmsgid>{target}</newmsgid></revokemsg>"),
+                                                        type=10002))
+                if replace_task:
+                    self.harness.ingress.submit(self.msg("/生图 蓝色纸风筝"))
                 if confirm:
                     self.ack(other_number)
                 self.assertEqual(confirm, bool(waiter._server_id))
@@ -160,6 +160,11 @@ class ImageWaitingTests(unittest.TestCase):
     def test_late_confirmation_does_not_revive_a_withdrawn_message(self):
         self.delayed(revoke="reply")
         self.assertEqual([], self.f.backend.images)
+
+    def test_late_number_cannot_replace_a_newer_task(self):
+        self.delayed(replace_task=True)
+        self.assertEqual(1, len(self.f.backend.images))
+        self.assertIn("蓝色纸风筝", self.harness.draws[0][0])
 
     def test_withdrawn_question_cannot_be_recovered_by_late_number(self):
         self.delayed(revoke="question")
@@ -204,4 +209,61 @@ class ImageWaitingTests(unittest.TestCase):
         self.harness.route = "image_delegate"
         self.submit(self.msg("内容你随便定", quoted=True))
         self.assertEqual([], self.f.backend.images)
+
+    def format_question(self, *, number=NUMBER):
+        self.harness.spoken = "小狐狸第一次出门冒险，要图还是文字？"
+        original = self.msg("@a姐\u2005生成小狐狸第一次出门冒险")
+        self.f.members.record(original)
+        self.f.plugin.image_reply.request(original, self.f.ctx, "小狐狸第一次出门冒险", mode="clarify")
+        self.assertTrue(any(self.harness.spoken in item[2] for item in self.tickets))
+        self.ack(number)
+        self.preparations = 1
+
+    def test_picture_selection_resumes_the_original_story(self):
+        self.format_question()
+        self.harness.route = "image_picture"
+        self.submit(self.msg("就来一张插画", quoted=True))
+        self.assertEqual(1, len(self.f.backend.images))
+        self.assertIn("小狐狸第一次出门冒险", self.harness.draws[0][0])
+
+    def test_text_selection_does_not_generate_a_picture(self):
+        self.format_question()
+        self.harness.route = "image_words"
+        self.submit(self.msg("还是用几句话讲吧", quoted=True))
+        self.assertEqual([], self.f.backend.images)
+        self.assertTrue(any("这是关于新问题的文字回答" in item[2] for item in self.tickets))
+
+    def test_no_number_is_not_authority_on_the_legacy_path(self):
+        self.ask(ack=False)
+        self.f.plugin.contextual_routing = False
+        self.harness.route = "legacy"
+        msg = self.msg(CONTINUATION, quoted=True)
+        quote = {**msg.data["quote"], "svrid": ""}
+        self.submit(replace(msg, data={**msg.data, "quote": quote}))
+        self.assertEqual([], self.f.backend.images)
+
+
+    def test_quotation_number_selects_between_two_different_waiting_questions(self):
+        self.ask()
+        self.format_question(number=OLD_NUMBER)
+        self.harness.route = "image_words"
+        self.submit(self.msg("文字就好", quoted=True, number=OLD_NUMBER))
+        self.assertEqual([], self.f.backend.images)
+        self.assertTrue(any("这是关于新问题的文字回答" in item[2] for item in self.tickets))
+        self.harness.spoken = QUESTION
+        self.harness.route = "image_delegate"
+        self.submit(self.msg(CONTINUATION, quoted=True, number=NUMBER))
+        self.assertEqual(1, len(self.f.backend.images))
+        self.assertIn("test", self.harness.draws[0][0])
+
+    def test_other_direct_text_question_is_not_interpreted_as_a_drawing_answer(self):
+        self.ask()
+        self.harness.route = "text"
+        direct = self.msg("@a姐\u2005苏州博物馆在哪？")
+        self.submit(direct)
+        self.assertEqual([], self.f.backend.images)
+        self.assertTrue(any("这是关于新问题的文字回答" in item[2] for item in self.tickets))
+        self.harness.route = "image_delegate"
+        self.submit(self.msg(CONTINUATION, quoted=True))
+        self.assertEqual(1, len(self.f.backend.images))
 

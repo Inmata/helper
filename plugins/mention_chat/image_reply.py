@@ -70,11 +70,11 @@ class ImageQuestion:
         self.native_number = native_key(number)
         self._number_ready.set()
 
-    def confirms_quote(self, number, text):
+    def confirms_quote(self, number, *, until=None):
         if number and not self.native_number and isinstance(self.receipt, PendingText):
-            # Text is only an inexpensive filter on waiting, never proof of identity.
-            if strip_at_labels(text).strip() == self.wording.strip():
-                self._number_ready.wait(QUOTE_CONFIRMATION_WAIT)
+            # Quote display text may be re-rendered by WeChat; it proves nothing about identity.
+            wait = QUOTE_CONFIRMATION_WAIT if until is None else max(0, until - time.monotonic())
+            self._number_ready.wait(wait)
         return bool(number and number == self.native_number)
 
     @property
@@ -340,28 +340,39 @@ class ImageReply:
 
     def waiting_input(self, message, ctx, *, directed):
         owner = turn_key(message)
+        if self.stopped.is_set():
+            return None
         with self._lock:
             job = self._jobs.get(owner)
             fmt = self._format_questions.get(owner)
-            question = job.question if job and job.stage == "needs_input" else None
-            if not question:
-                job = None
-                question = fmt[-1] if fmt else None
-        if not question or self.stopped.is_set():
+            candidates = []
+            if job and job.stage == "needs_input" and job.question:
+                candidates.append((job.question, job.clarification_until, job, None))
+            if fmt:
+                candidates.append((fmt[-1], fmt[-1].sent_at + TASK_SECONDS, None, fmt))
+        now = time.monotonic()
+        candidates = [item for item in candidates if item[0].sent_at <= message.received_at <= item[1] and now < item[1]]
+        if not candidates:
             return None
-        cutoff = job.clarification_until if job else question.sent_at + TASK_SECONDS
-        if not question.sent_at <= message.received_at <= cutoff or time.monotonic() >= cutoff:
-            return None
+        candidates.sort(key=lambda item: item[0].sent_at, reverse=True)
+        question, _, job, fmt = candidates[0]
         quote = message.data.get("quote") or {}
         if quote:
             if str(quote.get("ref_type")) != "1" or ctx.members.account not in (quote.get("chatusr"), quote.get("fromusr")):
                 return None
             number = native_key(quote.get("svrid"))
-            relation = "quoted" if question.confirms_quote(number, quote.get("text") or "") else "unbound"
+            deadline = time.monotonic() + QUOTE_CONFIRMATION_WAIT
+            matched = next((item for item in candidates if number and item[0].native_number == number), None)
+            if not matched:
+                matched = next((item for item in candidates if item[0].confirms_quote(number, until=deadline)), None)
+            if matched:
+                question, _, job, fmt = matched
+            relation = "quoted" if matched else "unbound"
         elif not directed and addressed_elsewhere(message):
             return None
         else:
-            relation = "unquoted" if question.native_number or question.confirmed_text else "unbound"
+            relation = ("unquoted" if len(candidates) == 1 and (question.native_number or question.confirmed_text)
+                        else "unbound")
         if job:
             kind = ("缺必需参考图" if job.missing_reference or job.required_references > len(job.references)
                     else "等可选人物资料" if job.portrait_question else "等选画面主体" if job.subject_question
@@ -443,7 +454,7 @@ class ImageReply:
         asked_text = question.confirmed_text
         quote = message.data.get("quote") or {}
         if quote and (ctx.members.account not in (quote.get("fromusr"), quote.get("chatusr"))
-                      or not question.confirms_quote(native_key(quote.get("svrid")), quote.get("text") or "")):
+                      or not question.confirms_quote(native_key(quote.get("svrid")))):
             return None
         if not source and (message.data.get("at_members") or message.text.lstrip().startswith("@")):
             return None
@@ -521,11 +532,10 @@ class ImageReply:
         if job.stage == "needs_input":
             if not job.question_text or time.monotonic() >= job.clarification_until:
                 return False
-            if job.subject_question and is_control(message.text):
-                return False  # A fresh command does not answer which subject the old requester meant.
             author_is_bot = ctx.members.account in (quote.get("fromusr"), quote.get("chatusr"))
-            quoted_question = author_is_bot and job.question.confirms_quote(
-                native_key(quote.get("svrid")), quote.get("text") or "")
+            quoted_question = author_is_bot and job.question.confirms_quote(native_key(quote.get("svrid")))
+            if is_control(message.text) and (job.subject_question or not quoted_question):
+                return False  # An unquoted /生图 command starts a separate request, not a guessed answer.
             picture = quote.get("ref_type") == "3"
             missing_picture = (job.portrait_question or job.material_question
                                or len(job.references) < max(1, job.required_references))

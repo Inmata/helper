@@ -143,7 +143,7 @@ def read(scene,judge):
         if pending and mode in IMAGE_NEXT:
             if (not tied and (scene.competing_address or (not exp and mode not in
                     ("image_provide", "image_delegate", "image_revise_sources", "image_portrait_fiction",
-                     "image_picture", "image_words")))):
+                     "image_picture", "image_words", "image_status")))):
                 return ret('silent',why='image followup not directed')
             if p<(.65 if tied else .80) or gap<(.15 if tied else .25):
                 return ret('clarify' if tied or exp else 'silent',ref=ref,why='image followup uncertain',
@@ -156,9 +156,9 @@ def read(scene,judge):
                     return ret('clarify',ref=ref,why='independent image missing source',
                                ask='新图尚未给出必要素材，不能沿用旧任务的图')
             return ret('image_input', ref=ref, why=mode.removeprefix('image_'))
-        if tied and mode in ("create","edit","legacy","ask_spec","ask_region","ask_asset"):
+        if pending and mode in ("create","edit","ask_spec","ask_region","ask_asset"):
             # Generic creation is not authorization for another task, and not an answer contract.
-            return ret('clarify',ref=ref,why='bound image context not resolved',
+            return ret('clarify' if tied or exp else 'silent',ref=ref,why='bound image context not resolved',
                        ask='确认对方是否要按刚才的任务继续、让你决定，还是要另外处理')
         mats=[]
         for i,t in parts.items():

@@ -713,6 +713,11 @@ class Plugin:
                 def interpret():
                     return decide_frame(scene,self._context_judge(ctx))
                 frame_plan=self.frame_cache.read(key,interpret)
+                if (image_input and image_input.relation == "unbound" and message.data.get("quote")
+                        and frame_plan.mode in ("create", "edit")):
+                    # This quote could be a stale or unconfirmed clarification. It doesn't start a new task.
+                    frame_plan = replace(frame_plan, mode="clarify", reason="unbound image quote",
+                                         question="没有证据表明引用的是当前生图追问；确认要继续原任务还是单独发起")
                 if image_input and frame_plan.mode != "image_input":
                     ctx.logger.info("生图追问未续接：消息=%s 分流=%s 原因=%s",
                                     snapshot.anchor_id, frame_plan.mode, frame_plan.reason)
@@ -754,8 +759,7 @@ class Plugin:
                         if result in ("new", "replace"):
                             independent = replace(message, data={**message.data, "quote": {}})
                             queued = self.image_reply.request(independent, ctx, clean_query, mode="create", cold=self.cold,
-                                                              recovery_epoch=image_input.question.epoch,
-                                                              recovery_refs=(image_input.question.native_number,))
+                                                              recovery_epoch=image_input.question.epoch)
                             ctx.logger.info("生图独立任务处理：消息=%s 是否入队=%s", snapshot.anchor_id, bool(queued))
                             return
                         if selected:

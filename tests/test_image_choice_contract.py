@@ -1,0 +1,170 @@
+"""Image follow-up contract: replay received turns and observe drawing, text, and original assets."""
+from dataclasses import replace
+import json
+import unittest
+
+import test_image_waiting as waiting
+
+
+PERSON = "菜润蜂"
+REQUEST = "菜润蜂爱吃生鱼片"
+VOICE = "菜润蜂的照片没找着。给张照片我照着画，或者脸交给我，还是照原来的内容画。"
+ALT_VOICE = "菜润蜂没照片，你也可以把长相留给我想，原题不改。"
+
+
+class ImageChoiceContractTests(unittest.TestCase):
+    def setUp(self):
+        replay = self.replay = waiting.ImageWaitingTests()
+        replay.setUp()
+        self.addCleanup(replay.doCleanups)
+        self.f = replay.f
+        self.f.knowledge.entity(waiting.ROOM, PERSON, pinned=True)
+        self.f.knowledge.entity(waiting.ROOM, "小栗", pinned=True)
+        replay.harness.portrait_roles.update({PERSON: "portrait", "小栗": "portrait"})
+        replay.plan.side_effect = self.prepare
+        self.choice = "yes"
+        self.candidate = VOICE
+        self.valid_candidate = True
+        self.mixed_excerpt = ""
+        self.mixed_start = self.mixed_end = None
+        self.old_scores = {"image_delegate": .68, "image_portrait_fiction": .30, "silent": .02}
+        self.old_choices = self.f.ctx._jev.choices
+        self.f.ctx._jev.choices = self.judge
+        self.old_check = self.f.ctx._jev.noul
+        self.f.ctx._jev.noul = self.check
+        self.old_writer = self.f.ctx._llm.complete_text.side_effect
+        self.f.ctx._llm.complete_text.side_effect = self.writer
+
+    def prepare(self, system, text, **_):
+        task = json.loads(text)["任务"]
+        request = task["本次请求"]
+        return {"绘图指令": "\n".join([request, *task["已收到的补充"]]),
+                "档案照片": [name for name in (PERSON, "小栗") if name in request],
+                "群聊参考图数": 0}
+
+    def writer(self, system, text, **options):
+        if '"确认类型": "画图选择"' in text:
+            return self.candidate
+        return self.old_writer(system, text, **options)
+
+    def check(self, state, questions, **options):
+        if state.get("可选操作"):
+            return [float(self.valid_candidate)] * len(questions)
+        return self.old_check(state, questions, **options)
+
+    def judge(self, state, questions, **opts):
+        result = self.old_choices(state, questions, **opts)
+        for key, (_, options) in questions.items():
+            if key == "任务范围" and "plan" in options:
+                result[key] = {"direct": 0.0, "plan": 1.0}
+            if key == "next" and "image_portrait_fiction" in options:
+                result[key] = {code: self.old_scores.get(code, 0.0) for code in options}
+            if key == "image_answer":
+                pick = {"yes": "invent_appearance", "no": "other", "cancel": "cancel",
+                        "status": "status", "unsure": "unclear",
+                        "photo_later": "await_photo", "mixed": "mixed"}[self.choice]
+                result[key] = {code: float(code == pick) for code in options}
+            if key == "image_answer_line":
+                pick = self.mixed_excerpt
+                result[key] = {code: float(code == pick) for code in options}
+        return result
+
+    def ask(self, body=REQUEST, *, confirm=True):
+        ticket_count = len(self.replay.tickets)
+        self.replay.submit(self.replay.msg("@a姐\u2005/生图 " + body))
+        self.assertEqual([], self.replay.harness.draws)
+        new = self.replay.tickets[ticket_count:]
+        question = next((t for t in reversed(new) if PERSON in t[2] and ("照" in t[2] or "长相" in t[2])), None)
+        if confirm and question is not None:
+            self.replay.ack(ticket=question)
+        return question
+
+    def send(self, text, **kwargs):
+        message = self.replay.msg(text, **kwargs)
+        self.replay.submit(message)
+        return message
+
+    def assert_one_original_image(self):
+        self.assertEqual(1, len(self.replay.harness.draws))
+        prompt, refs = self.replay.harness.draws[0]
+        self.assertIn(REQUEST, prompt)
+        self.assertIn(PERSON + "使用自创长相", prompt)
+        self.assertEqual((), refs)
+
+    def test_actual_short_answer_after_offered_fiction_draws_original_once(self):
+        question = self.ask()
+        self.assertIsNotNone(question)
+        message = self.send("随便画")
+        self.replay.submit(replace(message, sequence=message.sequence + 1))
+        self.assert_one_original_image()
+
+    def test_natural_appearance_delegation_is_not_ordinary_creative_delegation(self):
+        self.old_scores = {"image_delegate": .90, "image_portrait_fiction": .09, "silent": .01}
+        self.ask()
+        self.send("不发照片了，你来定他长什么样吧")
+        self.assert_one_original_image()
+
+    def test_noisy_room_does_not_erase_a_confirmed_question(self):
+        self.old_scores = {"image_portrait_fiction": 1.0}
+        self.ask()
+        for i in range(9):
+            self.send("真人插话 " + str(i), sender="wxid_else")
+        self.send("长相交给你吧")
+        self.assert_one_original_image()
+
+    def test_mixed_reply_preserves_only_the_related_sentence(self):
+        self.old_scores = {"image_portrait_fiction": 1.0}
+        self.ask()
+        self.choice = "mixed"
+        self.mixed_excerpt = "长相你定，生鱼片要保留"
+        self.send(self.mixed_excerpt + "。对了老王，第二张配第一张的教程去哪找？")
+        self.assert_one_original_image()
+        self.assertNotIn("老王", self.replay.harness.draws[0][0])
+
+    def test_chat_to_someone_else_cannot_consent(self):
+        self.ask()
+        self.choice = "no"
+        self.send("老王你随便画")
+        self.send("随便画", sender="wxid_other")
+        self.assertEqual([], self.replay.harness.draws)
+        self.choice = "yes"
+        self.send("随便画吧，长相你决定")
+        self.assert_one_original_image()
+
+    def test_negation_and_scope_do_not_waive_a_real_face(self):
+        self.ask()
+        self.choice = "photo_later"
+        self.send("背景你随便画，脸得像，等我发照片")
+        self.assertEqual([], self.replay.harness.draws)
+        self.choice = "cancel"
+        self.send("不用画了，我刚说的是‘随便画’")
+        self.choice = "yes"
+        self.send("随便画")
+        self.assertEqual([], self.replay.harness.draws)
+
+    def test_waiver_applies_to_one_person_not_every_missing_portrait(self):
+        self.ask(REQUEST + "，和小栗一起")
+        self.send("先让你决定菜润蜂的脸，小栗还是画得像一点")
+        self.assertEqual([], self.replay.harness.draws)
+        self.assertTrue(any("小栗" in t[2] and "照片" in t[2] for t in self.replay.tickets))
+
+    def test_writer_must_preserve_the_offered_terms(self):
+        self.candidate = "我没这张照片，你只要补发一张我才能继续。"
+        self.valid_candidate = False
+        self.assertIsNone(self.ask())
+        self.send("随便画")
+        self.assertEqual([], self.replay.harness.draws)
+
+    def test_unconfirmed_question_does_not_bind_an_unquoted_reply(self):
+        self.assertIsNotNone(self.ask(confirm=False))
+        self.send("随便画")
+        self.assertEqual([], self.replay.harness.draws)
+
+    def test_unavailable_picture_transport_is_not_promised(self):
+        self.f.ctx.capabilities = set(self.f.ctx.capabilities) - {"group.image.receive"}
+        self.candidate = ALT_VOICE
+        question = self.ask()
+        self.assertIsNotNone(question)
+        self.assertNotIn("发一张照片", question[2])
+        self.send("长相你想一个吧")
+        self.assert_one_original_image()

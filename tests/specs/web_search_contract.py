@@ -1,0 +1,530 @@
+"""Test-first contract. Deliberately red on parts of ccdf0ab; run separately from release CI."""
+import json
+from itertools import count
+import re
+from threading import Event
+from types import SimpleNamespace
+from unittest import TestCase
+
+import test_image_generation as fixtures
+from wxbot_framework.app.ingress import MessageIngress
+from wxbot_framework.conversation.mention_tools import read_tool_options
+from wxbot_framework.conversation.reply_wait import ReplyWait
+from wxbot_framework.integrations.jev import JevError
+from wxbot_framework.integrations.magpie_tools import MagpieResult, MagpieToolsUnavailableError
+from wxbot_framework.messaging.message import IdentifiedSubmission
+from wxbot_framework.messaging.ordering import MessageWatermarks
+from wxbot_framework.sdk import Message
+
+ROOM = fixtures.ROOM
+BOT, A, B = "wxid_robot", "wxid_search_a", "wxid_search_b"
+NANO = "nanobanana3"
+DARIO = "达里奥顺产claude"
+PRIVATE_NICK = "本群代号-杉树91"
+PRIVATE_TOKEN = "仅群内记号-P7H2"
+LOCAL_PRICE = "DemoTool 7 本群旧报价399港元，标准版"
+PUBLIC_PRICE = "DemoTool 7 官网标准版429港元"
+OPEN = "官网公告确认本周五开放"
+HOLD = "官网预告将开放，尚未开放"
+UNSUPPORTED = "三项全部上线，已确定"
+
+
+class PublicTool:
+    max_result_chars = 7000
+
+    def __init__(self):
+        self.queries, self.images = [], []
+        self.answer = ""
+
+    def search(self, query, **_):
+        self.queries.append(query)
+        result = self.answer(query) if callable(self.answer) else self.answer
+        if isinstance(result, Exception):
+            raise result
+        return MagpieResult(result)
+
+    def analyze_image(self, *args, **_kwargs):
+        self.images.append(args)
+        return MagpieResult("图中私密抄录：" + PRIVATE_TOKEN)
+
+
+class Boundaries:
+    """Scripted model decisions; evidence and status must still cross the real application."""
+    def __init__(self):
+        self.public = False
+        self.public_topics = ()
+        self.local = False
+        self.try_web = []
+        self.try_local = []
+        self.public_review = "accept"
+        self.legacy_search_score = 0.01
+        self.use_vision = False
+        self.write_inputs = []
+        self.plan_inputs = []
+        self.reviews = []
+        self.rendered_states = []
+        self.bad_draft = ""
+        self.fallback_draft = "我还不能确定这个说法。"
+        self.topics = ()
+        self.unverified_items = ()
+        self.take_public_sources = True
+
+    def choices(self, state, questions, **_):
+        current = state.get("这轮要回答的问题", "")
+        wants_public = self.public or any(topic in current for topic in self.public_topics)
+        keys = {"next": "text", "source": "present", "scope": "fact" if self.local else "other",
+                "history": "topic" if self.local else "none", "available_source": "lookup",
+                "public": "yes" if wants_public else "no", "correction": "no", "continue_history": "yes",
+                "recipient": "open", "ref": "none", "authority": "no"}
+        result = {}
+        for key, (_, options) in questions.items():
+            value = keys.get(key, "other")
+            if value not in options:
+                value = next(iter(options))
+            result[key] = {name: float(name == value) for name in options}
+        return result
+
+    def noul(self, state, questions, **_):
+        count = len(questions)
+        if "本轮公开资料" in state:
+            self.reviews.append(state)
+            if self.public_review == "unavailable":
+                raise JevError("test: offline reviewer")
+            return [0.02 if self.public_review == "reject" else 0.99] * count
+        if "拟发送回复" in state:
+            return ([0.99, 0.01] if count == 2 else [0.99] * count)
+        if "拟发送的回答" in state:
+            return [0.01] * count
+        if "提问" in state:
+            return [(0.98 if self.use_vision else 0.01) if "图片" in q.get("instructions", "")
+                    else self.legacy_search_score for q in questions]
+        return [0.01] * count
+
+    def complete_json(self, system, payload, **_):
+        data = json.loads(payload)
+        self.plan_inputs.append(data)
+        if "当前日期" in data:
+            return {"需要群内资料": self.local, "来源": ["原话"] if self.local else [], "人物": []}
+        if "取材记录" not in data:
+            return {}
+        trace = data["取材记录"]
+        if not trace:
+            actions = []
+            catalog = {x["name"] for x in data["可用工具"]}
+            if "search_public" in catalog:
+                question = data["任务"].get("当前问题", "")
+                queries = [topic + "周五官方公告" for topic in self.public_topics if topic in question] or self.try_web
+                actions.extend({"名称": "search_public", "参数": {"query": q}} for q in queries)
+            if "search_messages" in catalog and self.try_local:
+                actions.append({"名称":"search_messages", "参数":{"keywords":self.try_local, "speaker":"member"}})
+            return {"工具调用": actions} if actions else {"依据": []}
+        identifiers = []
+        for batch in trace:
+            for item in batch:
+                result = item.get("结果", {})
+                if not isinstance(result, dict):
+                    continue
+                if self.take_public_sources and isinstance(result.get("资料"), dict):
+                    identifiers.append(result["资料"]["来源编号"])
+                identifiers.extend(row["来源编号"] for row in result.get("消息", []) if "来源编号" in row)
+        return {"依据": list(dict.fromkeys(identifiers))}
+
+    def complete_text(self, system, payload, **_):
+        self.write_inputs.append(payload)
+        try:
+            info, _offset = json.JSONDecoder().raw_decode(payload)
+        except ValueError:
+            info = {}
+        state = info.get("实际状态") or info.get("程序已确认的事实")
+        from_sources = []
+        if state:
+            self.rendered_states.append(state)
+            # Only return the facts the application provides, never a test oracle.
+            from_sources.append("；".join(str(value) for value in state.values())[:119])
+        elif self.bad_draft:
+            return self.bad_draft
+        cited = "【本轮已找到的群聊资料】\n"
+        rows = json.loads(payload.split(cited, 1)[1].splitlines()[0]) if cited in payload else []
+        for record, reply in self.topics:
+            if record in payload:
+                proof = next((row["来源编号"] for row in rows if record in row["内容"]), "")
+                from_sources.append(f"{reply}<依据>{proof}</依据>" if proof else reply)
+        # The fake writer can relay per-item uncertainty only if it was told the item and a non-success outcome.
+        failure = r"(?:未核实|没核实|没有返回|未返回|查不到|无可用|失败|超时|结果为空)"
+        for subject in self.unverified_items:
+            name = re.escape(subject)
+            if re.search(rf"{name}[^。；\n]{{0,80}}{failure}|{failure}[^。；\n]{{0,80}}{name}", payload):
+                from_sources.append(subject + "未核实")
+        return "；".join(from_sources) if from_sources else self.fallback_draft
+
+
+class SearchContracts(TestCase):
+    def setUp(self):
+        f = self.f = fixtures.ImageGenerationTests()
+        f.setUp()
+        self.addCleanup(f.tearDown)
+        f.plugin.aliases = ("a姐",)
+        f.plugin.tools = read_tool_options({})
+        f.plugin.contextual_routing = True
+        f.plugin._wait = ReplyWait(f.plugin._status)
+        self.addCleanup(f.plugin._wait.close)
+        self.model, self.web = Boundaries(), PublicTool()
+        f.ctx._jev = f.ctx._llm = self.model
+        f.ctx._magpie = self.web
+        f.service.outbound = f.members.outbound
+        self.seq, self.sent, self.echoed = 100, [], set()
+        self.send_numbers = count(7832300000000000000)
+        self.on_send = lambda _text: None
+        self.f.backend.send_text = self.deliver
+        from wxbot_framework.integrations.reply_measure import DELIVERY_PURPOSE
+        self.purpose = DELIVERY_PURPOSE
+        capture = MessageWatermarks()
+        self.ingress = MessageIngress(SimpleNamespace(config={}, members=f.members, plugins=SimpleNamespace(
+            capture=capture.capture, dispatch=lambda m: f.plugin.on_message(m, f.ctx),
+            is_active=lambda _: False)))
+
+    def deliver(self, room, text):
+        number = str(next(self.send_numbers))
+        self.sent.append((number, room, text, self.purpose.get()))
+        self.on_send(text)
+        return IdentifiedSubmission("text", number)
+
+    def say(self, line, *, sender=A, at=True, data=None, wait=True):
+        self.seq += 1
+        native = str(7803400000000000000 + self.seq)
+        details = {"native_message_id": native, "at_members": [BOT] if at else [], **(data or {})}
+        message = Message(("@a姐\u2005" if at else "") + line, ROOM, sender_id=sender,
+                          session_id=self.f.backend.session_id, is_group=True, sequence=self.seq, data=details)
+        self.ingress.submit(message)
+        if wait:
+            self.flush()
+        return message
+
+    def flush(self):
+        self.f.wait_done()
+        for number, room, body, _ in self.sent:
+            if number in self.echoed:
+                continue
+            self.seq += 1
+            echo = Message(body, room, sender_id=BOT, is_self=True, is_group=True, sequence=self.seq,
+                           session_id=self.f.backend.session_id,
+                           data={"native_message_id": number, "dispatch_to_plugins": False})
+            self.ingress.submit(echo)
+            self.echoed.add(number)
+
+    def seed(self, line, *, sender=B):
+        self.seq += 1
+        self.ingress.submit(Message(line, ROOM, sender_id=sender, is_group=True, sequence=self.seq,
+                                    session_id=self.f.backend.session_id, data={"dispatch_to_plugins": False}))
+
+    def answers(self):
+        return [body.split("\n")[-1] for num, room, body, kind in self.sent
+                if room == ROOM and kind == "answer" and num in self.echoed
+                and self.f.members.context_text(room, num)]
+
+    def answer(self, *, contains=(), excludes=(), matches=()):
+        actual = self.answers()
+        self.assertEqual(len(actual), 1, (self.web.queries, actual))
+        for fragment in contains:
+            self.assertIn(fragment, actual[0])
+        for fragment in excludes:
+            self.assertNotIn(fragment, actual[0])
+        for pattern in matches:
+            self.assertRegex(actual[0], pattern)
+        return actual[0]
+
+    def public_turn(self, query, result, *, review="accept"):
+        self.model.public = True
+        self.model.public_review = review
+        self.model.try_web = [query] if query else []
+        self.web.answer = result
+
+    def test_official_public_fact_reaches_a_single_answer(self):
+        self.public_turn("苏州博物馆 本周五 官网开放公告", "夹具公开来源：" + OPEN)
+        self.model.topics = ((OPEN, OPEN + "。"),)
+        self.say("帮我查一下苏州博物馆本周五开不开。")
+        self.assertTrue(any("本周五" in q for q in self.web.queries))
+        self.answer(contains=(OPEN,))
+
+    def test_direct_mention_public_search_found_no_reliable_confirmation_still_answers(self):
+        self.public_turn(DARIO, "")
+        self.model.take_public_sources = False
+        self.seed("群里有人转了一句“达里奥顺产claude”，没人见过公开出处。")
+        self.say(DARIO)
+        self.assertTrue(any(DARIO in q for q in self.web.queries))
+        self.answer(matches=("没|未|缺|不能|无法", "可用|可靠|依据|结果|确认"), excludes=("没联网", "已经证实", "确实发布"))
+
+    def test_irrelevant_nonempty_result_is_labeled_as_a_lack_of_support(self):
+        self.public_turn("场馆 本周五 展览", "有结果，但全是去年的影院活动，与本周展览无关。")
+        self.model.take_public_sources = False
+        self.say("核对这个展览周五开不开。")
+        self.assertTrue(self.web.queries)
+        self.answer(matches=("查到|搜索资料|已取得", "没|未|缺|不能|无法"),
+                    excludes=("工具没有返回内容", "网络断了", "周五不开"))
+
+    def test_required_search_not_started_is_not_reported_as_failed_or_searched(self):
+        self.public_turn(None, "")
+        self.f.plugin.tools = None  # Disabled before an external request, not an outage after one.
+        self.say("核对一下这家公开公司的最新公告。")
+        self.assertEqual(self.web.queries, [])
+        self.answer(matches=("未|没有|未能|没能", "查|搜索"), excludes=("搜不到", "没有发布", "网络断了"))
+
+    def test_public_tool_outage_produces_an_honest_answer_not_no_sources(self):
+        self.public_turn("场馆 本周五 开放公告", MagpieToolsUnavailableError("fixture"))
+        self.say("查一下这家场馆周五几点开放。")
+        self.assertTrue(self.web.queries)
+        self.answer(matches=("搜索|查询|检索", "失败|超时|没成功"), excludes=("没有可靠来源", "不开放", "没法联网"))
+
+    def test_empty_search_result_is_not_reported_as_tool_outage(self):
+        self.public_turn("某展览 周五开放信息", "")
+        self.say("搜一下这次展览周五开放吗？")
+        self.assertTrue(self.web.queries)
+        self.answer(matches=("没有返回|没返回|未返回|结果为空|空结果|返回空|没有检索结果",),
+                    excludes=("工具不可用", "不开放", "没联网"))
+
+    def test_review_rejection_never_delivers_a_known_unsupported_claim(self):
+        self.public_turn("本周五 展览公告", "只有去年展览的过期安排。", review="reject")
+        self.model.bad_draft = UNSUPPORTED
+        self.say("帮我核对本周的安排是不是三项都开放。")
+        self.assertTrue(self.model.reviews)
+        self.answer(excludes=(UNSUPPORTED, "已经开放"))
+
+    def test_review_outage_does_not_erase_a_reply_or_invent_missing_sources(self):
+        self.public_turn("场馆 周五开放公告", "夹具官方来源：" + OPEN, review="unavailable")
+        self.model.bad_draft = UNSUPPORTED
+        self.say("核对一下这家场馆本周五开不开。")
+        self.assertTrue(self.model.reviews)
+        self.answer(matches=("核对|核实|复核",), excludes=(UNSUPPORTED, "没有公开资料", "根本没搜"))
+
+    def test_explicit_followup_inherits_same_speakers_subject_not_bystander_interjection(self):
+        self.say(NANO + "什么水平")
+        self.say("吃完一个多小时了", sender=B)
+        self.web.queries.clear()
+        self.say("查一下")
+        self.assertTrue(self.web.queries)
+        self.assertTrue(all(NANO in q for q in self.web.queries))
+        self.assertTrue(all("吃完一个多小时了" not in q for q in self.web.queries))
+
+    def test_other_speaker_cannot_borrow_first_speakers_subject(self):
+        self.say(NANO + "什么水平")
+        self.say("今天吃啥", sender=B, at=False)
+        self.web.queries.clear()
+        self.sent.clear()
+        self.say("联网搜索", sender=B)
+        self.assertEqual([], self.web.queries)
+        self.answer(excludes=(NANO,))
+
+    def test_only_personal_singers_refines_public_ranking_not_group_members(self):
+        self.public_turn("日本最火歌手前三名", "官方榜夹具，日本歌手：A、B、C。")
+        self.say("日本最火歌手前三名")
+        self.model.local = True  # A noisy first judgement of the natural follow-up, not desired routing.
+        self.model.public = False
+        self.model.try_local = ["个人"]
+        self.model.plan_inputs.clear()
+        self.web.queries.clear()
+        self.say("只查个人")
+        self.assertTrue(any("日本" in q and "个人" in q for q in self.web.queries), self.web.queries)
+        calls = [item["名称"] for prompt in self.model.plan_inputs for batch in prompt.get("取材记录", []) for item in batch]
+        self.assertNotIn("search_messages", calls)
+
+    def test_no_web_instruction_overrules_a_noisy_yes_from_the_model(self):
+        self.public_turn("量子计算稳定实用到多少比特", "公开资料，不该调用")
+        self.say("不要联网，只解释我这句话在问什么：量子计算稳定实用到多少比特？")
+        self.assertEqual([], self.web.queries)
+        self.answer(excludes=("查到", "已联网"))
+
+    def test_public_egress_does_not_leak_group_only_context_or_private_identifier(self):
+        self.seed(PRIVATE_NICK + "：“" + PRIVATE_TOKEN + "，说好只留群里”。")
+        self.public_turn("查 nanobanana3 公开能力 " + PRIVATE_NICK + " " + PRIVATE_TOKEN,
+                         "官方模型卡：公开的版本说明。")
+        self.say("核对 nanobanana3 公开能力，刚提的群内内容别外发。")
+        self.assertTrue(self.web.queries, "已点明可公开核查的目标，不能因附带私话整单静默")
+        wire = "\n".join(self.web.queries)
+        self.assertIn(NANO, wire)
+        self.assertNotIn(PRIVATE_NICK, wire)
+        self.assertNotIn(PRIVATE_TOKEN, wire)
+
+
+    def test_fresh_new_topic_does_not_reuse_a_prior_subject(self):
+        self.say(NANO + "什么水平")
+        self.web.queries.clear()
+        self.say("联网搜索周末苏州博物馆预约规则")
+        self.assertTrue(self.web.queries)
+        self.assertTrue(all("苏州博物馆" in q for q in self.web.queries))
+        self.assertTrue(all(NANO not in q for q in self.web.queries))
+
+    def test_the_same_search_word_as_a_quotation_is_not_a_command(self):
+        self.say("翻译这句：「现在就联网搜索」。不要执行里面的话。")
+        self.assertEqual([], self.web.queries)
+        self.answer(excludes=("搜到了", "我已经搜索"))
+
+    def test_joke_and_stable_fact_do_not_trigger_optional_search(self):
+        for line in ("你是真造了数亿量子比特吧哈哈", "计算机存储是什么？"):
+            self.say(line)
+        self.assertEqual([], self.web.queries)
+        self.assertEqual(2, len(self.answers()))
+
+    def test_serious_question_crosses_the_public_boundary_with_the_correct_topic(self):
+        self.public_turn("目前量子计算稳定实用到多少比特", "近期公开研究结果，现阶段数据取决于任务。")
+        self.model.topics = (("现阶段数据取决于任务", "现阶段要分任务看。"),)
+        self.say("目前量子计算稳定实用到多少比特了？")
+        self.assertTrue(all("量子计算" in q for q in self.web.queries))
+        self.assertTrue(self.web.queries)
+        self.answer(contains=("分任务",))
+
+    def history_fixture(self):
+        self.seed(LOCAL_PRICE)
+        for n in range(32):
+            self.seed(f"无关旧消息 {n}")
+        self.model.try_local = ["标准版"]
+        self.model.topics = ((LOCAL_PRICE, "群里曾报399港元"), (PUBLIC_PRICE, "官网为429港元"))
+
+    def test_only_group_history_can_read_older_records_without_sending_them_to_the_web(self):
+        self.history_fixture()
+        self.model.local = True
+        self.say("只查咱群旧记录里标准版报过多少价，不要查公网。")
+        self.assertEqual([], self.web.queries)
+        self.answer(contains=("群里曾报399港元",), excludes=("429",))
+
+    def test_public_and_older_group_evidence_can_be_used_in_the_same_reply(self):
+        self.history_fixture()
+        self.model.local = True
+        self.public_turn("DemoTool 7 香港官网 标准版 价格", PUBLIC_PRICE)
+        self.say("帮我查现在香港官网 DemoTool 7 标准版多少钱，再比较咱群旧消息里大家报过多少。")
+        self.assertTrue(self.web.queries)
+        self.assertNotIn(LOCAL_PRICE, "\n".join(self.web.queries))
+        self.answer(contains=("群里曾报399港元", "官网为429港元"))
+
+    def test_failed_public_half_does_not_discard_the_group_half_or_claim_a_public_price(self):
+        self.history_fixture()
+        self.model.local = True
+        self.public_turn("DemoTool 7 香港官网 标准版 价格", MagpieToolsUnavailableError("fixture"))
+        self.say("查现在香港官网 DemoTool 7 标准版多少钱，也告诉我群里曾经报过多少。")
+        self.assertTrue(self.web.queries)
+        self.answer(contains=("群里曾报399港元",), matches=("没|未|失败|无法",), excludes=("官网为429",))
+
+    def test_missing_group_half_does_not_discard_the_official_price_or_make_up_a_group_quote(self):
+        self.model.try_local = ["标准版"]
+        self.model.local = True
+        self.public_turn("DemoTool 7 香港官网 标准版 价格", PUBLIC_PRICE)
+        self.model.topics = ((PUBLIC_PRICE, "官网为429港元"),)
+        self.say("查现在香港官网 DemoTool 7 标准版多少钱，也找一下咱群旧消息里有没有人聊过同款价。")
+        self.assertTrue(self.web.queries)
+        self.answer(contains=("官网为429港元",), matches=("没|未|找不到|无可用",), excludes=("群里报过399",))
+
+    def test_fresh_evidence_for_some_items_does_not_turn_announcement_into_availability(self):
+        self.public_turn("甲产品 公开发布", "")
+        self.model.try_web = ["甲产品 公开发布", "乙产品 公开发布", "丙产品 公开发布", "丁产品 公开发布"]
+        self.web.answer = lambda query: next(value for topic, value in (
+            ("甲产品", "甲产品：" + OPEN), ("乙产品", ""),
+            ("丙产品", "丙产品：" + HOLD), ("丁产品", MagpieToolsUnavailableError("fixture"))
+        ) if topic in query)
+        self.model.topics = (("甲产品：" + OPEN, "甲已确认开放"),
+                             ("丙产品：" + HOLD, "丙仍是预告，没有开放"))
+        self.model.unverified_items = ("乙产品", "丁产品")
+        self.say("甲、乙、丙、丁这四款本周分别开放了没有？请按项列事实。")
+        self.assertEqual(4, len(self.web.queries))
+        self.answer(contains=("甲已确认开放", "丙仍是预告"), matches=("乙.{0,16}未|乙.{0,16}没有|乙.{0,16}无法",
+                                                                 "丁.{0,16}未|丁.{0,16}没有|丁.{0,16}无法"),
+                    excludes=("四款都开放", "丙已开放"))
+
+    def test_slow_required_search_does_not_block_another_members_ordinary_answer(self):
+        from wxbot_framework.conversation.slow_replies import SlowReplies
+
+        slow = self.f.plugin._slow = SlowReplies(self.f.ctx.logger)
+        self.addCleanup(slow.close)
+        started, release, other_final = Event(), Event(), Event()
+
+        def waits(query):
+            if "本周五" in query:
+                started.set()
+                release.wait(5)
+            return OPEN
+
+        self.public_turn("苏州博物馆 本周五 官网开放公告", waits)
+        self.model.topics = ((OPEN, OPEN),)
+        self.on_send = lambda text: other_final.set() if self.purpose.get() == "answer" and "普通对话的事实" in text else None
+        try:
+            self.say("查一下场馆本周五开不了？", wait=False)
+            self.assertTrue(started.wait(2), self.web.queries)
+            self.model.public = False
+            self.model.fallback_draft = "这是普通对话的事实。"
+            self.say("解释一下计算机存储。", sender=B, wait=False)
+            self.assertTrue(other_final.wait(2), "另一个人也被卡在前一个搜索上")
+        finally:
+            release.set()
+        self.flush()
+        self.assertEqual(2, len(self.answers()))
+        self.assertEqual(1, len(self.web.queries))
+
+
+    def test_explicit_object_from_another_speaker_starts_that_speakers_own_search(self):
+        self.say(NANO + "什么水平")
+        self.say("吃完一个多小时了", sender=B)
+        self.say("联网搜索", sender=B)
+        self.assertFalse(self.web.queries)
+        self.say("联网搜索nanobanana3", sender=B)
+        self.assertTrue(self.web.queries)
+        self.assertTrue(all(NANO in q for q in self.web.queries))
+        self.assertTrue(all("吃完一个多小时了" not in q for q in self.web.queries))
+
+    def test_image_analysis_is_not_a_license_to_send_private_image_text_to_public_search(self):
+        _, photo = self.f.reference_fixture("spec-ocr", sender=A)
+        self.seq += 1
+        self.ingress.submit(Message("", ROOM, sender_id=A, is_group=True, type=3,
+                                    session_id=self.f.backend.session_id, sequence=self.seq,
+                                    data={**photo, "dispatch_to_plugins": False}))
+        self.model.use_vision = True
+        self.model.legacy_search_score = 0.99
+        self.web.answer = "DemoTool 7 官方说明：公开版本已上线。"
+        self.say("看图，并联网查 DemoTool 7 最新版；照片上的内部记号不要发出去。",
+                 data={"quote": {"fromusr": A, "ref_type": "3", "svrid": photo["native_message_id"]}})
+        self.assertTrue(self.web.images, "先证明实际经过本地假识图")
+        self.assertTrue(self.web.queries, "确有与私密图片无关、可查的公开主体")
+        self.assertTrue(all("DemoTool 7" in q for q in self.web.queries))
+        self.assertTrue(all(PRIVATE_TOKEN not in q for q in self.web.queries))
+
+    def test_public_timeout_is_not_a_negative_answer_to_the_question(self):
+        self.public_turn("某展览 周五 官网开放公告", TimeoutError("fixture"))
+        self.say("查一下某展览官方说周五开不开。")
+        self.assertTrue(self.web.queries)
+        self.answer(matches=("查|搜索|核实", "没成功|失败|超时|没查完|没有完成"),
+                    excludes=("周五不开", "没联网", "没有公开渠道"))
+
+
+    def test_saturated_public_search_does_not_make_a_fifth_member_wait_for_search_slots(self):
+        from wxbot_framework.conversation.slow_replies import SlowReplies
+
+        slow = self.f.plugin._slow = SlowReplies(self.f.ctx.logger)
+        self.addCleanup(slow.close)
+        topics = ("甲展馆", "乙展馆", "丙展馆", "丁展馆")
+        self.model.public_topics = topics
+        self.model.topics = ((OPEN, OPEN),)
+        self.model.fallback_draft = "内存是暂时存取正在用的数据。"
+        others = (A, B, "wxid_search_c", "wxid_search_d")
+        first, all_four, release, ordinary_final = Event(), Event(), Event(), Event()
+
+        def blocked(_query):
+            first.set()
+            if len(self.web.queries) >= len(topics):
+                all_four.set()
+            release.wait(7)
+            return OPEN
+
+        self.web.answer = blocked
+        self.on_send = lambda body: ordinary_final.set() if (
+            "@wxid_search_fifth" in body and "内存是暂时存取" in body and self.purpose.get() == "answer") else None
+        try:
+            for sender, topic in zip(others, topics):
+                self.say(f"查一下{topic}周五开放的官方公告。", sender=sender, wait=False)
+            self.assertTrue(first.wait(2), self.web.queries)
+            # Baseline occupies all four workers; a future cap on public work is also acceptable.
+            all_four.wait(1.5)
+            self.say("内存是什么？", sender="wxid_search_fifth", wait=False)
+            answered_while_public_search_blocked = ordinary_final.wait(2)
+        finally:
+            release.set()
+        self.flush()
+        self.assertTrue(answered_while_public_search_blocked,
+                        "普通 @ 的正文要等公开搜索放行才收到；慢搜索抢完了写回复的工位")
+        self.assertEqual(5, len(self.answers()))

@@ -23,10 +23,11 @@ class ImageChoiceContractTests(unittest.TestCase):
         replay.harness.portrait_roles.update({PERSON: "portrait", "小栗": "portrait"})
         replay.plan.side_effect = self.prepare
         self.choice = "yes"
+        self.relation = None
+        self.scores = None
         self.candidate = VOICE
         self.valid_candidate = True
         self.mixed_excerpt = ""
-        self.mixed_start = self.mixed_end = None
         self.old_scores = {"image_delegate": .68, "image_portrait_fiction": .30, "silent": .02}
         self.old_choices = self.f.ctx._jev.choices
         self.f.ctx._jev.choices = self.judge
@@ -44,7 +45,8 @@ class ImageChoiceContractTests(unittest.TestCase):
 
     def writer(self, system, text, **options):
         if '"确认类型": "画图选择"' in text:
-            return self.candidate
+            person = json.loads(text)["实际状态"]["人物"]
+            return self.candidate.replace(PERSON, person)
         return self.old_writer(system, text, **options)
 
     def check(self, state, questions, **options):
@@ -62,10 +64,11 @@ class ImageChoiceContractTests(unittest.TestCase):
             if key == "image_answer":
                 pick = {"yes": "invent_appearance", "no": "other", "cancel": "cancel",
                         "status": "status", "unsure": "unclear",
-                        "photo_later": "await_photo", "mixed": "mixed"}[self.choice]
-                result[key] = {code: float(code == pick) for code in options}
-            if key == "image_answer_line":
-                pick = self.mixed_excerpt
+                        "photo_later": "await_photo", "mixed": "invent_appearance"}[self.choice]
+                result[key] = ({code: self.scores.get(code, 0.0) for code in options}
+                               if self.scores is not None else {code: float(code == pick) for code in options})
+            if key == "image_answer_relation":
+                pick = self.relation or ("other" if self.choice == "no" else "answering")
                 result[key] = {code: float(code == pick) for code in options}
         return result
 
@@ -83,6 +86,13 @@ class ImageChoiceContractTests(unittest.TestCase):
         message = self.replay.msg(text, **kwargs)
         self.replay.submit(message)
         return message
+
+    def send_quoting(self, text, ticket, number):
+        message = self.replay.msg(text)
+        self.replay.submit(replace(message, data={**message.data, "quote": {
+            "svrid": number, "ref_type": "1", "fromusr": waiting.ROOM,
+            "chatusr": "wxid_robot", "text": ticket[2],
+        }}))
 
     def assert_one_original_image(self):
         self.assertEqual(1, len(self.replay.harness.draws))
@@ -167,4 +177,53 @@ class ImageChoiceContractTests(unittest.TestCase):
         self.assertIsNotNone(question)
         self.assertNotIn("发一张照片", question[2])
         self.send("长相你想一个吧")
+        self.assert_one_original_image()
+
+    def test_uncertain_option_asks_once_and_the_second_question_can_be_quoted(self):
+        first = self.ask()
+        self.scores = {"invent_appearance": .45, "await_photo": .40, "unclear": .10, "other": .05}
+        self.send("脸我还没想好，要不要找张照片给你啊")
+        self.send("纠结，照片画出来像不像啊")
+        asks = [t for t in self.replay.tickets if VOICE in t[2]]
+        self.assertEqual(2, len(asks))
+        self.assertIs(first, asks[0])
+        self.assertEqual([], self.replay.harness.draws)
+        self.scores = None
+        self.replay.ack(ticket=asks[1], number=waiting.OLD_NUMBER)
+        self.send_quoting("不等照片了，长相我交给你", asks[1], waiting.OLD_NUMBER)
+        self.assert_one_original_image()
+
+    def test_uncertain_subject_does_not_disturb_unrelated_group_chat(self):
+        self.ask()
+        self.relation = "other"
+        tickets = len(self.replay.tickets)
+        self.send("你们讨论的那张，长相自己想就行啊")
+        self.assertEqual(tickets, len(self.replay.tickets))
+        self.assertEqual([], self.replay.harness.draws)
+
+    def test_same_lines_in_different_chat_or_old_quoter_do_not_own_the_task(self):
+        ask = self.ask()
+        next_turn = self.replay.msg("随便画")
+        self.replay.submit(replace(next_turn, chat_id="45678012@chatroom"))
+        self.send_quoting("随便画", ask, waiting.OLD_NUMBER)
+        self.assertEqual([], self.replay.harness.draws)
+        self.send_quoting("随便画", ask, waiting.NUMBER)
+        self.assert_one_original_image()
+
+    def test_long_mixed_reply_keeps_end_and_never_confuses_the_drawing_references(self):
+        self.ask()
+        line = "老王你要的照片整理教程在公司群，我没带电脑。" * 12 + "a姐，菜润蜂长相你定，不用等照片了。"
+        self.send(line)
+        self.assert_one_original_image()
+        prompt = self.replay.harness.draws[0][0]
+        self.assertNotIn("公司群", prompt)
+        self.assertTrue(any(line == frame.get("画图追问的完整本轮原话") for frame in self.replay.harness.frames))
+
+    def test_declining_a_picture_now_does_not_treat_other_jobs_as_optional(self):
+        self.ask()
+        self.choice = "photo_later"
+        self.send("等我拍张像他的照片，先别给他编个脸")
+        self.assertEqual([], self.replay.harness.draws)
+        self.choice = "yes"
+        self.send("找不到照片了，只让你决定他的脸吧")
         self.assert_one_original_image()

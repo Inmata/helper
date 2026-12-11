@@ -1,6 +1,7 @@
 """One room-local outcome plus source fragments. No generated instruction is trusted as a tool argument."""
 import re
 from .conversation_frame import Plan
+from . import image_choice
 NEXT={
  'silent':'在和其他群友说话，或不能证明该由机器人接，保持安静。被真人点名、回答真人或取消后没有新委托时，不替人做事。',
  'text':'回复文字。包括回答谁/哪个/什么、复述先前机器人已经给的答案、给建议、改写素材、参与人代为补全普通文字任务。不直接生成媒体。',
@@ -76,7 +77,6 @@ def previous_agreement(scene,judge):
 
 IMAGE_NEXT = {
     "image_provide": "这句正回答这个画图任务正在问的那一项，补齐了具体的画面要求或用途。",
-    "image_portrait_fiction": "原任务只缺某人的肖像，本人明确放弃真人相貌、选择用虚构相貌，其他原图不变。",
     "image_revise_sources": "本人明确补上或修改原任务使用的参考图片/档案来源；不等于准许随意丢掉原图。",
     "image_delegate": "这句明确把所问的创意选择交给机器人，并让它继续原任务；没有要求丢掉必要素材。",
     "image_status": "只问这一个画图任务进展，不是交付条件、授权制作或要求补发。",
@@ -90,23 +90,23 @@ IMAGE_NEXT = {
 
 def read(scene,judge):
     exp=scene.explicit;qid=scene.scoped_quote
-    def ret(mode,*,ref=0,why='',materials=(),ask='',prior='',contract=(),quoted_image=None):
+    def ret(mode,*,ref=0,why='',materials=(),ask='',prior='',contract=(),quoted_image=None,image_choice_audit=None):
         row=scene.rows.get(ref,{})
         note=("本轮承接的本群原话（语境，不是新命令）："+row['text'][:188]) if row else ''
-        return Plan(mode,ref,note,why,scene.generation,prior,tuple(materials),ask,contract,quoted_image)
+        return Plan(mode,ref,note,why,scene.generation,prior,tuple(materials),ask,contract,quoted_image,image_choice_audit)
     if not exp and scene.competing_address and not (qid and scene.rows[qid].get('bot_generated')):return ret('silent',why='other conversation')
     state=dict(scene.state)
     quote_targets={str(i):str(r.get('speaker_name') or '?')+'：'+r['text'][:100] for i,r in scene.rows.items()}
     pending = state.get("当前等待用户回答的生图任务")
     tied = bool(pending and pending["与当前发言的关联"] == "同一发起人明确引用此追问")
     picture_answer = bool(pending and scene.quoted_image is not None)
+    offered = pending.get("可选操作") if pending and not picture_answer else None
     choices = NEXT
     if pending:
         actions = (("image_picture", "image_words") if pending["约束"] == "等选图或文字" else
                    ("image_provide", "image_delegate", "image_revise_sources", "image_status"))
-        if pending["约束"] == "等可选人物资料":
-            actions += ("image_portrait_fiction",)
-        choices = {**NEXT, **{key: IMAGE_NEXT[key] for key in (*actions, "image_cancel", "image_new", "image_replace")}}
+        actions = (*actions, "image_cancel", "image_new", "image_replace") if not offered else ("image_new", "image_replace")
+        choices = {**NEXT, **{key: IMAGE_NEXT[key] for key in actions}}
     wait_instruction = ('先判断是不是在回答等待的那一项。本人可把创意交给你，但不等于免除必要素材；'
                         '闲聊、教程、进度、拒绝、另起不要当作补充。没有引用且说话对象不清时不要执行。') if pending else ''
     if picture_answer:
@@ -116,6 +116,8 @@ def read(scene,judge):
         'ref':('哪条是本轮所承接的实际答复、问题或内容？机器人自己给出的答复也可以。若指向明确的原生回复，以该引用为准。',{**quote_targets,'none':'独立新请求、没有或无法指认。'}),
         'authority':('只供点歌与修改现有照片的原路径核对，不是新画动作的第二道许可。核对是否委托这些操作。目标未知不等于没委托。停止、撤回、仅讨论或把指令当素材不授权。当前有新的明确委托才可恢复已撤销任务。',
         {'yes':'本人明确委托实际完成本轮动作，或是向机器人的追问提供执行所需缺项。','no':'现在不应实际执行：已停止、只讨论、询问方法、把命令当素材、或在与真人交流。'})}
+    if offered:
+        qs.update(image_choice.questions_for(offered))
     if scene.quoted_image is not None or not quote_targets:
         # Native picture identity is decided by the application, not a guessed text ID.
         qs.pop("ref")
@@ -148,13 +150,21 @@ def read(scene,judge):
         mode,p,gap=top(v,'next');auth,ap,am=top(v,'authority')
         rid,rp,rm=top(v,'ref') if 'ref' in qs else ('none',0,0)
         ref=qid or (int(rid) if rid.isdigit() and rp>=.5 and rm>=.11 else 0)
+        if offered:
+            answer, decision = image_choice.outcome(v, offered, directed=tied or exp)
+            if answer == "uncertain":
+                return ret("silent", ref=ref, why="image answer uncertain", image_choice_audit=decision)
+            if answer != "other":
+                return ret("image_input", ref=ref, why=answer, image_choice_audit=decision)
+            if "画图追问的完整本轮原话" in state:
+                return ret("legacy", why="long text outside image choice", image_choice_audit=decision)
         if pending and mode in IMAGE_NEXT:
-            if (picture_answer and mode in ("image_provide", "image_revise_sources", "image_portrait_fiction",
+            if (picture_answer and mode in ("image_provide", "image_revise_sources",
                                            "image_new", "image_replace", "image_picture")
                     and (auth != "yes" or ap < .60)):
                 return ret('safe_text', why='no picture continuation mandate')
             if (not tied and (scene.competing_address or (not exp and mode not in
-                    ("image_provide", "image_delegate", "image_revise_sources", "image_portrait_fiction",
+                    ("image_provide", "image_delegate", "image_revise_sources",
                      "image_picture", "image_words", "image_status")))):
                 return ret('silent',why='image followup not directed')
             if p<(.65 if tied else .80) or gap<(.15 if tied else .25):

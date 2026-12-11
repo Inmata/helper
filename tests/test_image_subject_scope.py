@@ -68,7 +68,7 @@ class ImageSubjectScope(unittest.TestCase):
         f.ctx._jev = SimpleNamespace(choices=choices, choice=choice, noul=noul)
         original = f.ctx._llm.complete_text
         def compose(system, text, **opts):
-            if '"待确认"' in text:
+            if '"待确认"' in text and '"确认类型": "画图选择"' not in text:
                 return self.spoken
             return original(system, text, **opts)
         self.enterContext(patch.object(f.ctx._llm, "complete_text", side_effect=compose))

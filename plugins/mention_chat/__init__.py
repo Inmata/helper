@@ -686,10 +686,11 @@ class Plugin:
         image_input = None
         explicit_elsewhere = bool(message.data.get("at_members") and self.members.account not in message.data["at_members"])
         if (self.contextual_routing and (self.contextual_rooms is None or message.chat_id in self.contextual_rooms) and self.actions is not None and turns is not None and not message.is_self
-                and not explicit_elsewhere and clean_query and len(clean_query)<=190 and not is_control(message.text)
+                and not explicit_elsewhere and clean_query and len(clean_query)<=2000 and not is_control(message.text)
                 and not turns.active(message) and not turns.claimed(message)
                 and (source or not addressed_elsewhere(message) or message.data.get("quote"))
-                and has_anchor(self.members, message, source,self.aliases)):
+                and (self.image_reply.has_waiting_choice(message)
+                     or (len(clean_query)<=190 and has_anchor(self.members, message, source,self.aliases)))):
             snapshot = self.members.conversation_snapshot(message)
             quote = message.data.get("quote") or {}
             image_quote = None
@@ -703,11 +704,17 @@ class Plugin:
                     image_input.relation == "unbound") else image_input.relation
                 ctx.logger.info("生图追问核验：消息=%s 任务=%s 结果=%s", snapshot.anchor_id,
                                 image_input.job.filename if image_input.job else "format", binding)
+            bound_choice = bool(image_input and image_input.question.choice and image_input.relation != "unbound")
             scene = build_scene(self.members, message, snapshot, clean_query, source, self.aliases,
-                                quoted_image=image_quote)
+                                quoted_image=image_quote, pending_image_choice=bound_choice)
+            if len(clean_query)>190 and not (image_input and image_input.question.choice
+                                             and image_input.relation in ("unquoted", "quoted")):
+                scene = None
             tied = image_input is not None and image_input.relation == "quoted"
             if scene and image_input and image_input.relation != "unbound":
                 scene.state["当前等待用户回答的生图任务"] = image_input.facts()
+                if image_input.question.choice and len(clean_query)>190:
+                    scene.state["画图追问的完整本轮原话"] = re.sub(r"wxid_[A-Za-z0-9_-]+", "[成员]", clean_query)
                 if tied:
                     # This native id came from the very send that asked the question.
                     # Text/history is context, not an alternate proof for this action.
@@ -757,6 +764,10 @@ class Plugin:
                 if image_input and frame_plan.mode != "image_input":
                     ctx.logger.info("生图追问未续接：消息=%s 分流=%s 原因=%s",
                                     snapshot.anchor_id, frame_plan.mode, frame_plan.reason)
+                if frame_plan.image_choice_audit:
+                    answer, probability, margin = frame_plan.image_choice_audit
+                    ctx.logger.info("生图追问判断：消息=%s 选项=%s 分数=%.3f 差值=%.3f",
+                                    snapshot.anchor_id, answer, probability, margin)
                 if not self.members.snapshot_is_current(snapshot):
                     emit("frame_exit", source_id=snapshot.anchor_id, result="snapshot_expired")
                     return
@@ -807,7 +818,7 @@ class Plugin:
                                 return
                             yield from self._reply_turn(message, ctx, original + "\n请写成文字。", game, turns=turns, source="format")
                             return
-                        if result in ("queued", "cancel", "status"):
+                        if result in ("queued", "cancel", "status", "waiting"):
                             return
                         facts = {"未处理原因": {"missing_required_input": "必要的参考图或主体尚未提供，需要本人确认",
                                                "no_longer_waiting": "原先等待补充的生图任务已经变化或取消",

@@ -40,6 +40,7 @@ class Plan:
     question: str = ""
     contract: tuple = ()
     quoted_image: QuotedImage | None = None
+    image_choice_audit: tuple[str, float, float] | None = None
 
 
 def _public(t):
@@ -66,7 +67,7 @@ def has_anchor(members, message, source, aliases=()):
             "ORDER BY id DESC LIMIT ?",(members.account,message.chat_id,top,members.account,message.chat_id,HISTORY))
         return any(r[0] or (r[4] and r[1] == members.account and r[2] == message.session_id) or (r[1]==message.sender_id and r[2]==message.session_id and _own_invocation(r[3],aliases)) for r in flags)
 
-def build_scene(members, message, snapshot, text, source, aliases=(), *, quoted_image=None):
+def build_scene(members, message, snapshot, text, source, aliases=(), *, quoted_image=None, pending_image_choice=False):
     if snapshot.room != message.chat_id or not snapshot.anchor_id:
         return None
     anchor=snapshot.anchor_id; session=message.session_id
@@ -89,7 +90,7 @@ def build_scene(members, message, snapshot, text, source, aliases=(), *, quoted_
             rows=members.recent_rows(message.chat_id,reference=(native,""),before_id=anchor,context=True,
                                      include_bot=True,limit=1,firsthand=True)
             target=next((r for r in rows if _safe(r,session,anchor) and str(r.get("context_message_id") or "")==native),None)
-    if not bounded and not target and quoted_image is None:return None
+    if not bounded and not target and quoted_image is None and not pending_image_choice:return None
     # No magic cutoff per feature. Reuse the same half-hour continuity break as regular chat;
     # a verified direct quotation remains available independently of ambient continuity.
     try:
@@ -98,7 +99,8 @@ def build_scene(members, message, snapshot, text, source, aliases=(), *, quoted_
     except (ValueError,TypeError,KeyError):return None
     if target and not any(x['id']==target['id'] for x in bounded):
         bounded=[target,*bounded]
-    if not source and not any(r.get("bot_generated") or (r.get("is_self") and r["sender_id"] == members.account) or
+    if not source and not pending_image_choice and not any(r.get("bot_generated") or
+            (r.get("is_self") and r["sender_id"] == members.account) or
             (r["sender_id"]==message.sender_id and _own_invocation(r["text"],aliases)) for r in bounded):
         return None
     if source=="quote" and not (target and target.get("bot_generated")):source=None

@@ -23,6 +23,8 @@ from wxbot_framework.messaging.mentions import addressed_elsewhere, strip_at_lab
 from wxbot_framework.messaging.message import IdentifiedSubmission
 from wxbot_framework.messaging.text_receipts import PendingText
 from wxbot_framework.recent_images import ImageRecord, QuotedImage, RECENT_IMAGES, READY
+from . import image_choice
+from .image_choice import ImageChoice
 from .portraits import MAX_REFERENCES, MissingPortrait
 from .image_plan import (CHAT_PHOTO_SOURCE, ImageProfiles, SubjectQuestion, fallback_image, image_sources, prepare_image,
                          select_image_sources, uses_previous_picture)
@@ -49,18 +51,15 @@ EDIT_HINT = re.compile(r"这[张幅个].{0,8}(?:图|照)?.{0,8}(?:改|换|调整
 
 
 PROGRESS_WORDS = ("图呢", "图好了吗", "画好了吗", "好了没", "画不出来", "重试", "再试一次")
-FREE_PORTRAIT = re.compile(
-    r"(?:不用(?:参考)?照片[，,\s]*)?(?:(?:那|那就|就|直接|你)\s*)?"
-    r"(?:随便画(?:一张)?|自由发挥|看着画|长相(?:随便画|自由发挥)|用自创的脸|原创长相)"
-    r"(?:吧|就行|也行|可以)?[\s。！!]*")
-
-
 @dataclass
 class ImageQuestion:
     wording: str
     receipt: object
     epoch: int = 0
     sent_at: float = field(default_factory=time.monotonic)
+    choice: ImageChoice | None = None
+    asked_again: bool = False
+    reask: "ImageQuestion | None" = None
     native_number: str = field(default="", init=False)
     _number_ready: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
 
@@ -83,6 +82,9 @@ class ImageQuestion:
 
     @property
     def confirmed_text(self):
+        if self.choice:
+            # PendingText.confirmed is the local send result; the choice only binds after WeChat assigns a number.
+            return self.wording if self.native_number else ""
         submitted = self.receipt.confirmed if isinstance(self.receipt, PendingText) else bool(self.receipt)
         return self.wording if submitted else ""
 
@@ -149,14 +151,17 @@ class ImageInput:
     job: ImageJob | None = None
     format_entry: tuple | None = None
     quoted_image: QuotedImage | None = None
+    quoted_question: ImageQuestion | None = None
 
     def facts(self):
         prior = self.job
+        choice = self.question.choice
         return {
             "当前请求": self.prompt[:500],
             "此前补充": [text[:230] for text in prior.revisions[-4:]] if prior else [],
-            "机器人追问": self.question.wording[:240],
+            "机器人追问": (self.quoted_question or self.question).wording[:240],
             "待解决": prior.failure[:240] if prior else "选择图或文字",
+            **({"可选操作": choice.offered} if choice else {}),
             "约束": self.kind,
             "与当前发言的关联": {"quoted": "同一发起人明确引用此追问",
                                "picture": "同一发起人引用一张已核实的图片；需判断是否用来补原任务"
@@ -178,13 +183,17 @@ class ImageReply:
         self._jobs = OrderedDict()
         self._status = None
 
-    def _notify(self, job, message, ctx, facts, *, stages, question=None, receipt_deadline=None, once=False):
+    def _notify(self, job, message, ctx, facts, *, stages, question=None, receipt_deadline=None, once=False,
+                choice_question=None):
         @contextmanager
         def guard():
             with job.guard():
                 with self._lock:
                     if self._jobs.get(job.key[:3]) is not job or job.stage not in stages:
                         raise SnapshotExpired("生图状态已变化")
+                    if choice_question and (job.question is not choice_question
+                                            or time.monotonic() >= job.clarification_until):
+                        raise SnapshotExpired("生图追问已变化")
                 yield
 
         def send_status(message, text, *, delivery_guard):
@@ -209,7 +218,10 @@ class ImageReply:
                 with self._lock:
                     if reserved:
                         job.feedback_sending = False
-                    if result:
+                    if choice_question:
+                        if job.question is choice_question and (result or isinstance(result, PendingText)):
+                            choice_question.reask = ImageQuestion(text, result, choice_question.epoch)
+                    elif result:
                         job.feedback_sent = True
                     elif isinstance(result, PendingText):
                         job.feedback_receipt = result
@@ -364,6 +376,7 @@ class ImageReply:
         candidates.sort(key=lambda item: item[0].sent_at, reverse=True)
         question, _, job, fmt = candidates[0]
         quote = message.data.get("quote") or {}
+        quoted_question = None
         if image_quote is not None:
             if not (directed and image_quote.bindable):
                 return None
@@ -380,11 +393,14 @@ class ImageReply:
                 return None
             number = native_key(quote.get("svrid"))
             deadline = time.monotonic() + QUOTE_CONFIRMATION_WAIT
-            matched = next((item for item in candidates if number and item[0].native_number == number), None)
+            identities = [(item, asked) for item in candidates for asked in (item[0], item[0].reask)
+                          if asked and asked.sent_at <= message.received_at]
+            matched = next(((item, asked) for item, asked in identities if number and asked.native_number == number), None)
             if not matched:
-                matched = next((item for item in candidates if item[0].confirms_quote(number, until=deadline)), None)
+                matched = next(((item, asked) for item, asked in identities
+                                if asked.confirms_quote(number, until=deadline)), None)
             if matched:
-                question, _, job, fmt = matched
+                (question, _, job, fmt), quoted_question = matched
             relation = "quoted" if matched else "unbound"
         elif not directed and addressed_elsewhere(message):
             return None
@@ -397,7 +413,18 @@ class ImageReply:
                     else "等创作要求")
         else:
             kind = "等选图或文字"
-        return ImageInput(owner, question, job.prompt if job else fmt[1], kind, relation, job, None if job else fmt)
+        return ImageInput(owner, question, job.prompt if job else fmt[1], kind, relation, job, None if job else fmt,
+                          quoted_question=quoted_question)
+
+    def has_waiting_choice(self, message):
+        """有已送达的待答选项即可进入判断，不依赖群里最近几条的聊天窗口。"""
+        with self._lock:
+            job = self._jobs.get(turn_key(message))
+            return bool(job and job.stage == "needs_input" and job.question and job.question.choice
+                        and not job.cancelled.is_set()
+                        and job.question.sent_at <= message.received_at <= job.clarification_until
+                        and time.monotonic() < job.clarification_until
+                        and job.question.native_number)
 
     def waiting_is_current(self, item, message, ctx):
         if not item or turn_key(message) != item.owner:
@@ -405,7 +432,8 @@ class ImageReply:
         job = item.job
         question = item.question
         if not ctx.members.turns.recovery_current(
-                message.chat_id, question.epoch, {question.native_number, native_key(message.data.get("native_message_id"))},
+                message.chat_id, question.epoch, {(item.quoted_question or question).native_number,
+                                                  native_key(message.data.get("native_message_id"))},
                 strict=False):
             return False
         with self._lock:
@@ -425,6 +453,17 @@ class ImageReply:
         if not item or item.relation == "unbound" or not self.waiting_is_current(item, message, ctx):
             return "no_longer_waiting", None
         job = item.job
+        choice = item.question.choice
+        if choice and action == "await_photo":
+            return ("waiting" if choice.accepts_picture else "incompatible"), None
+        if choice and action == "clarify_choice":
+            with self._lock:
+                if (self._jobs.get(item.owner) is not job or job.question is not item.question
+                        or item.question.asked_again):
+                    return "waiting", None
+                item.question.asked_again = True
+            self._notify(job, message, ctx, choice.facts(), stages=("needs_input",), choice_question=item.question)
+            return "waiting", None
         if item.quoted_image is not None and action in ("provide", "revise_sources"):
             asset = item.quoted_image
             if job.portrait_question:
@@ -432,7 +471,7 @@ class ImageReply:
                     return "missing_required_input", None
                 portrait = (job.portrait_question.name, asset.record)
                 queued = self.request(message, ctx, job.prompt, cold=cold, prior=job, supplement=text, portrait_answer=portrait,
-                                      image_quote=asset)
+                                      image_quote=asset, waiting_question=item.question)
             else:
                 queued = self.request(message, ctx, job.prompt, cold=cold, prior=job, supplement=text, image_quote=asset)
             return ("queued" if queued else "not_queued"), None
@@ -465,12 +504,19 @@ class ImageReply:
             return "missing_required_input", None
         if job.portrait_question and action != "portrait_fiction":
             return "missing_required_input", None
-        if action == "portrait_fiction" and not job.portrait_question:
-            return "incompatible", None
+        if action == "portrait_fiction":
+            if not (choice and job.portrait_question and choice.person == job.portrait_question.name):
+                return "incompatible", None
+            if (item.kind != "等可选人物资料" or job.missing_reference
+                    or job.required_references > len(job.portrait_question.plan.references)):
+                return "missing_required_input", None
+            # This answer grants one missing portrait only. The frozen drawing and its assets remain untouched.
+            queued = self.request(message, ctx, job.prompt, cold=cold, prior=job,
+                                  portrait_answer=(choice.person, None), waiting_question=item.question)
+            return ("queued" if queued else "not_queued"), None
         # When the answer provides or explicitly changes source material, the regular image
         # planner revalidates actual available files and preserves mandatory references.
-        queued = self.request(message, ctx, job.prompt, cold=cold, prior=job, supplement=text,
-                              portrait_answer=(job.portrait_question.name, None) if action == "portrait_fiction" else None)
+        queued = self.request(message, ctx, job.prompt, cold=cold, prior=job, supplement=text)
         return ("queued" if queued else "not_queued"), None
 
     def format_answer(self, message, ctx, text, source, *, selected=None, exact_entry=None):
@@ -576,11 +622,18 @@ class ImageReply:
                 return False
             supplies_picture = picture and re.fullmatch(r"(?:就用|补上|补发|用)?这张(?:图|照片)?[。！!]*", text.strip())
             if job.portrait_question and not picture:
-                if not FREE_PORTRAIT.fullmatch(text.strip()):
+                item = self.waiting_input(message, ctx, directed=addressed)
+                if not item or item.relation == "unbound" or not item.question.choice:
                     return False
-                self.request(message, ctx, job.prompt, cold=cold, prior=job, supplement=text,
-                             portrait_answer=(job.portrait_question.name, None))
-                return True
+                offered = item.question.choice.offered
+                try:
+                    scores = ctx.jev.choices({**item.facts(), "当前正文": text}, image_choice.questions_for(offered),
+                                             timeout=2.5)
+                    action, _ = image_choice.outcome(scores, offered, directed=addressed or item.relation == "quoted")
+                except (JevError, TimeoutError, ValueError, KeyError, TypeError):
+                    return False
+                result, _ = self.use_waiting_input(item, message, ctx, text, action, cold=cold)
+                return result in ("queued", "waiting", "cancel", "status")
             if not supplies_picture:
                 try:
                     if not judge_turn(ctx.jev, "clarify", job.prompt, previous=job.question_text, new=text):
@@ -636,7 +689,8 @@ class ImageReply:
                      supplement="已补发照片", portrait_answer=(job.portrait_question.name, record))
 
     def request(self, message, ctx, prompt, *, mode="command", cold=None, prior=None, supplement="", previous_prompt="",
-                edit_job=None, portrait_answer=None, raw_create=False, recovery_epoch=None, recovery_refs=(), image_quote=None):
+                edit_job=None, portrait_answer=None, raw_create=False, recovery_epoch=None, recovery_refs=(),
+                image_quote=None, waiting_question=None):
         if message.is_self or self.stopped.is_set() or (cold is not None and cold.active(message)):
             return
         try:
@@ -673,7 +727,8 @@ class ImageReply:
 
         member = turn_key(message)
         with self._lock:
-            self._format_questions.pop(member, None)
+            if waiting_question is None:
+                self._format_questions.pop(member, None)
         if mode == "clarify":
             @contextmanager
             def ask_guard():
@@ -779,6 +834,11 @@ class ImageReply:
         key = (*member, prompt.strip(), quoted, tuple(record.key for record in references), revisions)
 
         with self._lock:
+            if waiting_question is not None and not (
+                    self._jobs.get(member) is prior and prior.question is waiting_question
+                    and prior.stage == "needs_input" and not prior.cancelled.is_set()
+                    and time.monotonic() < prior.clarification_until):
+                return
             # 同一微信事件可能再次派发。成员自己再发一遍会有新的消息编号。
             event = (*member, message.data.get("native_message_id") or message.sequence
                      or message.dispatch_sequence or message.received_at)
@@ -979,26 +1039,34 @@ class ImageReply:
                 else:
                     job.plan = replace(job.plan, references=paths, edit=True)
             if question:
+                if isinstance(question, MissingPortrait) and (
+                        job.missing_reference or job.required_references > len(question.plan.references)):
+                    question = "画图仍缺指定的参考图；需要先补齐原图，不可承诺只选人物长相就会开画"
                 job.stage = "needs_input"
                 job.subject_question = isinstance(question, SubjectQuestion)
                 if job.subject_question:
                     question = question.fact
                 job.portrait_question = question if isinstance(question, MissingPortrait) else None
                 job.clarification_until = time.monotonic() + TASK_SECONDS
+                choice = None
                 if job.portrait_question:
-                    text = question.question(receives_pictures="group.image.receive" in job.ctx.capabilities)
-                    job.failure = text
+                    choice = ImageChoice(question.name, "group.image.receive" in job.ctx.capabilities)
+                    facts = choice.facts()
+                    job.failure = facts["待确认"]
                 else:
                     job.failure = question
                     facts = {"待确认": question}
                     if job.subject_question:
                         facts["确认类型"] = "画面主体"
-                    text = self._status.compose(job.message, job.ctx, facts,
-                                                personality=job.personality, guard=job.guard)
+                text = self._status.compose(job.message, job.ctx, facts,
+                                            personality=job.personality, guard=job.guard)
                 epoch = job.ctx.members.turns.recovery_epoch(job.message.chat_id)
                 result = job.ctx.reply_at(job.message, text, delivery_guard=job.guard) if text else None
                 if result or isinstance(result, PendingText):
-                    job.question = ImageQuestion(text, result, epoch)
+                    job.question = ImageQuestion(text, result, epoch, choice=choice)
+                    if choice:
+                        job.ctx.logger.info("生图追问选项：task=%s 已提交=%s 可选=%s", job.filename,
+                                            bool(result), ",".join(choice.offered))
                 if not result:
                     reason = ("未取得合格问句" if not text else
                               "等待发送回执" if isinstance(result, PendingText) else "发送未确认")

@@ -29,6 +29,11 @@ SUBJECT_CHECK = {
     "true": "用自己的话区分同名主体，让对方能直接回答是通常词义还是群友本人。",
     "false": "擅自要求选图、引用或补照片，或没有问清同名主体。",
 }
+IMAGE_CHOICE_CHECK = {
+    "instructions": "根据给出的事实核对画图追问。它是否问的是指定的人物，并可让群友从实际提供的选择中直接作答？",
+    "true": "缺的是该人物照片，每个可选操作都表达清楚，可以用任何自然说法。自由决定仅限这个人的长相，原任务仍继续。",
+    "false": "漏掉或说反任一选项、换了人物、让对方重新说明原题、许可换掉其他素材、或者不能收图还请对方传照片。",
+}
 PUBLIC_LIMIT = "按当前人格用一句话点明这次的公开资料还无法核实哪个具体说法。只谈原问题里的疑点，省去泛泛表态、劝告和对消息来源的猜测。不复述传言为事实，不承诺继续查。"
 PUBLIC_LIMIT_CHECK = {
     "instructions": "回复是否点明原问题中哪个具体事实缺少依据，并把它保留为疑问？",
@@ -97,6 +102,9 @@ class StatusReplies:
                     clarification = "待确认" in state and not choices
                     if "公开资料核对" in state:
                         prompt = PUBLIC_LIMIT
+                    elif state.get("确认类型") == "画图选择":
+                        prompt = ("用当前人格自然问清缺照片时怎么继续这张图。说明缺的是谁的照片，"
+                                  "用自己的话交代实际允许的每个选择；其他要求不变。不能收图就别叫对方发图。")
                     elif clarification:
                         prompt = ("用当前人格问清同名称呼在这张图里指什么。不要索要照片；按原话措辞。"
                                   if state.get("确认类型") == "画面主体" else
@@ -116,6 +124,9 @@ class StatusReplies:
                         elif "公开资料核对" in state:
                             accepted = ctx.jev.noul({**payload, "拟发送回复": text},
                                                     [PUBLIC_LIMIT_CHECK], timeout=2)[0] >= 0.75
+                        elif state.get("确认类型") == "画图选择":
+                            accepted = ctx.jev.noul({**state, "拟发送的问句": text},
+                                                   [IMAGE_CHOICE_CHECK], timeout=2)[0] >= 0.8
                         elif clarification:
                             check = SUBJECT_CHECK if state.get("确认类型") == "画面主体" else QUESTION_CHECK
                             accepted = ctx.jev.noul({"待确认的事实": state["待确认"], "拟发送的问句": text},

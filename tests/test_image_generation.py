@@ -94,6 +94,9 @@ class Backend:
 
     def send_text(self, room, text):
         self.texts.append((room, text))
+        if "可用的档案照" in text and "长相交给我" in text:
+            from wxbot_framework.messaging.message import IdentifiedSubmission
+            return IdentifiedSubmission("text", str(7700000000000000000 + len(self.texts)))
         return True
 
     def send_at_text(self, room, text, members):
@@ -148,7 +151,12 @@ class ImageModels:
         if "程序已确认的事实" in payload:
             facts = payload["程序已确认的事实"]
             return "，".join(value for value in facts.values() if isinstance(value, str))
-        return "，".join(payload["实际状态"].values())
+        state = payload["实际状态"]
+        if state.get("确认类型") == "画图选择":
+            photo = "发一张照片给我参考，或者" if "await_photo" in state["可选操作"] else ""
+            face = "换一张自创的脸" if "换" in payload["群友原话"] else "继续画原题"
+            return f"没找到{state['人物']}可用的档案照。{photo}长相交给我，我来{face}？"
+        return "，".join(state.values())
 
 
 def lookup(tool_name, **arguments):
@@ -1155,7 +1163,7 @@ class ImageGenerationTests(unittest.TestCase):
                 data={"quote": {"ref_type": "3", "svrid": "other-target"}}), self.ctx)
             self.wait_done()
             self.assertIn("小栗可用的档案照", self.backend.texts[-1][1])
-            self.assertIn("随便画吧", self.backend.texts[-1][1])
+            self.assertIn("长相交给我", self.backend.texts[-1][1])
             replacement, _ = self.reference_fixture("replacement-face", sender="wxid_other")
             self.plugin.on_message(self.message("@机器人\u2005就用这张，脸看清一点", sender="wxid_second", data={
                 "is_at_self": True, "at_members": [self.members.account],
@@ -1178,12 +1186,23 @@ class ImageGenerationTests(unittest.TestCase):
             {"小栗": {"E1": 1}, "待修改底图": {"E1": 1}, "任务范围": {"direct": 1, "plan": 0}},
             {"小栗": {"portrait": 1}, "待修改底图": {"quote": 1, "absent": 0}},
         ]
-        with patch.object(self.ctx._jev, "choices", side_effect=decisions) as judge:
+        choice_turns = iter(decisions)
+
+        def decide(state, questions, **_):
+            if "image_answer" not in questions:
+                return next(choice_turns)
+            accepted = state["当前正文"] == "那就随便画吧"
+            labels = {"image_answer": "invent_appearance" if accepted else "other",
+                      "image_answer_relation": "answering" if accepted else "other"}
+            return {key: {code: float(code == labels[key]) for code in options}
+                    for key, (_, options) in questions.items()}
+
+        with patch.object(self.ctx._jev, "choices", side_effect=decide) as judge:
             first = self.message(prompt, data={"quote": {"ref_type": "3", "svrid": "swap-original"}})
             self.plugin.on_message(first, self.ctx)
             self.wait_done()
             question = self.backend.texts[-1][1]
-            for word in ("小栗", "发一张照片", "随便画吧", "自创的脸"):
+            for word in ("小栗", "发一张照片", "长相交给我", "自创的脸"):
                 self.assertIn(word, question)
             self.plugin.on_message(self.message("随便画吧", sender="wxid_other"), self.ctx)
             self.plugin.on_message(self.message("不要随便画"), self.ctx)
@@ -1191,7 +1210,8 @@ class ImageGenerationTests(unittest.TestCase):
             self.assertFalse(self.server.calls)
             self.plugin.on_message(self.message("那就随便画吧"), self.ctx)
             self.wait_done()
-        self.assertEqual(judge.call_count, 2)
+        self.assertEqual(sum("任务范围" in call.args[1] or "待修改底图" in call.args[1]
+                             for call in judge.call_args_list), 2)
         args = self.server.calls[0]["arguments"]
         self.assertEqual(args["reference_images"], [str(target)])
         self.assertIn("小栗使用自创长相", args["prompt"])
@@ -1208,7 +1228,7 @@ class ImageGenerationTests(unittest.TestCase):
             self.wait_done()
             self.assertIn("叶小满可用的档案照", self.backend.texts[-1][1])
             self.assertIn("发一张照片", self.backend.texts[-1][1])
-            self.assertIn("随便画吧", self.backend.texts[-1][1])
+            self.assertIn("长相交给我", self.backend.texts[-1][1])
             _, other = self.reference_fixture("other-face", sender="wxid_other")
             self.plugin.on_message(self.message("", sender="wxid_other", type=3, data=other), self.ctx)
             self.wait_done()

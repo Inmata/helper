@@ -58,13 +58,6 @@ class MissingPortrait:
     names: tuple[str, ...]
     request: str
 
-    def question(self, *, receives_pictures):
-        free = ("用一张自创的脸完成换脸" if self.plan.edit and "脸" in self.request
-                else "按原要求画，长相由我自由发挥")
-        photo = "你可以发一张照片给我参考，也可以" if receives_pictures else "当前收不到图片，你可以"
-        return f"没找到{self.name}可用的档案照。{photo}回「随便画吧」，我就{free}。"
-
-
 class RoomPortraits:
     def __init__(self, room, candidates, max_bytes, room_aliases=()):
         self.room_aliases = room_aliases

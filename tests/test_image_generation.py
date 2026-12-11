@@ -813,7 +813,21 @@ class ImageGenerationTests(unittest.TestCase):
         receipt = self.members.connection().execute("SELECT source_id,status FROM reply_receipts WHERE kind='image'").fetchone()
         self.assertEqual(tuple(receipt), (source, "submitted"))
 
+    def bind_text_question(self):
+        from wxbot_framework.messaging.message import IdentifiedSubmission
+        send = self.backend.send_at_text
+        count = 0
+
+        def confirmed(room, body, members):
+            nonlocal count
+            send(room, body, members)
+            count += 1
+            return IdentifiedSubmission("text", str(7700000000000000000 + count))
+
+        return self.enterContext(patch.object(self.backend, "send_at_text", side_effect=confirmed))
+
     def test_format_clarification_resumes_original_request_and_reference(self):
+        self.bind_text_question()
         reference, _ = self.reference_fixture("source-picture")
         mention = {"is_at_self": True, "at_members": ["wxid_robot"], "quote": {"ref_type": "3", "svrid": "source-picture"}}
         original = self.message("@机器人\u2005生成这个故事", data=mention)
@@ -828,7 +842,9 @@ class ImageGenerationTests(unittest.TestCase):
         other = self.message("图片", sender="wxid_other")
         self.plugin.on_message(other, self.ctx)
         self.assertEqual(self.server.calls, [])
-        reply = self.message("图片", data={"quote": {"fromusr": "wxid_robot", "ref_type": "1", "text": question}})
+        own_question = next(iter(self.plugin.image_reply._format_questions.values()))[-1]
+        reply = self.message("图片", data={"quote": {"fromusr": "wxid_robot", "ref_type": "1",
+                                                      "text": question, "svrid": own_question.native_number}})
         self.plugin.on_message(reply, self.ctx)
         self.wait_done()
         self.assertEqual(self.backend.images, [(ROOM, PNG)])
@@ -1292,6 +1308,7 @@ class ImageGenerationTests(unittest.TestCase):
         self.assertEqual(self.backend.images, [(ROOM, PNG)])
 
     def test_missing_second_reference_asks_for_image_and_resumes_after_upload(self):
+        self.bind_text_question()
         first, _ = self.reference_fixture("person")
         self.reference_fixture("bystander", sender="wxid_other")
         self.plugin.on_message(self.message("/生图 把这两张图合在一起"), self.ctx)
@@ -1301,7 +1318,8 @@ class ImageGenerationTests(unittest.TestCase):
         self.assertIn("能把缺的图发到群里吗", question)
         second, _ = self.reference_fixture("clothes")
         self.plugin.on_message(self.message("/生图 补好了", data={
-            "quote": {"ref_type": "1", "fromusr": self.members.account, "text": question}
+            "quote": {"ref_type": "1", "fromusr": self.members.account, "text": question,
+                      "svrid": next(iter(self.plugin.image_reply._jobs.values())).question.native_number}
         }), self.ctx)
         self.wait_done()
         self.assertEqual(self.server.calls[0]["arguments"]["reference_images"], [str(first), str(second)])
@@ -1511,6 +1529,7 @@ class ImageGenerationTests(unittest.TestCase):
         self.assertEqual(self.server.calls[0]["arguments"]["reference_images"], [str(path)])
 
     def test_source_recovery_reconsiders_original_requirement_after_reply(self):
+        self.bind_text_question()
         paths = [self.portrait(self.knowledge.entity(ROOM, name, pinned=True)) for name in ("小枫", "小栗")]
         with patch.object(self.ctx._llm, "complete_json", side_effect=[
                 {"澄清问题": "你要用哪张图？"}, TimeoutError(),
@@ -1519,7 +1538,8 @@ class ImageGenerationTests(unittest.TestCase):
             self.wait_done()
             question = self.backend.texts[-1][1]
             self.plugin.on_message(self.message("用你照片档案库里面所有照片啊", data={
-                "quote": {"ref_type": "1", "fromusr": self.members.account, "text": question}}), self.ctx)
+                "quote": {"ref_type": "1", "fromusr": self.members.account, "text": question,
+                          "svrid": next(iter(self.plugin.image_reply._jobs.values())).question.native_number}}), self.ctx)
             self.wait_done()
         self.assertEqual(self.backend.images, [(ROOM, PNG)])
         self.assertEqual(self.server.calls[0]["arguments"]["reference_images"], list(map(str, paths)))
@@ -1541,6 +1561,7 @@ class ImageGenerationTests(unittest.TestCase):
         self.assertEqual(self.backend.images, [])
 
     def test_only_explicit_followup_can_replace_a_missing_quoted_picture(self):
+        self.bind_text_question()
         photo = self.portrait(self.knowledge.entity(ROOM, "小栗", pinned=True))
         result = {"绘图指令": "用本群档案照画合照", "档案照片": "全部", "群聊参考图数": 0,
                   "替换先前群图": True}
@@ -1551,7 +1572,8 @@ class ImageGenerationTests(unittest.TestCase):
             self.assertEqual(self.backend.images, [])
             question = self.backend.texts[-1][1]
             self.plugin.on_message(self.message("那张背景不用了，只用档案里现有的照片就好",
-                data={"quote": {"ref_type": "1", "fromusr": self.members.account, "text": question}}), self.ctx)
+                data={"quote": {"ref_type": "1", "fromusr": self.members.account, "text": question,
+                          "svrid": next(iter(self.plugin.image_reply._jobs.values())).question.native_number}}), self.ctx)
             self.wait_done()
         self.assertEqual(self.server.calls[0]["arguments"]["reference_images"], [str(photo)])
 
@@ -1699,12 +1721,14 @@ class ImageGenerationTests(unittest.TestCase):
         self.assertIn("未提交图片生成", self.backend.texts[-1][1])
 
     def test_only_requester_can_quote_the_question_to_continue_the_same_task(self):
+        self.bind_text_question()
         with patch.object(self.ctx._llm, "complete_json",
                           side_effect=[{"澄清问题": "图上选哪种动物？"}, {"绘图指令": "绿底水彩狐狸"}]) as model:
             self.plugin.on_message(self.message("/生图 做一张绿底的动物水彩卡"), self.ctx)
             self.wait_done()
             question = next(text for _, text in self.backend.texts if "图上选哪种动物" in text)
-            quote = {"quote": {"ref_type": "1", "fromusr": "wxid_robot", "text": question}}
+            quote = {"quote": {"ref_type": "1", "fromusr": "wxid_robot", "text": question,
+                               "svrid": next(iter(self.plugin.image_reply._jobs.values())).question.native_number}}
             self.assertFalse(self.plugin.image_reply.followup(self.message("狼", sender="wxid_other", data=quote),
                                                              self.ctx, "狼"))
             self.plugin.on_message(self.message("狐狸", data=quote), self.ctx)

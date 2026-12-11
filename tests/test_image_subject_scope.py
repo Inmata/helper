@@ -147,11 +147,11 @@ class ImageSubjectScope(unittest.TestCase):
         self.assertEqual(len(self.f.backend.images), len(examples))
         self.assertFalse(self.f.ctx._llm.plans)
 
-    def test_ambiguous_then_explicit_correction_in_contextual_or_legacy_turn(self):
+    def test_ambiguous_then_explicit_correction_keeps_the_original_request(self):
         first = "生成一张鲶鱼照片"
-        for i, (route, answer) in enumerate([("create", "动物鲶鱼的照片 不要关联鲶鱼这个人"),
-                                              ("legacy", "我要的是水里的那种，不要画成群友"),
-                                              ("legacy", "拍的是真鱼，保留照片风格")]):
+        for i, (route, answer) in enumerate([("image_provide", "动物鲶鱼的照片 不要关联鲶鱼这个人"),
+                                              ("image_provide", "我要的是水里的那种，不要画成群友"),
+                                              ("image_provide", "拍的是真鱼，保留照片风格")]):
             with self.subTest(route=route, answer=answer):
                 self.author = "wxid_follow" + str(i)
                 self.subject, self.route, self.prior = "unknown", "create", ""
@@ -234,7 +234,7 @@ class ImageSubjectScope(unittest.TestCase):
     def test_late_confirmation_resumes_the_current_subject_question(self):
         ticket = self.ask_with_delayed_receipt()
         ticket.confirm()
-        self.subject, self.route, self.prior = "independent", "legacy", "生成一张鲶鱼照片"
+        self.subject, self.route, self.prior = "independent", "image_provide", "生成一张鲶鱼照片"
         self.send("我要的是水里的那种，不要画成群友")
         self.assertEqual(len(self.draws), 1)
         self.assertIn("水里的那种", self.draws[0][0])
@@ -264,7 +264,7 @@ class ImageSubjectScope(unittest.TestCase):
     def test_followup_adding_a_real_reference_does_not_submit_text_only(self):
         self.subject = "unknown"
         self.send("生成一张鲶鱼照片")
-        self.subject, self.route = "independent", "legacy"
+        self.subject, self.route = "independent", "image_provide"
         self.send("是真鱼，按上一张图片画")
         self.assertFalse(self.draws)
         self.assertEqual(len(self.judged), 1)

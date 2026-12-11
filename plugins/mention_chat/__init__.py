@@ -663,14 +663,28 @@ class Plugin:
         if game and self.is_move(clean_query, game):
             return
         frame_plan = None
+        image_input = None
         explicit_elsewhere = bool(message.data.get("at_members") and self.members.account not in message.data["at_members"])
         if (self.contextual_routing and (self.contextual_rooms is None or message.chat_id in self.contextual_rooms) and self.actions is not None and turns is not None and not message.is_self
                 and not explicit_elsewhere and clean_query and len(clean_query)<=190 and not is_control(message.text)
                 and not turns.active(message) and not turns.claimed(message)
                 and (source or not addressed_elsewhere(message) or message.data.get("quote"))
                 and has_anchor(self.members, message, source,self.aliases)):
+            image_input = self.image_reply.waiting_input(message, ctx, directed=bool(source))
             snapshot = self.members.conversation_snapshot(message)
+            if image_input:
+                binding = ("number_mismatch" if image_input.question.native_number else "number_unconfirmed") if (
+                    image_input.relation == "unbound") else image_input.relation
+                ctx.logger.info("生图追问核验：消息=%s 任务=%s 结果=%s", snapshot.anchor_id,
+                                image_input.job.filename if image_input.job else "format", binding)
             scene = build_scene(self.members, message, snapshot, clean_query, source,self.aliases)
+            tied = image_input is not None and image_input.relation == "quoted"
+            if scene and image_input and image_input.relation != "unbound":
+                scene.state["当前等待用户回答的生图任务"] = image_input.facts()
+                if tied:
+                    # This native id came from the very send that asked the question.
+                    # Text/history is context, not an alternate proof for this action.
+                    scene = replace(scene, explicit=True, quote_missing=False)
             if message.data.get("quote") and (scene is None or scene.quote_missing):
                 # A quote that cannot be bound to this room/session/generation cannot authorize a tool.
                 if source not in ("structural","typed","nickname"):
@@ -699,6 +713,9 @@ class Plugin:
                 def interpret():
                     return decide_frame(scene,self._context_judge(ctx))
                 frame_plan=self.frame_cache.read(key,interpret)
+                if image_input and frame_plan.mode != "image_input":
+                    ctx.logger.info("生图追问未续接：消息=%s 分流=%s 原因=%s",
+                                    snapshot.anchor_id, frame_plan.mode, frame_plan.reason)
                 if not self.members.snapshot_is_current(snapshot):
                     emit("frame_exit", source_id=snapshot.anchor_id, result="snapshot_expired")
                     return
@@ -725,6 +742,42 @@ class Plugin:
                     message=replace(message,data={**message.data,"_contextual_frame":frame_plan})
                     if frame_plan.mode=="paused":
                         self._decision_pause(message,ctx,snapshot)
+                        return
+                    if frame_plan.mode == "image_input":
+                        action = frame_plan.reason
+                        if action == "new":
+                            result, selected = ("new", None) if self.image_reply.waiting_is_current(image_input, message, ctx) else ("no_longer_waiting", None)
+                        else:
+                            result, selected = self.image_reply.use_waiting_input(image_input, message, ctx, clean_query,
+                                                                                 action, cold=self.cold)
+                        ctx.logger.info("生图追问处理：消息=%s 建议=%s 判定=%s", snapshot.anchor_id, action, result)
+                        if result in ("new", "replace"):
+                            independent = replace(message, data={**message.data, "quote": {}})
+                            queued = self.image_reply.request(independent, ctx, clean_query, mode="create", cold=self.cold,
+                                                              recovery_epoch=image_input.question.epoch,
+                                                              recovery_refs=(image_input.question.native_number,))
+                            ctx.logger.info("生图独立任务处理：消息=%s 是否入队=%s", snapshot.anchor_id, bool(queued))
+                            return
+                        if selected:
+                            message, original, mode = selected
+                            if mode == "create":
+                                self.image_reply.request(message, ctx, original, mode=mode, cold=self.cold,
+                                                         recovery_epoch=image_input.question.epoch,
+                                                         recovery_refs=(image_input.question.native_number,))
+                                return
+                            yield from self._reply_turn(message, ctx, original + "\n请写成文字。", game, turns=turns, source="format")
+                            return
+                        if result in ("queued", "cancel", "status"):
+                            return
+                        facts = {"未处理原因": {"missing_required_input": "必要的参考图或主体尚未提供，需要本人确认",
+                                               "no_longer_waiting": "原先等待补充的生图任务已经变化或取消",
+                                               "not_queued": "这次没有成功加入绘图队列",
+                                               "cancel_format": "原先等待选择图片或文字的任务已经取消",
+                                               "replace_blocked": "原任务已取消；新图还缺必要素材，尚未开始",
+                                               "incompatible": "没有收到这个任务需要的内容"}.get(result, "无法确认原生图任务")}
+                        reply_in_voice(ctx, message, intent="说明没有开始画图的原因，并在需要时问一句最必要的问题",
+                                       facts=facts, delivery_guard=lambda: self._delivery_guard(
+                                           message, ctx.response_guard, snapshot, ctx.personality(message)))
                         return
                     if frame_plan.mode in ("text_input","field_input"):
                         self._answer_input(message,ctx,clean_query,frame_plan,snapshot,turns)
@@ -795,7 +848,7 @@ class Plugin:
                         return
                 else:
                     frame_plan=None
-        answer = None if frame_plan else self.image_reply.format_answer(message, ctx, clean_query, source)
+        answer = None if frame_plan or image_input else self.image_reply.format_answer(message, ctx, clean_query, source)
         if answer:
             message, original, mode = answer
             if mode == "create":
@@ -816,7 +869,7 @@ class Plugin:
         depth = 0
         if frame_plan:
             chat_answer = True
-        if not chat_answer and not message.is_self:
+        if not chat_answer and not message.is_self and image_input is None:
             if ((eligible and self.image_reply.archive_followup(message, ctx, clean_query, cold=self.cold))
                     or self.image_reply.followup(message, ctx, clean_query, addressed=directed, cold=self.cold)):
                 if turns is not None:
@@ -874,7 +927,7 @@ class Plugin:
                     return
             else:
                 if (action.mode in ("create", "edit") and recent_job and
-                        self.image_reply.followup(message, ctx, clean_query, addressed=True, can_revise=True,
+                        image_input is None and self.image_reply.followup(message, ctx, clean_query, addressed=True, can_revise=True,
                                                   cold=self.cold)):
                     return
                 edit_job = (recent_job if action.mode == "edit" and recent_job and

@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from wxbot_framework.commands import is_control
 from wxbot_framework.conversation.members import SnapshotExpired
+from wxbot_framework.conversation.outbound import native_key
 from wxbot_framework.conversation.mention_tools import _within
 from wxbot_framework.conversation.turns import FOLLOW_SECONDS, PHOTO_TOPIC, judge_turn, turn_key
 from wxbot_framework.integrations.jev import JevError
@@ -19,6 +20,7 @@ from wxbot_framework.integrations.magpie_images import MagpieImageRejectedError,
 from wxbot_framework.integrations.magpie_tools import MagpieToolsError, MagpieToolsUnavailableError
 from wxbot_framework.integrations.reply_budget import CURRENT, ReplyBudget
 from wxbot_framework.messaging.mentions import addressed_elsewhere, strip_at_labels
+from wxbot_framework.messaging.message import IdentifiedSubmission
 from wxbot_framework.messaging.text_receipts import PendingText
 from wxbot_framework.recent_images import ImageRecord, RECENT_IMAGES, READY
 from .portraits import MAX_REFERENCES, MissingPortrait
@@ -27,6 +29,7 @@ from .image_plan import (CHAT_PHOTO_SOURCE, ImageProfiles, SubjectQuestion, fall
 
 TASK_SECONDS = 300
 RECEIPT_SECONDS = 25
+QUOTE_CONFIRMATION_WAIT = 1.5
 PLAN_SECONDS = 75
 SOURCE_SECONDS = 15
 OUTPUT_DIR = Path(__file__).resolve().parents[2] / ".runtime" / "generated_images"
@@ -48,11 +51,31 @@ FREE_PORTRAIT = re.compile(
     r"(?:吧|就行|也行|可以)?[\s。！!]*")
 
 
-@dataclass(frozen=True)
+@dataclass
 class ImageQuestion:
     wording: str
     receipt: object
+    epoch: int = 0
     sent_at: float = field(default_factory=time.monotonic)
+    native_number: str = field(default="", init=False)
+    _number_ready: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
+
+    def __post_init__(self):
+        if isinstance(self.receipt, PendingText):
+            self.receipt.on_server_confirmation(self._bind_number)
+        elif isinstance(self.receipt, IdentifiedSubmission) and self.receipt.kind == "text":
+            self._bind_number(self.receipt.native_message_id)
+
+    def _bind_number(self, number):
+        self.native_number = native_key(number)
+        self._number_ready.set()
+
+    def confirms_quote(self, number, text):
+        if number and not self.native_number and isinstance(self.receipt, PendingText):
+            # Text is only an inexpensive filter on waiting, never proof of identity.
+            if strip_at_labels(text).strip() == self.wording.strip():
+                self._number_ready.wait(QUOTE_CONFIRMATION_WAIT)
+        return bool(number and number == self.native_number)
 
     @property
     def confirmed_text(self):
@@ -110,6 +133,28 @@ class ImageJob:
     @property
     def question_text(self):
         return self.question.confirmed_text if self.question else ""
+
+
+@dataclass(frozen=True)
+class ImageInput:
+    owner: tuple
+    question: ImageQuestion
+    prompt: str
+    kind: str
+    relation: str
+    job: ImageJob | None = None
+    format_entry: tuple | None = None
+
+    def facts(self):
+        prior = self.job
+        return {
+            "当前请求": self.prompt[:500],
+            "此前补充": [text[:230] for text in prior.revisions[-4:]] if prior else [],
+            "机器人追问": self.question.wording[:240],
+            "待解决": prior.failure[:240] if prior else "选择图或文字",
+            "约束": self.kind,
+            "与当前发言的关联": "同一发起人明确引用此追问" if self.relation == "quoted" else "同一发起人，但未引用；必须结合最新原话判断",
+        }
 
 
 class ImageReply:
@@ -201,7 +246,7 @@ class ImageReply:
         except SnapshotExpired:
             return None
 
-    def status(self, message, ctx, text):
+    def status(self, message, ctx, text, *, known_job=None):
         member = message.session_id, message.chat_id, message.sender_id
         with self._lock:
             job = self._jobs.get(member)
@@ -213,8 +258,9 @@ class ImageReply:
         try:
             with job.guard():
                 pass
-            related = _within(lambda: ctx.jev.noul({"当前话语": text, "原生图要求": job.prompt}, [question], timeout=2)[0],
-                              2, self.stopped) >= 0.8
+            related = job is known_job if known_job is not None else _within(
+                lambda: ctx.jev.noul({"当前话语": text, "原生图要求": job.prompt}, [question], timeout=2)[0],
+                2, self.stopped) >= 0.8
         except SnapshotExpired:
             return False
         except (JevError, ValueError, TimeoutError):
@@ -226,7 +272,7 @@ class ImageReply:
             if self._jobs.get(member) is not job:
                 return True
             can_resume = job.stage in ("failed", "expired") and job.task_id
-            retry = text.strip(" ？?！!。") in ("重试", "再试一次") or "重试" in text
+            retry = known_job is None and (text.strip(" ？?！!。") in ("重试", "再试一次") or "重试" in text)
             resuming = retry and can_resume and member not in self._members and len(self._members) < 3
             if resuming:
                 job.deadline = time.monotonic() + TASK_SECONDS
@@ -292,23 +338,118 @@ class ImageReply:
                 pass
         return previous, just_delivered
 
-    def format_answer(self, message, ctx, text, source):
+    def waiting_input(self, message, ctx, *, directed):
+        owner = turn_key(message)
+        with self._lock:
+            job = self._jobs.get(owner)
+            fmt = self._format_questions.get(owner)
+            question = job.question if job and job.stage == "needs_input" else None
+            if not question:
+                job = None
+                question = fmt[-1] if fmt else None
+        if not question or self.stopped.is_set():
+            return None
+        cutoff = job.clarification_until if job else question.sent_at + TASK_SECONDS
+        if not question.sent_at <= message.received_at <= cutoff or time.monotonic() >= cutoff:
+            return None
+        quote = message.data.get("quote") or {}
+        if quote:
+            if str(quote.get("ref_type")) != "1" or ctx.members.account not in (quote.get("chatusr"), quote.get("fromusr")):
+                return None
+            number = native_key(quote.get("svrid"))
+            relation = "quoted" if question.confirms_quote(number, quote.get("text") or "") else "unbound"
+        elif not directed and addressed_elsewhere(message):
+            return None
+        else:
+            relation = "unquoted" if question.native_number or question.confirmed_text else "unbound"
+        if job:
+            kind = ("缺必需参考图" if job.missing_reference or job.required_references > len(job.references)
+                    else "等可选人物资料" if job.portrait_question else "等选画面主体" if job.subject_question
+                    else "等创作要求")
+        else:
+            kind = "等选图或文字"
+        return ImageInput(owner, question, job.prompt if job else fmt[1], kind, relation, job, None if job else fmt)
+
+    def waiting_is_current(self, item, message, ctx):
+        if not item or turn_key(message) != item.owner:
+            return False
+        job = item.job
+        question = item.question
+        if not ctx.members.turns.recovery_current(
+                message.chat_id, question.epoch, {question.native_number, native_key(message.data.get("native_message_id"))},
+                strict=False):
+            return False
+        with self._lock:
+            current = (self._jobs.get(item.owner) is job and job.stage == "needs_input" and job.question is question
+                       and not job.cancelled.is_set() and time.monotonic() < job.clarification_until) if job else (
+                           self._format_questions.get(item.owner) is item.format_entry
+                           and time.monotonic() < question.sent_at + TASK_SECONDS)
+        if not current or self.stopped.is_set():
+            return False
+        try:
+            with (job.guard if job else item.format_entry[2])():
+                return True
+        except SnapshotExpired:
+            return False
+
+    def use_waiting_input(self, item, message, ctx, text, action, *, cold=None):
+        if not item or item.relation == "unbound" or not self.waiting_is_current(item, message, ctx):
+            return "no_longer_waiting", None
+        job = item.job
+        if action == "status" and job:
+            return ("status" if self.status(message, ctx, text, known_job=job) else "no_longer_waiting"), None
+        if action in ("cancel", "replace", "replace_blocked"):
+            with self._lock:
+                if job and self._jobs.get(item.owner) is job and job.stage == "needs_input":
+                    job.cancelled.set()
+                    job.stage = "cancelled"
+                    job.failure = ""
+                elif not job and self._format_questions.get(item.owner) is item.format_entry:
+                    self._format_questions.pop(item.owner)
+                else:
+                    return "no_longer_waiting", None
+            if action == "cancel":
+                if not job:
+                    return "cancel_format", None
+                self._notify(job, message, ctx, {"本次操作": "已取消等待补充的原生图任务"}, stages=("cancelled",))
+            return action, None
+        if action in ("picture", "words") and not job:
+            result = self.format_answer(message, ctx, text, "format", selected="图" if action == "picture" else "文字",
+                                        exact_entry=item.format_entry)
+            return ("format" if result else "no_longer_waiting"), result
+        if action not in ("provide", "delegate", "portrait_fiction", "revise_sources") or not job:
+            return "incompatible", None
+        if action == "delegate" and (job.missing_reference or job.required_references > len(job.references)
+                                      or job.portrait_question or job.subject_question):
+            # Delegating design cannot fill a required image or consent to changing the subject.
+            return "missing_required_input", None
+        if job.portrait_question and action != "portrait_fiction":
+            return "missing_required_input", None
+        if action == "portrait_fiction" and not job.portrait_question:
+            return "incompatible", None
+        # When the answer provides or explicitly changes source material, the regular image
+        # planner revalidates actual available files and preserves mandatory references.
+        queued = self.request(message, ctx, job.prompt, cold=cold, prior=job, supplement=text,
+                              portrait_answer=(job.portrait_question.name, None) if action == "portrait_fiction" else None)
+        return ("queued" if queued else "not_queued"), None
+
+    def format_answer(self, message, ctx, text, source, *, selected=None, exact_entry=None):
         key = turn_key(message)
         with self._lock:
             pending = self._format_questions.get(key)
-        if pending is None or message.is_self:
+        if pending is None or message.is_self or (exact_entry is not None and pending is not exact_entry):
             return None
         original, prompt, guard, question = pending
         asked_text = question.confirmed_text
         quote = message.data.get("quote") or {}
         if quote and (ctx.members.account not in (quote.get("fromusr"), quote.get("chatusr"))
-                      or strip_at_labels(quote.get("text") or "") != asked_text):
+                      or not question.confirms_quote(native_key(quote.get("svrid")), quote.get("text") or "")):
             return None
         if not source and (message.data.get("at_members") or message.text.lstrip().startswith("@")):
             return None
         choice = re.fullmatch(r"(?:我想要|我要|要|请|就)?(?:画成|做成|生成|写成)?(图片|图|文字)(?:版|就行|就好|吧)?",
                               text.strip(" ！!。"))
-        if not choice:
+        if not selected and not choice:
             if source:
                 with self._lock:
                     self._format_questions.pop(key, None)
@@ -316,6 +457,8 @@ class ImageReply:
         if not asked_text:
             return None
         with self._lock:
+            if self._format_questions.get(key) is not pending:
+                return None
             self._format_questions.pop(key, None)
         if not 0 <= message.received_at - question.sent_at <= TASK_SECONDS:
             return None
@@ -325,7 +468,7 @@ class ImageReply:
         except SnapshotExpired:
             return None
         data = {**message.data, "quote": original.data.get("quote")}
-        mode = "text" if choice[1] == "文字" else "create"
+        mode = "text" if (selected or choice[1]) == "文字" else "create"
         ctx.logger.info("生图形式确认：消息=%s 原消息=%s 动作=%s", ctx.members.message_id(message),
                         ctx.members.message_id(original), mode)
         return replace(message, data=data), prompt, mode
@@ -381,7 +524,8 @@ class ImageReply:
             if job.subject_question and is_control(message.text):
                 return False  # A fresh command does not answer which subject the old requester meant.
             author_is_bot = ctx.members.account in (quote.get("fromusr"), quote.get("chatusr"))
-            quoted_question = author_is_bot and strip_at_labels(quote.get("text") or "").strip() == job.question_text
+            quoted_question = author_is_bot and job.question.confirms_quote(
+                native_key(quote.get("svrid")), quote.get("text") or "")
             picture = quote.get("ref_type") == "3"
             missing_picture = (job.portrait_question or job.material_question
                                or len(job.references) < max(1, job.required_references))
@@ -453,7 +597,7 @@ class ImageReply:
                      supplement="已补发照片", portrait_answer=(job.portrait_question.name, record))
 
     def request(self, message, ctx, prompt, *, mode="command", cold=None, prior=None, supplement="", previous_prompt="",
-                edit_job=None, portrait_answer=None, raw_create=False):
+                edit_job=None, portrait_answer=None, raw_create=False, recovery_epoch=None, recovery_refs=()):
         if message.is_self or self.stopped.is_set() or (cold is not None and cold.active(message)):
             return
         try:
@@ -465,11 +609,12 @@ class ImageReply:
         job = None
         turns = getattr(ctx.members,"turns",None)
         epoch = getattr(turns,"recovery_epoch",None)
-        accepted_epoch = epoch(message.chat_id) if callable(epoch) else None
+        accepted_epoch = (recovery_epoch if recovery_epoch is not None else
+                          prior.question.epoch if prior and prior.question else epoch(message.chat_id)) if callable(epoch) else None
         current = getattr(turns,"recovery_current",None)
-        from wxbot_framework.conversation.outbound import native_key
         refs = set(filter(None,(native_key(message.data.get("native_message_id")),
-                                native_key((message.data.get("quote") or {}).get("svrid")))))
+                                native_key((message.data.get("quote") or {}).get("svrid")),
+                                prior.question.native_number if prior and prior.question else "", *recovery_refs)))
 
         @contextmanager
         def guard():
@@ -505,7 +650,7 @@ class ImageReply:
             result = ctx.reply_at(message, text, delivery_guard=ask_guard) if text else None
             if result or isinstance(result, PendingText):
                 with self._lock:
-                    self._format_questions[member] = (message, prompt, guard, ImageQuestion(text, result))
+                    self._format_questions[member] = (message, prompt, guard, ImageQuestion(text, result, accepted_epoch or 0))
                     if len(self._format_questions) > 64:
                         self._format_questions.popitem(last=False)
             return
@@ -651,6 +796,7 @@ class ImageReply:
 
                 self._notify(job, message, ctx, receipt, stages=("queued", "reference", "planning", "submitting", "waiting"),
                              receipt_deadline=receipt_deadline, once=True)
+        return True
 
     def _finish(self, job):
         with self._lock:
@@ -784,9 +930,10 @@ class ImageReply:
                         facts["确认类型"] = "画面主体"
                     text = self._status.compose(job.message, job.ctx, facts,
                                                 personality=job.personality, guard=job.guard)
+                epoch = job.ctx.members.turns.recovery_epoch(job.message.chat_id)
                 result = job.ctx.reply_at(job.message, text, delivery_guard=job.guard) if text else None
                 if result or isinstance(result, PendingText):
-                    job.question = ImageQuestion(text, result)
+                    job.question = ImageQuestion(text, result, epoch)
                 if not result:
                     reason = ("未取得合格问句" if not text else
                               "等待发送回执" if isinstance(result, PendingText) else "发送未确认")

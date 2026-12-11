@@ -22,7 +22,7 @@ from wxbot_framework.integrations.reply_budget import CURRENT, ReplyBudget
 from wxbot_framework.messaging.mentions import addressed_elsewhere, strip_at_labels
 from wxbot_framework.messaging.message import IdentifiedSubmission
 from wxbot_framework.messaging.text_receipts import PendingText
-from wxbot_framework.recent_images import ImageRecord, RECENT_IMAGES, READY
+from wxbot_framework.recent_images import ImageRecord, QuotedImage, RECENT_IMAGES, READY
 from .portraits import MAX_REFERENCES, MissingPortrait
 from .image_plan import (CHAT_PHOTO_SOURCE, ImageProfiles, SubjectQuestion, fallback_image, image_sources, prepare_image,
                          select_image_sources, uses_previous_picture)
@@ -38,6 +38,10 @@ PAIR_HINT = re.compile(r"(?:这|那|上面|前面|刚(?:刚|才)?发)(?:的)?[�
 FIRST_IMAGE = re.compile(r"第\s*[一1]\s*[张幅]|图\s*[一1](?!\d)")
 SECOND_IMAGE = re.compile(r"第\s*[二2]\s*[张幅]|图\s*[二2](?!\d)")
 RECENT_REFERENCE = re.compile(r"(?:我|刚(?:刚|才)?|我刚(?:刚|才)?)发(?:过)?[的那这一]")
+ADDITIONAL_REFERENCE = re.compile(
+    r"(?:和|跟|与|加上|配上|结合|合并|同时用).{0,14}(?:我|刚(?:刚|才)?)发"
+    r"|(?:我|刚(?:刚|才)?|我刚(?:刚|才)?)发(?:过)?的?(?:另|那)(?:一)?[张幅]")
+
 EDIT_HINT = re.compile(r"这[张幅个].{0,8}(?:图|照)?.{0,8}(?:改|换|调整|重绘|去掉|保留)|"
                        r"(?:改|换|调整|重绘|纠正|修复).{0,12}(?:这[张幅]|原图)|"
                        r"^(?:请|帮我|给我)?(?:把|给|只)?(?:改图|(?:改|换|调整)(?:一下|个)?(?:背景|画风)|"
@@ -144,6 +148,7 @@ class ImageInput:
     relation: str
     job: ImageJob | None = None
     format_entry: tuple | None = None
+    quoted_image: QuotedImage | None = None
 
     def facts(self):
         prior = self.job
@@ -153,7 +158,9 @@ class ImageInput:
             "机器人追问": self.question.wording[:240],
             "待解决": prior.failure[:240] if prior else "选择图或文字",
             "约束": self.kind,
-            "与当前发言的关联": "同一发起人明确引用此追问" if self.relation == "quoted" else "同一发起人，但未引用；必须结合最新原话判断",
+            "与当前发言的关联": {"quoted": "同一发起人明确引用此追问",
+                               "picture": "同一发起人引用一张已核实的图片；需判断是否用来补原任务"
+                               }.get(self.relation, "同一发起人，但未引用；必须结合最新原话判断"),
         }
 
 
@@ -338,7 +345,7 @@ class ImageReply:
                 pass
         return previous, just_delivered
 
-    def waiting_input(self, message, ctx, *, directed):
+    def waiting_input(self, message, ctx, *, directed, image_quote=None):
         owner = turn_key(message)
         if self.stopped.is_set():
             return None
@@ -357,6 +364,17 @@ class ImageReply:
         candidates.sort(key=lambda item: item[0].sent_at, reverse=True)
         question, _, job, fmt = candidates[0]
         quote = message.data.get("quote") or {}
+        if image_quote is not None:
+            if not (directed and image_quote.bindable):
+                return None
+            for question, _, job, fmt in candidates:
+                if not job or not (question.native_number or question.confirmed_text):
+                    continue
+                missing_base = job.missing_reference or job.required_references > len(job.references)
+                if missing_base or job.portrait_question or job.material_question:
+                    kind = "缺必需参考图" if missing_base or job.material_question else "等可选人物资料"
+                    return ImageInput(owner, question, job.prompt, kind, "picture", job, quoted_image=image_quote)
+            return None
         if quote:
             if str(quote.get("ref_type")) != "1" or ctx.members.account not in (quote.get("chatusr"), quote.get("fromusr")):
                 return None
@@ -407,6 +425,17 @@ class ImageReply:
         if not item or item.relation == "unbound" or not self.waiting_is_current(item, message, ctx):
             return "no_longer_waiting", None
         job = item.job
+        if item.quoted_image is not None and action in ("provide", "revise_sources"):
+            asset = item.quoted_image
+            if job.portrait_question:
+                if asset.status != READY or item.kind != "等可选人物资料":
+                    return "missing_required_input", None
+                portrait = (job.portrait_question.name, asset.record)
+                queued = self.request(message, ctx, job.prompt, cold=cold, prior=job, supplement=text, portrait_answer=portrait,
+                                      image_quote=asset)
+            else:
+                queued = self.request(message, ctx, job.prompt, cold=cold, prior=job, supplement=text, image_quote=asset)
+            return ("queued" if queued else "not_queued"), None
         if action == "status" and job:
             return ("status" if self.status(message, ctx, text, known_job=job) else "no_longer_waiting"), None
         if action in ("cancel", "replace", "replace_blocked"):
@@ -670,6 +699,20 @@ class ImageReply:
         if "group.image.send" not in ctx.capabilities:
             inform({"原因": "当前微信连接不支持发图，本次未受理"})
             return
+        current_image = None
+        if image_quote is not None:
+            source_quote = message.data.get("quote") or {}
+            current_image = RECENT_IMAGES.resolve_quote(ctx.members, message.chat_id, source_quote, snapshot.anchor_time,
+                                                        message.received_at)
+            if not (current_image.bindable and current_image.native_id == image_quote.native_id
+                    and current_image.generation == image_quote.generation):
+                inform({"引用素材": current_image.fact if not current_image.bindable else "本次引用图已发生变化，未开始编辑"})
+                return
+            if portrait_answer is not None:
+                if current_image.status != READY:
+                    inform({"引用素材": current_image.fact})
+                    return
+                portrait_answer = (portrait_answer[0], current_image.record)
         quote = (prior.message if portrait_answer is not None else message).data.get("quote") or {}
         if prior and prior.required_references == 2 and prior.stage == "needs_input" and quote.get("ref_type") != "3":
             original_quote = prior.message.data.get("quote") or {}
@@ -678,8 +721,11 @@ class ImageReply:
         quoted = quote.get("ref_type") == "3"
         text = supplement or prompt
         edit = mode == "edit" or bool((prior is None or quoted) and EDIT_HINT.search(text))
+        mentioned_another = quoted and RECENT_REFERENCE.search(text)
+        if image_quote is not None and image_quote.record.sender == message.sender_id:
+            mentioned_another = mentioned_another and ADDITIONAL_REFERENCE.search(text)
         paired = bool(PAIR_HINT.search(text) or (FIRST_IMAGE.search(text) and SECOND_IMAGE.search(text))
-                      or (quoted and RECENT_REFERENCE.search(text)))
+                      or mentioned_another)
         previous_image = not paired and uses_previous_picture(prompt)
         required_references = max(2 if paired else int(quoted or edit or previous_image),
                                   prior.required_references if prior else 0)
@@ -697,19 +743,20 @@ class ImageReply:
                                                within=120) if required_references == 2 or not quoted else ()
             if quoted:
                 RECENT_IMAGES.restore_sent(ctx.members, message.chat_id, quote=quote, source_id=ctx.members.message_id(message))
-                if image_quote is not None:
-                    current_image = RECENT_IMAGES.resolve_quote(ctx.members, message.chat_id, quote, snapshot.anchor_time)
-                    if (not current_image.bindable or current_image.native_id != image_quote.native_id
-                            or current_image.generation != image_quote.generation):
-                        inform({"引用素材": current_image.fact})
-                        return
+                if current_image is not None:
                     primary = current_image.record
                 else:
                     primary = RECENT_IMAGES.quoted(message.chat_id, svrid=quote.get("svrid") or "",
                                                    md5=quote.get("image_md5") or "", members=ctx.members)
                 missing_reference = primary is None
                 references = (primary,) if primary else ()
-                if primary and required_references == 2:
+                supplementing = (image_quote is not None and prior and prior.references and not prior.missing_reference
+                                and prior.required_references > len(prior.references))
+                if primary and supplementing:
+                    # A second supplied image fills the open slot; the already-confirmed base stays first.
+                    references = (*prior.references, *(item for item in references
+                                   if item.native_message_id != prior.references[0].native_message_id))
+                elif primary and required_references == 2:
                     references += tuple(record for record in candidates if record.key != primary.key)[-1:]
             elif previous_image:
                 references = recent_pictures[-1:]

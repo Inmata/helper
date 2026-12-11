@@ -26,7 +26,7 @@ class QuotedImageContracts(TestCase):
         self.f = case.f
         self.f.service.outbound = self.f.members.outbound
         self.sequence = 3300
-        self.route, self.mandate = "edit", True
+        self.route, self.mandate, self.legacy_votes = "edit", True, False
         self.plan_calls = []
         original_choice = self.f.ctx._jev.choices
         original_noul = self.f.ctx._jev.noul
@@ -49,6 +49,8 @@ class QuotedImageContracts(TestCase):
             return original_choice(state, questions, **options)
 
         def noul(state, questions, **options):
+            if self.legacy_votes and "当前艾特正文" in state and len(questions) >= 5:
+                return [0.99, 0.99] + [0.01] * (len(questions) - 2)
             if "拟发送的回答" in state:
                 return [0.01] * len(questions)
             if "拟发送回复" in state and len(questions) == 2:
@@ -68,14 +70,19 @@ class QuotedImageContracts(TestCase):
             return "保留原人物时，可以先只调背景色。"
 
         self.enterContext(patch.object(self.f.ctx._llm, "complete_text", side_effect=output))
-        self.enterContext(patch.object(self.f.ctx._llm, "complete_json",
-                                       return_value={"绘图指令": "按委托局部修改，保留原服饰。", "参考图": "I1"}))
+        def make_plan(system, body, **options):
+            data = json.loads(body)
+            request = data.get("任务", {})
+            description = "；".join(filter(None, [request.get("本次请求", ""), *request.get("已收到的补充", [])]))
+            return {"绘图指令": description or "按委托局部修改，保留原服饰。", "参考图": "I1"}
+
+        self.enterContext(patch.object(self.f.ctx._llm, "complete_json", side_effect=make_plan))
 
     def sequence_next(self):
         self.sequence += 1
         return self.sequence
 
-    def picture(self, number=BASE, *, sender=B, status="ready", digest=DIGEST, room=ROOM):
+    def picture(self, number=BASE, *, sender=B, status="ready", digest=DIGEST, room=ROOM, publish=True):
         # Bytes are the suite's synthetic PNG; no files from any chat or archive.
         path = self.f.root / f"fixture-{number}-{sender}.png"
         path.write_bytes(fixtures.images.PNG)
@@ -84,12 +91,13 @@ class QuotedImageContracts(TestCase):
                    "image_metadata": {"md5": digest}, "dispatch_to_plugins": False,
                    "sequence": self.sequence_next()}
         RECENT_IMAGES.note(details)
-        self.case.ingress.submit(Message("", room, sender_id=sender, is_group=True, type=3,
-                                         session_id=self.f.backend.session_id, sequence=details["sequence"], data=details))
+        if publish:
+            self.case.ingress.submit(Message("", room, sender_id=sender, is_group=True, type=3,
+                                             session_id=self.f.backend.session_id, sequence=details["sequence"], data=details))
         return path
 
     def ask(self, sentence, *, at=True, number=BASE, ref_type="3", at_sender=A, owner=B, quoted_room=ROOM,
-            with_quote=True, digest=DIGEST):
+            with_quote=True, digest=DIGEST, wait=True):
         sequence = self.sequence_next()
         data = {"native_message_id": str(7483257944120080000 + sequence),
                 "at_members": [BOT] if at else [], "is_at_self": at}
@@ -99,7 +107,8 @@ class QuotedImageContracts(TestCase):
         request = Message(("@a姐 " if at else "") + sentence, ROOM, sender_id=at_sender, is_group=True,
                           session_id=self.f.backend.session_id, sequence=sequence, data=data)
         self.case.ingress.submit(request)
-        self.f.wait_done()
+        if wait:
+            self.f.wait_done()
         return request
 
     def assets(self):
@@ -189,3 +198,124 @@ class QuotedImageContracts(TestCase):
         self.assertEqual([], self.assets())
         self.assertRegex(self.reply_text(), r"文件|原图|底图|图片")
         self.assertNotRegex(self.reply_text(), r"不能修图|没有绘图工具")
+
+    def test_a_legacy_suggestion_cannot_undo_a_current_no_mandate_vote(self):
+        self.picture()
+        self.route, self.mandate, self.legacy_votes = "legacy", False, True
+        self.ask("只问原理：这张图一般怎么擦掉右上角文字，才能不伤背景？")
+        self.assertEqual([], self.assets())
+        self.assertIn("可以先只调背景色", self.reply_text())
+
+    def test_the_currently_downloading_picture_is_taken_only_after_that_exact_file_lands(self):
+        self.picture(status="pending", publish=False)
+        self.picture(OTHER)
+        self.ask("能帮我把这张图片的背景换成深蓝吗？", wait=False)
+        self.assertFalse(self.assets())
+        original = self.picture()
+        self.f.wait_done()
+        self.assertEqual([{str(original)}], self.assets())
+
+    def test_the_requesters_own_quoted_image_works_with_an_unrelated_nearby_image(self):
+        original = self.picture(sender=A)
+        self.picture(OTHER)
+        self.ask("把这张我发的图调暖色", owner=A)
+        self.assertEqual([{str(original)}], self.assets())
+
+    def test_a_new_generation_does_not_reuse_the_same_number_from_cleared_history(self):
+        self.picture()
+        self.f.members.clear(ROOM)
+        self.picture(OTHER)
+        self.ask("请改一下原图的背景")
+        self.assertFalse(self.assets())
+        self.assertRegex(self.reply_text(), r"原图|底图|引用")
+
+    def test_matching_number_with_incorrect_supplier_does_not_use_the_other_file(self):
+        self.picture()
+        self.ask("把这张图裁方形", owner="wxid_unrelated")
+        self.assertFalse(self.assets())
+        self.assertRegex(self.reply_text(), r"原图|底图|引用")
+
+    def test_missing_typed_source_does_not_choose_a_recent_group_picture_for_the_user(self):
+        self.picture()
+        self.ask("把刚才那张图换个浅色背景", with_quote=False)
+        self.assertFalse(self.assets())
+        self.assertRegex(self.reply_text(), r"哪张|引用|要改")
+
+    def waiting_for_base(self):
+        self.ask("/生图 参考上图画蓝色纸风筝，保留原构图", with_quote=False)
+        self.assertFalse(self.assets())
+        self.assertRegex(self.reply_text(), r"底图|原图|参考图|图片|那张图")
+
+    def test_author_supplying_missing_source_updates_old_job_once(self):
+        self.waiting_for_base()
+        original = self.picture()
+        self.route = "image_revise_sources"
+        request = self.ask("原来那张，就用这个")
+        self.case.ingress.submit(replace(request, sequence=request.sequence + 1))
+        self.f.wait_done()
+        self.assertEqual([{str(original)}], self.assets())
+        self.assertIn("蓝色纸风筝", self.case.draws[0][0])
+
+    def test_same_requester_may_edit_the_quoted_picture_as_a_separate_job(self):
+        self.waiting_for_base()
+        original = self.picture()
+        self.ask("另外把这张改成黑白，刚才的任务先不管")
+        self.assertEqual([{str(original)}], self.assets())
+        self.assertIn("改成黑白", self.case.draws[0][0])
+        self.assertNotIn("蓝色纸风筝", self.case.draws[0][0])
+
+    def test_another_member_cannot_supply_material_to_the_first_members_waiting_job(self):
+        self.waiting_for_base()
+        self.picture()
+        self.route = "image_revise_sources"
+        self.ask("刚才原来那张，就用这个", at_sender="wxid_not_the_requester")
+        self.assertFalse(self.assets())
+
+    def test_same_requesters_selected_edit_requirements_reach_the_maker_but_other_members_do_not(self):
+        self.picture()
+        self.f.message("右上角的文字擦掉，保留现在的底色", sender=A)
+        self.f.message("把底色换成紫色，再把标题全删掉", sender=B)
+        self.case.prior = "保留现在的底色"
+        self.ask("那就按我刚说的改吧")
+        self.assertEqual(len(self.assets()), 1)
+        instruction = self.case.draws[0][0]
+        self.assertIn("右上角的文字擦掉，保留现在的底色", instruction)
+        self.assertNotIn("把底色换成紫色", instruction)
+
+    def test_the_same_native_number_in_another_account_is_not_our_source_picture(self):
+        from wxbot_framework.conversation.members import MemberStore
+
+        # A separate account can have real rows in the same database.
+        other = MemberStore(self.f.root / "members.json", "wxid_other_bot")
+        other.initialize()
+        self.addCleanup(other.close)
+        path = self.f.root / "other-account.png"
+        path.write_bytes(fixtures.images.PNG)
+        other.record(Message("", ROOM, sender_id=B, is_group=True, type=3,
+                             session_id=self.f.backend.session_id, sequence=self.sequence_next(),
+                             data={"self_wxid": other.account, "native_message_id": BASE,
+                                   "image_status": "ready", "image_path": str(path)}))
+        self.ask("帮我把原图改方形")
+        self.assertFalse(self.assets())
+        self.assertRegex(self.reply_text(), r"本群|引用|底图|原图")
+
+    def test_a_new_picture_can_explicitly_decline_to_use_the_existing_quote(self):
+        self.picture()
+        self.route = "create"
+        self.ask("不用这张图，另外给我画一只纸鸢，不参考它")
+        self.assertEqual([set()], self.assets())
+        self.assertIn("另外给我画一只纸鸢", self.case.draws[0][0])
+
+    def test_the_same_author_can_still_name_a_distinct_second_image_as_background(self):
+        original = self.picture(sender=A)
+        background = self.picture(OTHER, sender=A)
+        self.ask("引用这张做底，背景换成我刚发的那张的", owner=A)
+        self.assertEqual([{str(original), str(background)}], self.assets())
+        self.assertEqual(tuple(map(str, (original, background))), tuple(self.case.draws[0][1]))
+
+    def test_a_photo_is_not_applied_to_the_waiting_job_against_a_no_mandate_vote(self):
+        self.waiting_for_base()
+        self.picture()
+        self.route, self.mandate = "image_revise_sources", False
+        self.ask("这张只是给你看看，不用接着画")
+        self.assertFalse(self.assets())

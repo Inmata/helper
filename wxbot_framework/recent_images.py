@@ -263,7 +263,7 @@ class RecentImages:
                         return asset
         return found
 
-    def resolve_quote(self, members, room, quote, anchor_time):
+    def resolve_quote(self, members, room, quote, anchor_time, received_at):
         """Prove the native attachment independently of a transcript and of the requested action."""
         from .conversation.outbound import native_key
         from .timeutil import parse_utc
@@ -276,10 +276,21 @@ class RecentImages:
             return QuotedImage(number, "wrong_room")
         if not members.outbound.enabled(room):
             return QuotedImage(number, "unknown")
-        row = members.outbound.observed_image(room, number, require_path=False)
-        if row is None:
-            return QuotedImage(number, "unknown")
         author = quote.get("chatusr")
+        row = members.outbound.observed_image(room, number, require_path=False)
+        live = None
+        if self._observer is not None and self._observer() is members:
+            # ImageReceiver records its exact pending event before download/dispatch.
+            # It is already account & generation scoped; only use events first seen
+            # before this request, never a later picture with the same fingerprint.
+            live = next((item for item in self._records(room, include_sent=True)
+                         if item.native_message_id == number and item.account == members.account
+                         and 0 < item.seen_at <= received_at <= item.seen_at + 1800
+                         and author in ("", None, room, item.sender)), None)
+        if row is None:
+            if live is not None and live.status == PENDING:
+                return QuotedImage(number, PENDING, live.generation, live)
+            return QuotedImage(number, "unknown")
         if author and author not in (room, row["sender"]):
             return QuotedImage(number, "unknown")
         generation = row["generation"]
@@ -287,7 +298,7 @@ class RecentImages:
             elapsed = (parse_utc(anchor_time) - parse_utc(row["created_at"])).total_seconds()
         except (KeyError, TypeError, ValueError):
             return QuotedImage(number, "unknown", generation)
-        if elapsed < 0:
+        if elapsed < 0 and not (live and live.sender == row["sender"] and live.generation == generation):
             return QuotedImage(number, "unknown", generation)
         if elapsed > 1800:
             return QuotedImage(number, "old", generation)

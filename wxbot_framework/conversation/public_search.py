@@ -253,6 +253,11 @@ class PublicTurn:
         for match in PUBLIC_LINK.finditer(visible):
             url = match[0]
             lead = visible[:match.start()]
+            # A direct instruction can authorize the whole URL, including document numbers
+            # that were intentionally removed from the public-search word projection.
+            if _requests_public_source(_CLAUSES.split(lead)[-1]):
+                links.append(url)
+                continue
             for claim in filter(None, claims):
                 found = lead.rfind(claim)
                 if url in claim or (found != -1 and _SOURCE_ATTACHMENT.fullmatch(lead[found+len(claim):])):

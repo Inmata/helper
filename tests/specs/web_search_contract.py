@@ -821,9 +821,17 @@ class WebProgressContracts(TestCase):
         self.h.model.local = True
         self.h.model.topics = ((LOCAL_PRICE, "群里曾报399港元"), (PUBLIC_PRICE, "官网为429港元"))
         self.model_status_words = "我在核对这条问题的资料，有眉目再说。"
-        phase_starts = Queue()
+        phase_starts, notices = Queue(), Queue()
         release = {phase: Event() for phase in ("web", "history")}
         real_history = ConversationEvidence.search_messages
+        original_sent = self.h.on_send
+
+        def recorded(text):
+            original_sent(text)
+            if self.h.purpose.get() == "progress":
+                notices.put(text)
+
+        self.h.on_send = recorded
 
         def wait_at(phase):
             self.trail.append((phase + " start", ""))
@@ -851,6 +859,12 @@ class WebProgressContracts(TestCase):
                         break
                     seen.add(phase)
                     self.notice_window.set()
+                    # Give either source's notice a chance even if scheduling follows tool entry.
+                    # No notice is required from a particular source, and the second one should be absent.
+                    try:
+                        notices.get(timeout=self.watchdog)
+                    except Empty:
+                        pass
                     self.h.f.wait_for(lambda: not self.h.f.plugin._status.busy())
                     release[phase].set()
             finally:

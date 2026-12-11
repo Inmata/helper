@@ -216,12 +216,12 @@ class OutboundLedger:
                 AND generation=? AND provider_id=? AND native_id=? AND state='observed' AND source_id=?""",
                 (self.m.account,room,gen,number,number,source)).fetchone())
 
-    def observed_image(self, room, number):
+    def observed_image(self, room, number, *, require_path=True):
         with self.m.transaction() as db:
             gen = self.generation(db, room)
             return db.execute("""SELECT *,event_key AS key FROM observed_events WHERE account=? AND room=?
-                AND generation=? AND event_key=? AND kind='image' AND path<>''""",
-                (self.m.account,room,gen,"id:"+native_key(number))).fetchone()
+                AND generation=? AND event_key=? AND kind='image' AND (?=0 OR path<>'')""",
+                (self.m.account, room, gen, "id:" + native_key(number), int(require_path))).fetchone()
 
     def voice_reference(self, db, room, quote):
         number, token = native_key(quote.get("svrid")), voice_token(quote.get("voice_client_id"))

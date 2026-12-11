@@ -607,7 +607,7 @@ class ImageReply:
                      supplement="已补发照片", portrait_answer=(job.portrait_question.name, record))
 
     def request(self, message, ctx, prompt, *, mode="command", cold=None, prior=None, supplement="", previous_prompt="",
-                edit_job=None, portrait_answer=None, raw_create=False, recovery_epoch=None, recovery_refs=()):
+                edit_job=None, portrait_answer=None, raw_create=False, recovery_epoch=None, recovery_refs=(), image_quote=None):
         if message.is_self or self.stopped.is_set() or (cold is not None and cold.active(message)):
             return
         try:
@@ -697,8 +697,16 @@ class ImageReply:
                                                within=120) if required_references == 2 or not quoted else ()
             if quoted:
                 RECENT_IMAGES.restore_sent(ctx.members, message.chat_id, quote=quote, source_id=ctx.members.message_id(message))
-                primary = RECENT_IMAGES.quoted(message.chat_id, svrid=quote.get("svrid") or "",
-                                               md5=quote.get("image_md5") or "", members=ctx.members)
+                if image_quote is not None:
+                    current_image = RECENT_IMAGES.resolve_quote(ctx.members, message.chat_id, quote, snapshot.anchor_time)
+                    if (not current_image.bindable or current_image.native_id != image_quote.native_id
+                            or current_image.generation != image_quote.generation):
+                        inform({"引用素材": current_image.fact})
+                        return
+                    primary = current_image.record
+                else:
+                    primary = RECENT_IMAGES.quoted(message.chat_id, svrid=quote.get("svrid") or "",
+                                                   md5=quote.get("image_md5") or "", members=ctx.members)
                 missing_reference = primary is None
                 references = (primary,) if primary else ()
                 if primary and required_references == 2:

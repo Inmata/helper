@@ -44,6 +44,29 @@ class ImageRecord:
     registered: bool = False  # 机器人发送并登记的产物，清空上下文后按数据库记录失效
 
 
+@dataclass(frozen=True)
+class QuotedImage:
+    native_id: str
+    status: str
+    generation: int = -1
+    record: ImageRecord | None = None
+
+    @property
+    def bindable(self):
+        return self.record is not None and self.status in (READY, PENDING)
+
+    @property
+    def fact(self):
+        return {
+            READY: "已核对本次引用的群图片，底图已经收到",
+            PENDING: "已核对本次引用的图片，原图还在下载",
+            FAILED: "本次引用的原图没能下载成功",
+            "old": "当前引用的是较早的旧图，现有自然聊天范围内不能拿它作底图，请发一下原图",
+            "wrong_room": "这次引用不是本群可核实的原图，请在本群发一下要改的图",
+            "unavailable": "找到了引用的图片，但本地已没有可用的原图文件，请重新发一下原图",
+        }.get(self.status, "这次引用没能对上本群里要改的那张原图，请发一下原图")
+
+
 def _key(data):
     from .conversation.outbound import native_key
     native = native_key(data.get("native_message_id"))
@@ -239,6 +262,44 @@ class RecentImages:
                     if asset.account == m.account and asset.generation == m.outbound.generation(db,room):
                         return asset
         return found
+
+    def resolve_quote(self, members, room, quote, anchor_time):
+        """Prove the native attachment independently of a transcript and of the requested action."""
+        from .conversation.outbound import native_key
+        from .timeutil import parse_utc
+
+        number = native_key(quote.get("svrid"))
+        if str(quote.get("ref_type")) != "3" or not number:
+            return QuotedImage(number, "unknown")
+        reported_room = (quote.get("fromusr"), quote.get("chatusr"))
+        if any(isinstance(value, str) and value.endswith("@chatroom") and value != room for value in reported_room):
+            return QuotedImage(number, "wrong_room")
+        if not members.outbound.enabled(room):
+            return QuotedImage(number, "unknown")
+        row = members.outbound.observed_image(room, number, require_path=False)
+        if row is None:
+            return QuotedImage(number, "unknown")
+        author = quote.get("chatusr")
+        if author and author not in (room, row["sender"]):
+            return QuotedImage(number, "unknown")
+        generation = row["generation"]
+        try:
+            elapsed = (parse_utc(anchor_time) - parse_utc(row["created_at"])).total_seconds()
+        except (KeyError, TypeError, ValueError):
+            return QuotedImage(number, "unknown", generation)
+        if elapsed < 0:
+            return QuotedImage(number, "unknown", generation)
+        if elapsed > 1800:
+            return QuotedImage(number, "old", generation)
+        record = self.quoted(room, svrid=number, members=members)
+        if record is not None and record.native_message_id == number and record.sender == row["sender"]:
+            if record.status == PENDING:
+                return QuotedImage(number, PENDING, generation, record)
+            if record.status == READY and record.path and Path(record.path).is_file():
+                return QuotedImage(number, READY, generation, record)
+            if record.status in (FAILED, SKIPPED):
+                return QuotedImage(number, FAILED, generation)
+        return QuotedImage(number, "unavailable", generation)
 
     def recent(self, room, sender, *, before, within, from_others=False, wx_type=3):
         """提问前 ``within`` 秒内、还没被看过的图（按到达顺序）：默认是这个人自己发的，``from_others`` 时是别人发的。"""

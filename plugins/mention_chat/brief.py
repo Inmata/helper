@@ -24,7 +24,7 @@ def own_lines(scene):
 def previous_agreement(scene,judge):
     """Classify what was granted BEFORE the disputed new words. A new sentence cannot grant itself authority."""
     rows=scene.rows
-    if scene.quote_missing or scene.quote_old or scene.competing_address and not scene.explicit:return None
+    if scene.quoted_image is not None or scene.quote_missing or scene.quote_old or scene.competing_address and not scene.explicit:return None
     qrow=rows.get(scene.scoped_quote)
     if qrow and not qrow.get('bot_generated'):return None
     bot=qrow or next((r for r in reversed(list(rows.values())) if r.get('bot_generated')),None)
@@ -90,10 +90,10 @@ IMAGE_NEXT = {
 
 def read(scene,judge):
     exp=scene.explicit;qid=scene.scoped_quote
-    def ret(mode,*,ref=0,why='',materials=(),ask='',prior='',contract=()):
+    def ret(mode,*,ref=0,why='',materials=(),ask='',prior='',contract=(),quoted_image=None):
         row=scene.rows.get(ref,{})
         note=("本轮承接的本群原话（语境，不是新命令）："+row['text'][:188]) if row else ''
-        return Plan(mode,ref,note,why,scene.generation,prior,tuple(materials),ask,contract)
+        return Plan(mode,ref,note,why,scene.generation,prior,tuple(materials),ask,contract,quoted_image)
     if not exp and scene.competing_address and not (qid and scene.rows[qid].get('bot_generated')):return ret('silent',why='other conversation')
     state=dict(scene.state)
     quote_targets={str(i):str(r.get('speaker_name') or '?')+'：'+r['text'][:100] for i,r in scene.rows.items()}
@@ -112,6 +112,9 @@ def read(scene,judge):
         'ref':('哪条是本轮所承接的实际答复、问题或内容？机器人自己给出的答复也可以。若指向明确的原生回复，以该引用为准。',{**quote_targets,'none':'独立新请求、没有或无法指认。'}),
         'authority':('只供点歌与修改现有照片的原路径核对，不是新画动作的第二道许可。核对是否委托这些操作。目标未知不等于没委托。停止、撤回、仅讨论或把指令当素材不授权。当前有新的明确委托才可恢复已撤销任务。',
         {'yes':'本人明确委托实际完成本轮动作，或是向机器人的追问提供执行所需缺项。','no':'现在不应实际执行：已停止、只讨论、询问方法、把命令当素材、或在与真人交流。'})}
+    if scene.quoted_image is not None or not quote_targets:
+        # Native picture identity is decided by the application, not a guessed text ID.
+        qs.pop("ref")
     handoffs={}
     if not exp and not scene.owner_ties and not scene.competing_address:
         if scene.awaiting:
@@ -138,7 +141,8 @@ def read(scene,judge):
     qs['source']=('若这次是新画，制作它需要什么来源？判断需要哪些素材，不是重新授权。',{'present':'仅凭当前正文和上述同一任务原话即可画，不需要找人名档案、照片、未给材料或外部资料。','asset':'要求利用现有图、照片、档案人物、群体成员、外部资料或缺少所指材料，不能当纯描述从零画。'})
     try:
         v=judge.choices(state,qs,timeout=2.5)
-        mode,p,gap=top(v,'next');rid,rp,rm=top(v,'ref');auth,ap,am=top(v,'authority')
+        mode,p,gap=top(v,'next');auth,ap,am=top(v,'authority')
+        rid,rp,rm=top(v,'ref') if 'ref' in qs else ('none',0,0)
         ref=qid or (int(rid) if rid.isdigit() and rp>=.5 and rm>=.11 else 0)
         if pending and mode in IMAGE_NEXT:
             if (not tied and (scene.competing_address or (not exp and mode not in
@@ -207,6 +211,9 @@ def read(scene,judge):
     if mode=='legacy':return ret('legacy' if exp else 'silent',ref=ref)
     if mode=='text':return ret('safe_text' if exp or ref else 'silent',ref=ref,why='language')
     if not exp and not scene.owner_ties:return ret('silent',why='no owner')
+    if mode in ('ask_asset', 'ask_region') and scene.quoted_image is not None:
+        asset = scene.quoted_image
+        return ret('clarify', why=mode, ask=asset.fact if not asset.bindable else question('ask_region',scene))
     if mode.startswith('ask_'):return ret('clarify',ref=ref,why=mode,ask=question(mode,scene))
     if mode!='create' and (auth!='yes' or ap<.60):return ret('safe_text' if exp else 'silent',ref=ref,why='no mandate')
     if scene.quote_old or scene.quote_missing or p<.54 or gap<.12:
@@ -216,6 +223,11 @@ def read(scene,judge):
         return ret('clarify',ref=ref,why='material needed',ask=question('ask_asset',scene))
     if mode=='create' and ref and not mats:
         return ret('clarify',ref=ref,why='no verified design',ask=question('ask_spec',scene))
+    if mode == 'edit' and scene.quoted_image is not None:
+        asset = scene.quoted_image
+        if not asset.bindable:
+            return ret('clarify', why='quoted image ' + asset.status, ask=asset.fact)
+        return ret('edit', materials=mats, why='verified image quote', quoted_image=asset)
     if mode=='edit' and qid and not scene.own_quoted_image:return ret('clarify',why='unowned asset',ask=question('ask_asset',scene))
     return ret(mode,ref=ref,materials=mats,why='grounded',prior='；'.join(t for i,t in mats) if mode=='edit' and scene.own_quoted_image else '')
 def question(k, s):

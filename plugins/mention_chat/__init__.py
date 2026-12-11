@@ -677,7 +677,14 @@ class Plugin:
                     image_input.relation == "unbound") else image_input.relation
                 ctx.logger.info("生图追问核验：消息=%s 任务=%s 结果=%s", snapshot.anchor_id,
                                 image_input.job.filename if image_input.job else "format", binding)
-            scene = build_scene(self.members, message, snapshot, clean_query, source,self.aliases)
+            quote = message.data.get("quote") or {}
+            image_quote = None
+            direct = source == "nickname" or directly_called(message, source, self._bot_names(message.chat_id), self.members.account)
+            if direct and str(quote.get("ref_type")) == "3":
+                image_quote = RECENT_IMAGES.resolve_quote(self.members, message.chat_id, quote, snapshot.anchor_time)
+                ctx.logger.info("生图引用核验：消息=%s 结果=%s", snapshot.anchor_id, image_quote.status)
+            scene = build_scene(self.members, message, snapshot, clean_query, source, self.aliases,
+                                quoted_image=image_quote)
             tied = image_input is not None and image_input.relation == "quoted"
             if scene and image_input and image_input.relation != "unbound":
                 scene.state["当前等待用户回答的生图任务"] = image_input.facts()
@@ -713,6 +720,10 @@ class Plugin:
                 def interpret():
                     return decide_frame(scene,self._context_judge(ctx))
                 frame_plan=self.frame_cache.read(key,interpret)
+                if image_quote is not None and not image_quote.bindable and frame_plan.mode in ("safe_text", "legacy"):
+                    message = replace(message, data={**message.data, "quote": {}})
+                    if frame_plan.mode == "legacy":
+                        frame_plan = replace(frame_plan, mode="safe_text", reason="unverified image quote")
                 if (image_input and image_input.relation == "unbound" and message.data.get("quote")
                         and frame_plan.mode in ("create", "edit")):
                     # This quote could be a stale or unconfirmed clarification. It doesn't start a new task.
@@ -817,6 +828,11 @@ class Plugin:
                                 reply_question(question("ask_song",scene))
                             return
                         if frame_plan.mode in ("edit","create"):
+                            if frame_plan.quoted_image is not None:
+                                ctx.logger.info("生图引用处理：消息=%s 决定=%s", snapshot.anchor_id, frame_plan.mode)
+                                self.image_reply.request(message, ctx, clean_query, mode="edit", cold=self.cold,
+                                                         image_quote=frame_plan.quoted_image)
+                                return
                             previous_prompt,recent=self.image_reply.routing_history(message)
                             quoted=scene.rows.get(scene.scoped_quote) or {}
                             own_photo=(quoted.get("context_kind")=="image" and quoted.get("sender_id")==message.sender_id)

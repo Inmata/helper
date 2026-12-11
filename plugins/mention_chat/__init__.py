@@ -1534,6 +1534,8 @@ class Plugin:
                     with work("理解问题", prepare_until):
                         routing = material_needs(judge, clean_query, snapshot, target_quote, previous)
                 fresh, route, correcting_public = routing.public, routing.route, routing.correcting_public
+                if correcting_public and web.allowed and not web.subject:
+                    web.bind(clean_query, correction=True)
                 fresh = web.allowed and (bool(matches.refresh) or (fresh and (not matches.answers or correcting_public)))
                 learning = corrections is not None and (correcting_public or "correction" in intents or matches.refresh)
                 has_link = "https://" in message.text or "http://" in message.text

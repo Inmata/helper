@@ -49,6 +49,10 @@ _SOURCE_DIRECTIVE = re.compile(
     r"(?:一下|下)?(?:公开|官方|官网)(?:的)?(?:资料|信息|公告|数据|来源)?$")
 _QUERY_SCOPE = re.compile(
     r"^(?:(?:只|仅)(?:查|搜|看|认|按|算|考虑|接受)|(?:时间|日期|来源|地区|范围|型号|版本)[：:]).{1,25}$")
+_CORRECTION_LEAD = re.compile(
+    r"^(?:(?:你|我|刚才|刚刚|之前|前面|上次|上条|这句|那个)\s*)*"
+    r"(?:(?:搞|说|记|弄|写|答)错(?:了)?|(?:更|纠)正(?:一下|下)?)(?:[：:\s]*)")
+
 
 
 
@@ -129,7 +133,7 @@ def is_topic_change(question):
     return bool(_DROP_TOPIC.search(question))
 
 
-def public_words(question):
+def public_words(question, *, correction=False):
     """Only the requester's public clauses. No quote, recent group text or OCR is an egress source."""
     source = _public_clause(question)
     decision_text = _surface(source)
@@ -144,8 +148,8 @@ def public_words(question):
             return " "
         return label
 
-    parts = []
-    for piece in _split_spoken_clauses(source, object_name):
+    parts, positions = [], []
+    for position, piece in enumerate(_split_spoken_clauses(source, object_name)):
         part = piece.strip()
         if not part or _PRIVACY_CLAUSE.search(part):
             continue
@@ -158,12 +162,24 @@ def public_words(question):
         part = _PRIVATE_FORM.sub(" ", part).strip()
         if part and not is_open_lookup(part):
             parts.append(part[:220])
+            positions.append(position)
 
     # A public task grants scope for its own question, not every adjacent statement.
     # Positive query clauses select the scope. Direction-only instructions such as
     # "请核实公开资料" can constrain a question but are not a subject themselves.
     requests = [index for index, part in enumerate(parts)
                 if not _SOURCE_DIRECTIVE.fullmatch(part) and _asks_public(part)]
+    if not requests and correction:
+        for index, part in enumerate(parts):
+            lead = _CORRECTION_LEAD.match(part)
+            if lead:
+                replacement = part[lead.end():].strip()
+                if replacement:
+                    parts[index] = replacement
+                    requests = [index]
+                elif index + 1 < len(parts) and positions[index + 1] == positions[index] + 1:
+                    requests = [index + 1]
+                break
     if not requests:
         questions = [index for index, part in enumerate(parts) if not _SOURCE_DIRECTIVE.fullmatch(part)
                      and _QUESTION_SHAPE.search(part)]
@@ -199,12 +215,12 @@ class PublicTurn:
         self.last_query = ""
         self._multi = bool(re.search(r"分别|各自|逐项|每(?:个|项|款)|对应|各.{0,3}(?:多少|时间|状态)|、", question))
 
-    def bind(self, question, *, prior=""):
+    def bind(self, question, *, prior="", correction=False):
         authorized = _public_clause(question)
         self.allowed = bool(authorized)
         self.explicit = self.allowed and _requests_public_source(authorized)
         self.prior = public_words(prior)
-        self.subject = "；".join(dict.fromkeys(filter(None, (self.prior, public_words(question)))))[:420]
+        self.subject = "；".join(dict.fromkeys(filter(None, (self.prior, public_words(question, correction=correction)))))[:420]
 
     def batch(self, calls):
         budget = CURRENT.get()

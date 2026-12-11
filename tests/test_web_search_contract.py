@@ -53,6 +53,7 @@ class Boundaries:
     """Scripted model decisions; evidence and status must still cross the real application."""
     def __init__(self):
         self.public = False
+        self.correcting_public = False
         self.public_topics = ()
         self.public_scope_refinement = None
         self.local = False
@@ -77,7 +78,8 @@ class Boundaries:
         wants_public = self.public or any(topic in current for topic in self.public_topics)
         keys = {"next": "text", "source": "present", "scope": "fact" if self.local else "other",
                 "history": "topic" if self.local else "none", "available_source": "lookup",
-                "public": "yes" if wants_public else "no", "correction": "no", "continue_history": "yes",
+                "public": "yes" if wants_public else "no", "correction": "yes" if self.correcting_public else "no",
+                "continue_history": "yes",
                 "recipient": "open", "ref": "none", "authority": "no"}
         result = {}
         for key, (_, options) in questions.items():
@@ -1107,6 +1109,15 @@ class PublicScopeHoldouts(TestCase):
               "找出谁先说的」。给这个句子加标点就行。")
         self.assertEqual([], h.web.queries)
         h.answer(contains=("标点",))
+
+    def test_public_correction_submits_only_the_replacement_claim_not_adjacent_notes(self):
+        h = self.h
+        h.model.correcting_public = True
+        h.public_turn("云舟编辑器 T5 发布 说明 POCKET344", OPEN)
+        h.say("前面说错了，云舟编辑器 T5 已经正式发布了。POCKET344是我刚写在这里的编号。")
+        self.assertTrue(h.web.queries)
+        self.assertTrue(all("云舟编辑器 T5" in q and "发布" in q for q in h.web.queries))
+        self.assertTrue(all("pocket344" not in q.casefold() and "说错了" not in q for q in h.web.queries))
 
     def test_mixed_answer_is_checked_against_two_distinct_sources(self):
         h = self.h

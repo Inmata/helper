@@ -569,3 +569,332 @@ class SearchContracts(TestCase):
         self.assertTrue(ordinary_final.is_set(), "替身未生成第五位的正文，不能判定为拥堵")
         self.assertTrue(answered_while_public_search_blocked,
                         "普通 @ 的正文要等公开搜索放行才收到；慢搜索抢完了写回复的工位")
+
+
+class WebProgressContracts(TestCase):
+    """Progress has its own wire event; a wait notice never counts as the answer."""
+    def setUp(self):
+        from unittest.mock import patch
+        from wxbot_framework.conversation.slow_replies import SlowReplies
+
+        h = self.h = SearchContracts()
+        h.setUp()
+        self.addCleanup(h.doCleanups)
+        slow = h.f.plugin._slow = SlowReplies(h.f.ctx.logger)
+        self.addCleanup(slow.close)
+        self.notice_window = Event()
+        self.watchdog = 3
+        self.model_status_words = "我正在核对公开资料，查出眉目再说。"
+        self.progress_facts = []
+        self.progress_wording_started = Event()
+        self.progress_wording_release = Event()
+        self.progress_wording_release.set()
+        self.final_wording_started = Event()
+        self.final_wording_release = Event()
+        self.final_wording_release.set()
+        self.got_progress, self.got_final = Event(), Event()
+        self.trail = []
+
+        # Only control WHEN the existing application's notice queue may run, not whether
+        # it chooses to schedule/write/send a notice. A future timer needs the same
+        # before/after clock seam, not this exact queue or name in production.
+        queue = h.f.plugin._status.queue
+        handoff = queue.handoff
+
+        def schedule(key, turn):
+            def timed():
+                yield
+                self.notice_window.wait(10)
+                yield from turn
+            return handoff(key, timed())
+
+        self.enterContext(patch.object(queue, "handoff", side_effect=schedule))
+        self.enterContext(patch("plugins.mention_chat.RESEARCH_ACK_DELAY", 0))
+        self.addCleanup(self.notice_window.set)
+        self.addCleanup(self.progress_wording_release.set)
+        self.addCleanup(self.final_wording_release.set)
+
+        def sent(body):
+            purpose = h.purpose.get()
+            self.trail.append((purpose, strip_at_labels(body).strip()))
+            if purpose == "progress":
+                self.got_progress.set()
+            elif purpose == "answer":
+                self.got_final.set()
+
+        h.on_send = sent
+        writer = h.model.complete_text
+
+        def expressing(current_style, payload, **options):
+            try:
+                state, _ = json.JSONDecoder().raw_decode(payload)
+            except ValueError:
+                state = {}
+            facts = state.get("实际状态") or state.get("程序已确认的事实") or {}
+            supplied = json.dumps(facts, ensure_ascii=False)
+            # The fake words are returned ONLY when the app supplied ongoing stage facts.
+            # Do not use the user's question, the test's tool events or its expected output as proof.
+            if re.search("搜索|查询|核对|查证|查找|取材|群聊|群里|历史记录", supplied) and re.search(
+                    "正在|进行中|已开始|已发起|查询中|等待.{0,8}结果", supplied):
+                self.progress_facts.append(facts)
+                self.progress_wording_started.set()
+                self.progress_wording_release.wait(10)
+                return self.model_status_words
+            body = writer(current_style, payload, **options)
+            if OPEN in body:
+                self.final_wording_started.set()
+                self.final_wording_release.wait(10)
+            return body
+
+        h.model.complete_text = expressing
+
+    def progress(self):
+        h = self.h
+        return [strip_at_labels(body).strip() for number, room, body, kind in h.sent
+                if room == ROOM and kind == "progress" and number in h.echoed
+                and h.f.members.context_text(room, number)]
+
+    def recorder(self, *, result=OPEN, public=True):
+        started, released = Event(), Event()
+
+        def operation(query):
+            self.trail.append(("web start", query))
+            started.set()
+            released.wait(10)
+            self.trail.append(("web end", query))
+            return result
+
+        if public:
+            self.h.public_turn("苏州博物馆 本周五 开放公告", operation)
+        else:
+            self.h.web.answer = operation  # Ordinary explicit-search path, not the fresh-material planner.
+        self.h.model.topics = ((OPEN, OPEN + "。"),)
+        return started, released
+
+    def run_blocked(self, line, started, released, *, sender=A):
+        try:
+            self.h.say(line, sender=sender, wait=False)
+            saw_tool_start = started.wait(self.watchdog)
+            self.notice_window.set()
+            saw_notice = self.got_progress.wait(self.watchdog) if saw_tool_start else False
+            before_release = list(self.trail)
+        finally:
+            released.set()
+            self.notice_window.set()
+        self.h.flush()
+        return saw_tool_start, saw_notice, before_release
+
+    def assert_progress_then_body(self, started, saw_notice, before_release, *, start="web start", end="web end"):
+        self.assertTrue(started, ("没实际进入工具", self.trail))
+        self.assertFalse(any(kind == "answer" for kind, _ in before_release), before_release)
+        self.assertTrue(saw_notice, ("工具已开始且仍慢，没收到进度", self.trail))
+        self.assertTrue(self.progress_facts, "进度必须由人格模型根据实际状态写")
+        self.assertEqual(self.progress(), [self.model_status_words])
+        stages = [kind for kind, _ in self.trail]
+        self.assertLess(stages.index(start), stages.index("progress"), stages)
+        self.assertLess(stages.index("progress"), stages.index(end), stages)
+        self.assertLess(stages.index(end), stages.index("answer"), stages)
+
+    def test_slow_public_research_sends_one_model_written_notice_then_final_answer(self):
+        started, release = self.recorder()
+        result = self.run_blocked("查下苏州博物馆本周五开不开。", started, release)
+        self.h.answer(contains=(OPEN,))
+        self.assert_progress_then_body(*result)
+
+    def test_explicit_network_search_has_progress_even_outside_the_fresh_material_path(self):
+        started, release = self.recorder(public=False)
+        result = self.run_blocked("联网搜索苏州博物馆本周五开放公告", started, release)
+        self.h.answer(contains=(OPEN,))
+        self.assert_progress_then_body(*result)
+
+    def test_slow_group_history_progress_remains_a_control(self):
+        from unittest.mock import patch
+        from wxbot_framework.conversation.evidence_tools import ConversationEvidence
+
+        self.h.history_fixture()
+        self.h.model.local = True
+        self.model_status_words = "我在翻这段群记录，找到再跟你说。"
+        started, release = Event(), Event()
+        real_search = ConversationEvidence.search_messages
+
+        def local(evidence, *args, **kwargs):
+            self.trail.append(("history start", ""))
+            started.set()
+            release.wait(10)
+            self.trail.append(("history end", ""))
+            return real_search(evidence, *args, **kwargs)
+
+        with patch.object(ConversationEvidence, "search_messages", local):
+            result = self.run_blocked("只查咱群旧记录里标准版报过多少价，不要查公网。", started, release)
+        self.assertEqual([], self.h.web.queries)
+        self.h.answer(contains=("群里曾报399港元",))
+        self.assert_progress_then_body(*result, start="history start", end="history end")
+
+    def test_fast_lookup_already_ended_before_notice_window_even_if_final_wording_is_still_busy(self):
+        self.h.public_turn("苏州博物馆 本周五 开放公告", OPEN)
+        self.h.model.topics = ((OPEN, OPEN + "。"),)
+        self.final_wording_release.clear()
+        try:
+            self.h.say("查一下苏州博物馆周五开不开？", wait=False)
+            self.assertTrue(self.final_wording_started.wait(self.watchdog), self.trail)
+            self.assertTrue(self.h.web.queries)
+            self.notice_window.set()
+            self.h.f.wait_for(lambda: not self.h.f.plugin._status.busy())
+        finally:
+            self.final_wording_release.set()
+            self.notice_window.set()
+        self.h.flush()
+        self.h.answer(contains=(OPEN,))
+        self.assertEqual([], self.progress(), self.trail)
+
+    def test_waiting_for_model_to_choose_a_query_is_not_a_public_search_in_progress(self):
+        self.h.public_turn("苏州博物馆 本周五 开放公告", OPEN)
+        self.h.model.topics = ((OPEN, OPEN + "。"),)
+        planning, proceed = Event(), Event()
+        original = self.h.model.complete_json
+
+        def plan(system, payload, **options):
+            value = original(system, payload, **options)
+            calls = value.get("工具调用", [])
+            if any(item.get("名称") == "search_public" for item in calls):
+                planning.set()
+                proceed.wait(10)
+            return value
+
+        self.h.model.complete_json = plan
+        try:
+            self.h.say("查苏州博物馆本周五开不开。", wait=False)
+            self.assertTrue(planning.wait(self.watchdog), self.trail)
+            self.assertEqual([], self.h.web.queries)
+            self.notice_window.set()
+            self.h.f.wait_for(lambda: not self.h.f.plugin._status.busy())
+            self.assertFalse(self.got_progress.is_set(), self.trail)
+        finally:
+            proceed.set()
+            self.notice_window.set()
+        self.h.flush()
+        self.h.answer(contains=(OPEN,))
+        self.assertTrue(self.h.web.queries)
+
+    def test_no_false_web_progress_for_unstarted_disabled_or_ordinary_questions(self):
+        turn = self.h
+        self.notice_window.set()
+        turn.public_turn(None, "")
+        turn.f.plugin.tools = None
+        turn.say("帮我核对最新的公开公告。")
+        self.assertFalse(turn.web.queries)
+        self.assertEqual([], self.progress())
+        turn.f.plugin.tools = read_tool_options({})
+        # These stable/forbidden requests have their normal answer checks separately.
+        # Here keep a deliberately mistaken public suggestion for the forbidden request.
+        turn.public_turn("苏州博物馆 周五 公告", OPEN)
+        turn.say("不要联网，只把我给的句子『周五开放』翻译成英文。")
+        self.assertEqual([], self.progress())
+        turn.model.public = False
+        turn.say("电脑的内存是什么？")
+        self.assertEqual([], self.progress())
+        self.assertTrue(all(not re.search("正在.{0,10}(搜索|查证|查公开)|已经开始.{0,10}搜索",
+                                        text) for purpose, text in self.trail if purpose != "progress"))
+
+    def test_failed_search_after_notice_still_sends_an_honest_terminal_answer(self):
+        started, release = self.recorder(result=MagpieToolsUnavailableError("fixture"))
+        result = self.run_blocked("核对苏州博物馆周五能不能进。", started, release)
+        self.assertTrue(result[0], self.trail)
+        self.h.answer(matches=("查|搜索|核对", "失败|没成功|没查完|未完成"),
+                      excludes=("周五不开", "没法联网", "已经开放"))
+        self.assert_progress_then_body(*result)
+
+    def test_timed_out_search_after_notice_still_sends_a_separate_answer(self):
+        started, release = self.recorder(result=TimeoutError("fixture"))
+        result = self.run_blocked("查这家展馆周五开放的公告。", started, release)
+        self.assertTrue(result[0], self.trail)
+        self.h.answer(matches=("查|搜索|核对", "超时|没查完|没有完成|失败"),
+                      excludes=("周五不开", "已经开放"))
+        self.assert_progress_then_body(*result)
+
+    def test_slow_mixed_search_and_history_has_one_notice_for_the_whole_turn(self):
+        from queue import Empty, Queue
+        from unittest.mock import patch
+        from wxbot_framework.conversation.evidence_tools import ConversationEvidence
+
+        self.h.history_fixture()
+        self.h.model.local = True
+        self.h.model.topics = ((LOCAL_PRICE, "群里曾报399港元"), (PUBLIC_PRICE, "官网为429港元"))
+        self.model_status_words = "我在核对这条问题的资料，有眉目再说。"
+        phase_starts = Queue()
+        release = {phase: Event() for phase in ("web", "history")}
+        real_history = ConversationEvidence.search_messages
+
+        def wait_at(phase):
+            self.trail.append((phase + " start", ""))
+            phase_starts.put(phase)
+            release[phase].wait(10)
+            self.trail.append((phase + " end", ""))
+
+        def public(_query):
+            wait_at("web")
+            return PUBLIC_PRICE
+
+        def local(evidence, *args, **kwargs):
+            wait_at("history")
+            return real_history(evidence, *args, **kwargs)
+
+        self.h.public_turn("DemoTool 7 香港 公开官网 标准版价格", public)
+        seen = set()
+        with patch.object(ConversationEvidence, "search_messages", local):
+            try:
+                self.h.say("查官网 DemoTool 7 香港标准版价格，再比咱群旧报价。", wait=False)
+                for _ in release:
+                    try:
+                        phase = phase_starts.get(timeout=self.watchdog)
+                    except Empty:
+                        break
+                    seen.add(phase)
+                    self.notice_window.set()
+                    self.h.f.wait_for(lambda: not self.h.f.plugin._status.busy())
+                    release[phase].set()
+            finally:
+                self.notice_window.set()
+                for event in release.values():
+                    event.set()
+            self.h.flush()
+        self.assertEqual(seen, set(release), ("两个来源都应实际启动", self.trail))
+        self.h.answer(contains=("群里曾报399港元", "官网为429港元"), single=False)
+        self.assertTrue(self.progress_facts)
+        self.assertEqual(self.progress(), [self.model_status_words])
+        stages = [kind for kind, _ in self.trail]
+        self.assertLess(stages.index("progress"), stages.index("answer"), stages)
+
+    def test_two_identical_questions_use_each_models_words_not_a_fixed_ack_line(self):
+        outputs = []
+        for sender, wording in ((A, "我正在看公开公告，核对好了回你。"),
+                                (B, "我正在查馆方消息，先等等我的准信。")):
+            self.trail.clear()
+            self.got_progress.clear()
+            self.got_final.clear()
+            self.model_status_words = wording
+            started, release = self.recorder()
+            found, _, _ = self.run_blocked("查苏州博物馆这周五开不开。", started, release, sender=sender)
+            self.assertTrue(found, self.trail)
+            outputs.append([text for purpose, text in self.trail if purpose == "progress"])
+            self.assertTrue(any(purpose == "answer" and OPEN in body for purpose, body in self.trail))
+        self.assertEqual(outputs, [["我正在看公开公告，核对好了回你。"], ["我正在查馆方消息，先等等我的准信。"]])
+
+    def test_notice_written_too_late_is_discarded_instead_of_arriving_after_answer(self):
+        started, release = self.recorder()
+        self.progress_wording_release.clear()
+        try:
+            self.h.say("查苏州博物馆这周五开不开。", wait=False)
+            self.assertTrue(started.wait(self.watchdog), self.trail)
+            self.notice_window.set()
+            wording_began = self.progress_wording_started.wait(self.watchdog)
+            release.set()
+            self.assertTrue(self.got_final.wait(self.watchdog), self.trail)
+        finally:
+            release.set()
+            self.notice_window.set()
+            self.progress_wording_release.set()
+        self.h.flush()
+        self.h.answer(contains=(OPEN,))
+        self.assertTrue(wording_began, "旧版没有启动联网进度写作，迟到的防线还没有被触发")
+        self.assertEqual([], self.progress(), self.trail)

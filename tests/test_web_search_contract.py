@@ -1015,7 +1015,7 @@ class PublicTransportContracts(TestCase):
                     "丙产品：" + HOLD if topic == "丙产品" else "") for topic in topics if topic in query)
         self.h.model.topics = (("甲产品：" + OPEN, "甲已确认开放"), ("丙产品：" + HOLD, "丙仍是预告"))
         self.h.model.unverified_items = ("乙产品", "丁产品")
-        self.h.say("甲、乙、丙、丁这四款本周分别开放了没有？请按项核实公开资料。")
+        self.h.say("甲、乙、丙、丁这四款本周分别开放了没有；请按项核实公开资料。")
         self.assertTrue(all(any(topic in query for query in self.wire) for topic in topics), self.wire)
         self.h.answer(contains=("甲已确认开放", "丙仍是预告", "乙产品未核实", "丁产品未核实"),
                       excludes=("四款都开放", "丙已开放"), single=False)

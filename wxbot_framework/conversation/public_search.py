@@ -34,9 +34,11 @@ _PRIVATE_FORM = re.compile(r"(?:wxid_[a-z0-9_]+|\w+@chatroom|[\w.+-]+@[\w.-]+\.[
                            r"(?<![A-Za-z0-9])(?:\+?\d{2,3}[- ]?)?1\d{2}[- ]?\d{4}[- ]?\d{4}(?![A-Za-z0-9])"
                            r"|\b\d{11,}\b)", re.I)
 _ALNUM = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*|[\u3400-\u9fff]+")
-_CLAUSES = re.compile(r"[，,；;。！？!?\r\n]+")
+_CLAUSES = re.compile(r"[，,；;。！!\r\n]+|(?<=[？?])")
 _ENTITY_SUFFIX = re.compile(r"(?:产品|公司|展览|场馆|功能|方案|服务|型号|版本|项目)$")
-_QUESTION_SHAPE = re.compile(r"[?？]|什么|哪个|哪家|多少|几时|几点|怎么|如何|是否|吗[。！!]*$")
+_QUESTION_SHAPE = re.compile(
+    r"[?？]|什么|哪个|哪家|多少|几时|几点|怎么|如何|是否|(?:吗|了没(?:有)?)[。！!]*$|"
+    r"(?P<action>[\u3400-\u9fff]{1,2})[不没](?P=action)")
 _PUBLIC_REQUEST = re.compile(
     r"^(?:(?:那就|那你就|另外(?:一个问题)?|另一个问题|另一件事|然后|接着|接下来|最后|先|再|并|同时|还|也|顺便|请|能否|能不能|你|帮我|给我|麻烦|"
     r"只|仅|按项|逐项|分别|去|到|在)[：:\\s]*)*"

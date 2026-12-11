@@ -1,0 +1,217 @@
+"""Authority, egress and outcome for the public part of one conversational turn."""
+from contextlib import nullcontext
+import time
+
+from ..integrations.reply_budget import CURRENT, SEARCH_WALL_SECONDS
+from dataclasses import dataclass
+import re
+import unicodedata
+
+from ..messaging.mentions import strip_at_labels
+
+# These patterns recognize speech acts and source boundaries, not topic names.
+_QUOTED_SPEECH = re.compile(r'「[^」]*」|『[^』]*』|“[^”]*”|"[^"]*"')
+_TRANSFORM = re.compile(r"^\s*(?:(?:请|帮我|给我)\s*)?(?:翻译|复述|改写|转述|润色|"
+                        r"(?:把|将)(?:这|那|下面|以下|引号里).{0,12}(?:改|翻|复述|润色|简写|总结))")
+_WEB_WORD = r"(?:联网|上网|(?:查|搜)(?:一下)?公网|公网(?:查|搜)|网上(?:查|搜))"
+_WEB_STOP = re.compile(r"(?:^|[，,。；;！!？?\s])(?:(?:请|先|这次|暂时|暂且)\s*)*(?:别|不要|不用|不必|禁止|不许|无需)\s*" + _WEB_WORD)
+_LOCAL_ONLY = re.compile(r"(?:^|[，,。；;！!？?\s])(?:只|仅)(?:要|许)?(?:在|用|看|查|搜|按).{0,8}(?:咱群|本群|群内|群里|聊天记录)")
+_REFINE = re.compile(r"^(?:那(?:就)?|还是|现在)?(?:只|仅)(?:需要|要|看|查|搜|考虑|核对).{1,28}$")
+_LOOKUP_ONLY = re.compile(r"^(?:(?:那(?:就|你)?|请|帮我|麻烦(?:你)?|你|再|重新)\s*)?"
+                          r"(?:(?:联网|上网|网上)(?:搜索|查询|搜|查|核对)?|(?:搜索|查询|查|搜|核对))"
+                          r"(?:一下|下|一查|一搜|看看)?(?:重新(?:讲讲|说说)|再(?:讲讲|说说))?(?:吧|啊|呢|好吗)?[。？！?!]*$")
+_DROP_TOPIC = re.compile(r"(?:不说|不聊|不查|别查|不用查)(?:这个|这件事|刚才)|(?:换|另起)(?:个|一个)?话题"
+                         r"|(?:这事|这个|刚才那个).{0,6}(?:算了|不查|别查|不用查)")
+_LOCAL_CLAUSE = re.compile(r"(?:咱群|本群|群内|群里|群聊|群友|聊天记录|旧消息|私人|内部|身份号|口令|密码|"
+                            r"收件地址|手机号|电话号码|微信号|昵称|备注[:：]|个人地址|我的号|家住)")
+_LOCAL_LOOKUP = re.compile(r"(?:查|搜|找|翻|对比|比较|核对).{0,26}(?:咱群|本群|群内|群里|群聊|聊天记录|旧消息|历史记录)")
+_PUBLIC_LOOKUP = re.compile(r"联网|上网|网上|官网|官方|公开|公网|发布|版本|核实|核对")
+_FRESH_AUTH = re.compile(r"[，,；;。]\s*(?:但|另外(?:一个问题)?|另一个问题|另一件事|不过)[，,:：\s]*(?:请|还是)?\s*"
+                         r"(?:联网|上网|在(?:官网|网上)|去(?:官网|网上)|查(?:官网|官方|公网))")
+_PRIVACY_CLAUSE = re.compile(r"(?:别|不许|不要|不能|禁止).{0,18}(?:外发|发网|发出|泄露|上传|传给)")
+_PRIVATE_FORM = re.compile(r"(?:wxid_[a-z0-9_]+|\w+@chatroom|[\w.+-]+@[\w.-]+\.[a-z]{2,}|"
+                           r"(?<![A-Za-z0-9])(?:\+?\d{2,3}[- ]?)?1\d{2}[- ]?\d{4}[- ]?\d{4}(?![A-Za-z0-9])"
+                           r"|\b\d{11,}\b)", re.I)
+_ALNUM = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*|[\u3400-\u9fff]+")
+_CLAUSES = re.compile(r"[，,；;。！？!?\r\n]+")
+_ENTITY_SUFFIX = re.compile(r"(?:产品|公司|展览|场馆|功能|方案|服务|型号|版本|项目)$")
+_QUESTION_SHAPE = re.compile(r"[?？]|什么|哪个|哪家|多少|几时|几点|怎么|如何|是否|吗[。！!]*$")
+
+
+def can_anchor_public(text):
+    return bool(public_words(text) and not web_blocked(text) and _QUESTION_SHAPE.search(_surface(text)))
+
+
+_NEUTRAL = frozenset(("官方", "官网", "公告", "新闻", "可靠", "公开", "资料", "信息", "查证", "核对", "时效", "出处",
+                      "日期", "结果", "排名", "价格", "版本", "开放", "最新", "发布", "验证", "一手", "近日", "现状"))
+
+
+def _surface(text):
+    text = strip_at_labels(str(text or "")).strip()
+    if _TRANSFORM.match(text):
+        return ""
+    return _QUOTED_SPEECH.sub(" ", text)
+
+
+def _public_clause(question):
+    raw = strip_at_labels(str(question or "")).strip()
+    actual = _surface(raw)
+    if not actual:
+        return ""
+    if _WEB_STOP.search(actual) or _LOCAL_ONLY.search(actual):
+        permission = _FRESH_AUTH.search(actual)
+        if not permission or _WEB_STOP.search(actual[permission.start()+1:]):
+            return ""
+        # An explicit new direction can authorize its own clause, not the earlier refusal.
+        raw = raw[permission.start()+1:] if "「" not in raw and "『" not in raw and "“" not in raw else actual[permission.start()+1:]
+    return raw
+
+
+def web_blocked(question):
+    return not _public_clause(question)
+
+
+def is_open_lookup(question):
+    return bool(_LOOKUP_ONLY.fullmatch(question.strip()))
+
+
+def is_refinement(question):
+    return bool(_REFINE.fullmatch(question.strip().strip("。！!？?")))
+
+
+def is_topic_change(question):
+    return bool(_DROP_TOPIC.search(question))
+
+
+def public_words(question):
+    """Only the requester's public clauses. No quote, recent group text or OCR is an egress source."""
+    source = _public_clause(question)
+    decision_text = _surface(source)
+    def object_name(match):
+        label = match[0][1:-1].strip()
+        if (not _PUBLIC_LOOKUP.search(decision_text) or _WEB_STOP.search(label)
+                or _QUOTED_SPEECH.search(label) or _LOCAL_CLAUSE.search(label)
+                or _PRIVATE_FORM.search(label) or len(label) > 55
+                or re.search(r"给我|请你|搜索一下|搜一下|网上搜|上网查|联网", label)):
+            return " "
+        return label
+    parts = []
+    for part in _CLAUSES.split(_QUOTED_SPEECH.sub(object_name, source)):
+        part = part.strip()
+        if not part or _PRIVACY_CLAUSE.search(part):
+            continue
+        local = _LOCAL_CLAUSE.search(part)
+        if local:
+            part = part[:local.start()].strip()
+            # "阿青在群里说了什么" is not a public subject.
+            if not re.search(r"联网|公开|官网|网上|上网", part):
+                continue
+        part = _PRIVATE_FORM.sub(" ", part).strip()
+        if part and not is_open_lookup(part):
+            parts.append(part[:220])
+    return "；".join(parts)[:360]
+
+
+def mixed_request(question):
+    actual = _surface(question)
+    return bool(not web_blocked(question) and _LOCAL_LOOKUP.search(actual)
+                and re.search(r"公开|官方|官网|公网|联网|网上|上网", public_words(question)))
+
+
+@dataclass(frozen=True)
+class PublicAttempt:
+    subject: str
+    outcome: str
+
+
+class PublicTurn:
+    def __init__(self, question, *, prior="", notify=None):
+        self.bind(question, prior=prior)
+        self.notify = notify
+        self.attempts = []
+        self._search_window = None
+        self._memo = {}
+        self.last_query = ""
+        self._multi = bool(re.search(r"分别|各自|逐项|每(?:个|项|款)|对应|各.{0,3}(?:多少|时间|状态)|、", question))
+
+    def bind(self, question, *, prior=""):
+        self.allowed = not web_blocked(question)
+        self.prior = public_words(prior)
+        self.subject = "；".join(dict.fromkeys(filter(None, (self.prior, public_words(question)))))[:420]
+
+    def batch(self, calls):
+        budget = CURRENT.get()
+        if budget and self._multi:
+            planned = {self.project(entry["参数"].get("query")) for entry in calls if entry["名称"] == "search_public"}
+            planned.discard("")
+            if len(planned) > budget.search_limit:
+                with budget.lock:
+                    budget.search_limit = min(4, len(planned))
+        return [nullcontext() for _ in calls]
+
+    def cached(self, query):
+        return self._memo.get(query)
+
+    def remember(self, query, result):
+        # Only a successful query is reused. A chosen retry after a failure can still run.
+        self.last_query = query
+        if result.ok:
+            self._memo[query] = result
+
+    def time_left(self):
+        if self._search_window is None:
+            self._search_window = time.monotonic() + SEARCH_WALL_SECONDS
+        return max(0, self._search_window - time.monotonic())
+
+    def project(self, candidate):
+        if not self.allowed or len(self.subject) < 2:
+            return ""
+        # Add only words independently authorized by the request, or neutral lookup vocabulary.
+        # Free-form planner output, prior bot replies and OCR are not a disclosure grant.
+        normalized = unicodedata.normalize("NFKC", self.subject).casefold()
+        first = str(candidate).splitlines()[0].strip() if candidate else ""
+        if first and not self.prior and unicodedata.normalize("NFKC", first).casefold() in normalized:
+            return first
+        shortlist = []
+        substantive = []
+        for atom in _ALNUM.findall(str(candidate).splitlines()[0] if candidate else ""):
+            value = unicodedata.normalize("NFKC", atom).casefold()
+            stem = _ENTITY_SUFFIX.sub("", value)
+            verified = value in normalized or stem != value and stem and stem in normalized
+            if not verified and atom not in _NEUTRAL:
+                continue
+            shortlist.append(atom)
+            if verified and (re.search(r"[a-z0-9]", value) or stem != value):
+                substantive.append(atom)
+        # For a list of independent questions, allow a verified narrower subject per tool
+        # call. A broad lookup or a scope amendment still carries the original mandate.
+        if substantive and self._multi and not self.prior and shortlist:
+            return " ".join(dict.fromkeys(shortlist))[:420]
+        return " ".join((self.subject, *[atom for atom in shortlist if atom in _NEUTRAL]))[:450]
+
+    def running(self):
+        return self.notify() if self.notify else nullcontext()
+
+    def observe(self, candidate, result):
+        # Name the failed part with the same egress projection, never a private query draft.
+        if result.ok:
+            state = "收到可供核对的公开资料"
+        elif result.note == "工具没有返回内容":
+            state = "搜索结果为空，没有返回内容"
+        elif "超时" in result.note:
+            state = "搜索失败或超时"
+        elif result.note.startswith("查询没有启动"):
+            state = "这次没有启动公开搜索" + (result.note.partition("：")[2] and "：" + result.note.partition("：")[2])
+        else:
+            state = "公开搜索失败"
+        # A planned public alias can name a subquestion, but only if it occurs in the permitted request.
+        merged = self.subject.casefold()
+        atoms = [w for w in _ALNUM.findall(str(candidate).splitlines()[0] if candidate else "")
+                 if w.casefold() in merged or (_ENTITY_SUFFIX.sub("", w.casefold()) in merged
+                                              and bool(_ENTITY_SUFFIX.sub("", w.casefold())))]
+        key = " ".join(atoms[:8]) or self.subject[:140]
+        self.attempts.append(PublicAttempt(key, state))
+
+    def gaps(self):
+        return tuple(dict.fromkeys(f"{item.subject}：{item.outcome}" for item in self.attempts
+                                   if item.outcome != "收到可供核对的公开资料"))

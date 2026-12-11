@@ -28,6 +28,7 @@ from ..messaging.mentions import strip_at_labels
 from ..recent_images import FAILED, PENDING, READY, SKIPPED
 from ..timeutil import parse_utc
 from .members import SnapshotExpired
+from .slow_replies import PUBLIC_WAIT
 from .tool_router import MAX_QUESTION_CHARS, ToolTurn, read_options
 from .turns import TurnFocus
 
@@ -82,6 +83,7 @@ ASK_PUBLIC_SEARCH_TARGET = "搜索状态：当前请求没有明确的查询对�
 
 _STATUS_NOTE = {FAILED: "图片没下载成功", SKIPPED: "图片没有下载", PENDING: "图片还在下载，没等到"}
 _ERROR_NOTE = {"MagpieToolsUnavailableError": "工具服务连不上或超时", "MagpieToolsAuthError": "工具服务鉴权失败",
+               "MagpieToolsNoText": "工具没有返回内容",
                "MagpieToolsFormatError": "工具返回的格式不对", "MagpieToolsToolError": "工具执行出错",
                "TimeoutError": "工具服务连不上或超时"}
 _RETRYABLE = ("MagpieToolsUnavailableError", "TimeoutError")
@@ -228,7 +230,7 @@ def _error_note(error, tool):
     return "工具调用失败"
 
 
-def _within(work, timeout, stopped=None):
+def _within(work, timeout, stopped=None, *, search_wall=None):
     """在单独线程执行工具，等待指定时限或插件停止。"""
     from contextvars import copy_context
     from ..integrations.deadline_http import HTTP_CANCEL
@@ -252,11 +254,12 @@ def _within(work, timeout, stopped=None):
         raise SnapshotExpired("艾特插件已停止")
     thread = threading.Thread(target=target, name="mention-tool", daemon=True)
     thread.start()
+    wall = (SEARCH_WALL_SECONDS if search_wall is None else min(SEARCH_WALL_SECONDS, search_wall)) if timeout is None else timeout
     try:
         if stopped is None:
-            thread.join(SEARCH_WALL_SECONDS if timeout is None else timeout)
+            thread.join(wall)
         else:
-            deadline = time.monotonic() + (SEARCH_WALL_SECONDS if timeout is None else timeout)
+            deadline = time.monotonic() + wall
             while thread.is_alive():
                 if stopped.is_set():
                     raise SnapshotExpired("艾特插件已停止")
@@ -288,6 +291,7 @@ class MentionTools:
         self.clock = clock
         self.budget = budget
         self.stopped = stopped
+        self.public = None
 
     def run(self, **options):
         """在调用线程内完成一轮，供离线调用者使用。"""
@@ -304,9 +308,35 @@ class MentionTools:
         from ..integrations.reply_budget import CURRENT
 
         budget = CURRENT.get()
+        public = self.public
+        external = public.project(query) if public is not None else query
+        if not external:
+            return ToolResult(SEARCH, False, note="查询没有启动")
+        wall = None
+        if public is not None:
+            cached = public.cached(external)
+            if cached is not None:
+                return cached
+            wall = public.time_left()
+            if wall <= 0 or budget and budget.calls.get("search", 0) >= budget.search_limit:
+                result = ToolResult(SEARCH, False, note="查询没有启动：本轮公开检索时间或次数已用完")
+                public.observe(query, result)
+                return result
+
+        def invoke(client, timeout):
+            from ..integrations.magpie_tools import MagpieTools
+            max_chars = min(SEARCH_RESULT_CHARS, client.max_result_chars)
+            if public is not None and isinstance(client, MagpieTools):
+                return client.search(external, max_chars=max_chars, timeout=timeout, on_request=public.running)
+            with public.running() if public is not None else nullcontext():
+                return client.search(external, max_chars=max_chars, timeout=timeout)
+
         with budget.searching() if budget is not None else nullcontext():
-            return self._call(SEARCH, None, lambda client, timeout: client.search(
-                query, max_chars=min(SEARCH_RESULT_CHARS, client.max_result_chars), timeout=timeout))
+            result = self._call(SEARCH, None, invoke, search_wall=wall)
+        if public is not None:
+            public.observe(query, result)
+            public.remember(external, result)
+        return result
 
     def steps(self, *, question, room, sender, received_at, quote=None, context_question="", image_choices=(),
               previous_search="", followup_topic=None, previous_subject="", focus=None, search_date="",
@@ -328,23 +358,26 @@ class MentionTools:
         question = focus.question
         context = focus.context(previous_subject if focus.reference else "")
         outcome = ToolOutcome(context=context)
-        retry = _SEARCH_RETRY.search(question.strip())
+        may_search = self.public is None or self.public.allowed
+        retry = _SEARCH_RETRY.search(question.strip()) if may_search else None
         if retry and (previous_search or retry[1] not in ("重试", "重试一下")):
             if not previous_search:
                 outcome.ask = ASK_SEARCH_TARGET
                 return outcome
+            if self.public is not None:
+                self.public.bind(previous_search)
             outcome.search_query = previous_search
             outcome.search_subject = previous_subject
-            yield
+            yield PUBLIC_WAIT
             result = self.search(previous_search)
             outcome.results.append(replace(result, search_target=previous_search))
             return self._finish(outcome, started)
-        if followup_topic is not None:
+        if may_search and followup_topic is not None:
             if not followup_topic:
                 outcome.ask = ASK_PUBLIC_SEARCH_TARGET
                 return outcome
             outcome.search_query = f"核对对象：{followup_topic}\n问题：{question[:400]}\n请优先核对官方来源，只返回相关结果。"
-            yield
+            yield PUBLIC_WAIT
             result = self.search(outcome.search_query)
             outcome.results.append(result)
             return self._finish(outcome, started)
@@ -414,7 +447,7 @@ class MentionTools:
                     self.images.mark_used(candidate)
                     vision_text = result.text
 
-        if question and not all_images and not retry:
+        if question and may_search and not all_images and not retry:
             if vision_text is not None:
                 turn.record_vision(vision_text)
             search_reason = "explicit" if explicit_search else None
@@ -437,7 +470,7 @@ class MentionTools:
                     query = (f"{query[:750]}\n核对日期：{search_date}。优先用相应日期的一手来源，标明资料适用的时间、"
                              "版本或场次。只查本轮问题；资料只支持一部分时说明哪些细节没核实。")
                 outcome.search_query = query[:1000]
-                yield
+                yield PUBLIC_WAIT
                 result = self.search(outcome.search_query)
                 outcome.results.append(result)
                 if result.ok:
@@ -508,7 +541,7 @@ class MentionTools:
                     _VISION_CACHE.popitem(last=False)
         return result
 
-    def _call(self, tool, deadline, invoke, *, attempt_seconds=None, retries=0):
+    def _call(self, tool, deadline, invoke, *, attempt_seconds=None, retries=0, search_wall=None):
         """调用一次工具；``retries`` 次内遇到超时或服务连不上，且剩余时间够一次调用时再试。"""
         failed = ToolResult(tool, False, note="这轮时间不够，没来得及调用")
         for attempt in range(retries + 1):
@@ -521,7 +554,10 @@ class MentionTools:
                 timeout = None if deadline is None else max(0.1, deadline - self.clock())
                 if timeout is not None and attempt_seconds is not None and attempt < retries:
                     timeout = min(timeout, attempt_seconds)
-                text = _within(lambda: invoke(client, timeout), timeout, self.stopped).text.strip()
+                work = lambda: invoke(client, timeout)
+                value = (_within(work, timeout, self.stopped, search_wall=search_wall)
+                         if search_wall is not None else _within(work, timeout, self.stopped))
+                text = value.text.strip()
             except SnapshotExpired:
                 raise
             except Exception as error:  # 原始错误可能带路径或服务端细节，只转述类别

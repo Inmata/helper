@@ -254,12 +254,12 @@ class ReplyWait:
                 token = CURRENT.set(budget)
                 try:
                     budget.remaining(1)
-                    next(turn)
+                    step = next(turn)
                 except StopIteration:
                     return
                 finally:
                     CURRENT.reset(token)
-                yield
+                yield step
         except ReplyCallLimit:
             if budget.research_started is not None:
                 self.finish(budget, "这次给我的模型调用预算不够用，历史资料还没查完，不是不想查", quiet=False)

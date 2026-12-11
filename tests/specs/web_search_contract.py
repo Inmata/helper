@@ -168,6 +168,10 @@ class Boundaries:
             if record in payload:
                 proof = next((row["来源编号"] for row in rows if record in row["内容"]), "")
                 from_sources.append(f"{reply}<依据>{proof}</依据>" if proof else reply)
+        # An ordinary writer can relay stage facts alongside sourced content.
+        source_notes = re.search(r"【本轮各来源实际结果】([^【\n]*)", payload)
+        if source_notes:
+            from_sources.append(source_notes.group(1).strip())
         # The fake writer can relay per-item uncertainty only if it was told the item and a non-success outcome.
         failure = r"(?:未核实|没核实|没有返回|未返回|查不到|无可用|失败|超时|结果为空)"
         for subject in self.unverified_items:
@@ -912,3 +916,107 @@ class WebProgressContracts(TestCase):
         self.h.answer(contains=(OPEN,))
         self.assertTrue(wording_began, "旧版没有启动联网进度写作，迟到的防线还没有被触发")
         self.assertEqual([], self.progress(), self.trail)
+
+
+class PublicTransportContracts(TestCase):
+    """Real MCP validation and budget; outbound bytes are intercepted before any socket."""
+    def setUp(self):
+        from unittest.mock import patch
+        from test_magpie_tools import Response, call_body, init_body
+        from wxbot_framework.integrations.magpie_tools import MagpieTools
+
+        self.h = h = SearchContracts()
+        h.setUp()
+        self.addCleanup(h.doCleanups)
+        self.wire = []
+        self.response = lambda _query: ""
+        h.f.ctx._magpie = MagpieTools({"base_url": "http://127.0.0.1:3425"})
+
+        def exchange(request, timeout):
+            item = json.loads(request.data)
+            if item["method"] == "initialize":
+                return init_body(item["id"])
+            if item["method"] == "notifications/initialized":
+                return Response(status=202)
+            query = item["params"]["arguments"]["query"]
+            self.wire.append(query)
+            return call_body(self.response(query), item["id"])
+
+        self.enterContext(patch("wxbot_framework.integrations.magpie_tools.urlopen", side_effect=exchange))
+
+    def test_mcp_empty_text_gets_empty_status_not_a_transport_failure(self):
+        self.h.model.public = True
+        self.h.model.try_web = ["苏州博物馆 周五 开放 公告"]
+        self.h.say("帮我核实苏州博物馆这个周五的开放公告。")
+        self.assertTrue(self.wire)
+        self.h.answer(matches=("结果为空|没有返回内容",), excludes=("断网", "周五不开", "工具服务连不上"))
+
+    def test_authorized_independent_subjects_reach_actual_mcp_budget_and_keep_usable_results(self):
+        self.h.model.public = True
+        topics = ("甲产品", "乙产品", "丙产品", "丁产品")
+        self.h.model.try_web = [topic + " 公开发布" for topic in topics]
+        self.response = lambda query: next(("甲产品：" + OPEN if topic == "甲产品" else
+                    "丙产品：" + HOLD if topic == "丙产品" else "") for topic in topics if topic in query)
+        self.h.model.topics = (("甲产品：" + OPEN, "甲已确认开放"), ("丙产品：" + HOLD, "丙仍是预告"))
+        self.h.model.unverified_items = ("乙产品", "丁产品")
+        self.h.say("甲、乙、丙、丁这四款本周分别开放了没有？请按项核实公开资料。")
+        self.assertTrue(all(any(topic in query for query in self.wire) for topic in topics), self.wire)
+        self.h.answer(contains=("甲已确认开放", "丙仍是预告", "乙产品未核实", "丁产品未核实"),
+                      excludes=("四款都开放", "丙已开放"), single=False)
+
+
+class PublicScopeHoldouts(TestCase):
+    def setUp(self):
+        self.h = SearchContracts()
+        self.h.setUp()
+        self.addCleanup(self.h.doCleanups)
+
+    def test_same_person_can_say_then_search_online_but_another_person_does_not_get_that_question(self):
+        h = self.h
+        h.say("翎羽知识库 Alt3 今天官方还允许新用户免费导出吗？")
+        h.say("刚吃了烤红薯", sender=B)
+        h.say("帮我搜一下", sender=B)
+        self.assertEqual(h.web.queries, [])
+        h.say("那就网上搜一下")
+        self.assertTrue(h.web.queries)
+        self.assertTrue(all("翎羽知识库" in q and "Alt3" in q and "烤红薯" not in q for q in h.web.queries))
+
+    def test_withdrawn_topic_cannot_be_read_back_by_a_vague_search_even_before_bot_replies(self):
+        h = self.h
+        h.say("核对纸鸢浏览器 Alt5 最新版允许导出吗？")
+        h.seed("不说这个了", sender=A)
+        h.web.queries.clear()
+        h.say("查一下")
+        self.assertEqual(h.web.queries, [])
+
+    def test_explicitly_named_quoted_product_keeps_its_public_question_without_private_note(self):
+        h = self.h
+        h.public_turn("纸鸢浏览器 Arc5 官网 发布时间 PNX_7766_ZETA", "示例：开放公告")
+        h.say("去官网查一下『纸鸢浏览器 Arc5』哪天发布的。备注：PNX_7766_ZETA。那是群里代号，不要外发。")
+        self.assertTrue(h.web.queries)
+        joined = "\n".join(h.web.queries)
+        self.assertIn("纸鸢浏览器 Arc5", joined)
+        self.assertRegex(joined, "哪天发布|发布时间")
+        self.assertNotIn("pnx_7766_zeta", joined.casefold())
+
+    def test_mixed_answer_is_checked_against_two_distinct_sources(self):
+        h = self.h
+        h.history_fixture()
+        h.model.local = True
+        h.public_turn("DemoTool 7 香港官网 标准版 价格", PUBLIC_PRICE)
+        judge = h.model.noul
+        reviewed = []
+
+        def review(state, questions, **options):
+            if "本轮公开资料" not in state:
+                return judge(state, questions, **options)
+            reviewed.append(state)
+            has_public = PUBLIC_PRICE in state["本轮公开资料"]
+            has_local = any(LOCAL_PRICE in json.dumps(value, ensure_ascii=False) for key, value in state.items()
+                            if key not in ("问题", "拟回答", "本轮公开资料"))
+            return [0.99] if has_public and has_local else [0.02]
+
+        h.model.noul = review
+        h.say("查现在香港官网 DemoTool 7 标准版多少钱，再比较咱群旧消息里报过多少。")
+        self.assertTrue(reviewed)
+        h.answer(contains=("群里曾报399港元", "官网为429港元"), single=False)

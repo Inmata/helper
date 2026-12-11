@@ -20,7 +20,9 @@ from .song_request import SONG_CAPABILITY, Songbook, command_song, follow_song, 
 from .image_plan import ImageProfiles
 from .image_reply import EDIT_HINT, PROGRESS_WORDS, ImageReply
 from .portraits import MAX_REFERENCES, SELF_AVATAR_HINT, asks_portrait_list
-from wxbot_framework.conversation.slow_replies import SlowReplies
+from wxbot_framework.conversation.slow_replies import PUBLIC_WAIT, SlowReplies
+from wxbot_framework.conversation.public_search import (PublicTurn, can_anchor_public, is_open_lookup, is_refinement,
+                                                       is_topic_change, mixed_request)
 from wxbot_framework.conversation.evidence_tools import ConversationEvidence
 from wxbot_framework.conversation.evidence_answer import CITATION_PROMPT, PROFILE_PROMPT, extract_references, source_view
 from wxbot_framework.conversation.person_search import requested_history, resolve_request
@@ -272,11 +274,12 @@ class Plugin:
                             members=self.members)
 
     def _run_tools(self, message, ctx, question, snapshot=None, *, resolved_quote=None, follow=False,
-                   group_context=None, stop_at=None, vision_until=None):
+                   group_context=None, stop_at=None, vision_until=None, public=None):
         """本轮艾特的看图 / 联网；没开启时返回空结果。Jev 读不出来时只按明确说法执行。"""
         if self.tools is None:
             return ToolOutcome()
         tools = self._tools(ctx)
+        tools.public = public
         # 只艾特没写正文时，他上一条发言（如“这张图是啥意思？”）才是真正的问题。
         context_question = ""
         followup_topic = None
@@ -287,9 +290,16 @@ class Plugin:
             context_question = previous_question(
                 snapshot.messages, now=now,
                 is_mention=lambda text: bool(typed_at(text, names)))
-        if snapshot is not None:
-            followup_topic = public_search_topic(question or context_question, previous=snapshot.messages,
-                                                 history=snapshot.history, now=now)
+        effective_question = question or context_question
+        if public is not None and not question and context_question:
+            public.bind(context_question)
+        if public and is_open_lookup(effective_question):
+            followup_topic = public.prior
+        elif snapshot is not None:
+            followup_topic = public_search_topic(effective_question, previous=snapshot.messages,
+                                                 history=snapshot.history if public is None else (), now=now)
+            if public and followup_topic and public.allowed:
+                public.bind(effective_question, prior=followup_topic)
         key = (message.session_id, message.chat_id, message.sender_id)
         arrived = message.received_at
         with self._followup_lock:
@@ -303,6 +313,8 @@ class Plugin:
             focus=replace(focus,reference=linked.note)
         elif bot_quote and resolved_quote:
             focus = replace(focus, reference=resolved_quote["text"][:220])
+            if public and public.allowed and last_subject and len(question) <= 18:
+                public.bind(question, prior=last_subject)
         elif follow:
             previous = self.members.turns.continuation(message)
             if previous is not None:
@@ -312,6 +324,9 @@ class Plugin:
             intent = exchange_intent(question, reference) if anchor else ""
             if intent and self._turn_judge(ctx, intent, anchor, previous=reference, new=question):
                 focus = replace(focus, anchor=anchor, reference=reference, clarifying=intent == "clarify")
+                if public and public.allowed and intent == "clarify" and any(
+                        row.get("sender_id") == message.sender_id and row.get("text") == anchor for row in snapshot.history):
+                    public.bind(question, prior=anchor)
         outcome = yield from tools.steps(question=question, room=message.chat_id, sender=message.sender_id,
                                          received_at=arrived, quote=message.data.get("quote"),
                                          image_choices=choices, previous_search=last_search, followup_topic=followup_topic,
@@ -322,7 +337,9 @@ class Plugin:
         with self._followup_lock:
             if choices and any(result.image_number for result in outcome.results):
                 self._image_choices.pop(key, None)
-            if outcome.search_query:
+            if public and public.last_query:
+                _remember_tool_followup(self._last_searches, key, arrived, (public.last_query, public.subject))
+            elif public is None and outcome.search_query:
                 _remember_tool_followup(self._last_searches, key, arrived,
                                         (outcome.search_query, outcome.search_subject or outcome.search_query))
         return outcome
@@ -1125,42 +1142,86 @@ class Plugin:
             investigation = None
             evidence = None
             inventory = asks_portrait_list(clean_query)
-            research_acked = False
+            acked = threading.Event()
+            ack_lock = threading.Lock()
 
-            def submit_research_ack(done_event):
-                nonlocal research_acked
-                if research_acked or self._status is None:
+            def submit_research_ack(done_event, *, public=False):
+                if acked.is_set() or self._status is None:
                     return
-                research_acked = True
+
                 @contextmanager
                 def ack_guard():
                     with self._delivery_guard(message, ctx.response_guard, routing_snapshot, personality):
-                        if done_event.is_set() or (active_budget is not None and (active_budget.sent or active_budget.sending or active_budget.closed)):
+                        if (acked.is_set() or done_event.is_set() or active_budget is not None
+                                and (active_budget.sent or active_budget.sending or active_budget.closed)):
                             raise SnapshotExpired("取材已结束")
                         yield
+
                 def run():
                     yield
                     if RESEARCH_ACK_DELAY > 0 and done_event.wait(RESEARCH_ACK_DELAY):
                         return
-                    if done_event.is_set() or self._status.queue.stopped.is_set():
+                    if acked.is_set() or done_event.is_set() or self._status.queue.stopped.is_set():
                         return
-                    text = self._status.compose(message, ctx, {"本群取材受理": "已收到问题，正在去翻群里的历史记录"},
-                                                personality=personality, guard=ack_guard, question=clean_query)
-                    if text:
+                    state = ({"公开查询进度": "本次公开搜索已经发起，正在等待结果"} if public else
+                             {"本群取材受理": "已收到问题，正在去翻群里的历史记录"})
+                    text = self._status.compose(message, ctx, state, personality=personality,
+                                                guard=ack_guard, question=clean_query)
+                    if text and ack_lock.acquire(blocking=False):
                         try:
                             from wxbot_framework.integrations.reply_measure import DELIVERY_PURPOSE
                             purpose = DELIVERY_PURPOSE.set("progress")
                             try:
-                                ctx.reply_at(message, text, delivery_guard=ack_guard)
+                                result = ctx.reply_at(message, text, delivery_guard=ack_guard)
+                                from wxbot_framework.messaging.text_receipts import PendingText
+                                if result or isinstance(result, PendingText):
+                                    acked.set()
                             finally:
                                 DELIVERY_PURPOSE.reset(purpose)
                         except (SnapshotExpired, RuntimeError):
                             ctx.logger.info("取材受理回话已失效")
+                        finally:
+                            ack_lock.release()
                 self._status.queue.handoff(object(), run())
 
+            @contextmanager
+            def search_started():
+                done = threading.Event()
+                submit_research_ack(done, public=True)
+                try:
+                    yield
+                finally:
+                    done.set()
+
+            search_key = turn_key(message)
+            with self._followup_lock:
+                previous_web = _tool_followup(self._last_searches, search_key, message.received_at, SEARCH_RETRY_SECONDS)
+            recent_own = [strip_at_labels(str(row.get("text") or "")).strip() for row in reversed(snapshot.messages)
+                          if not row.get("bot_generated")]
+            prior_question = next((line for line in recent_own if line and not is_open_lookup(line)),
+                                  previous.question if previous else "")
+            saved_subject = previous_web[1] if previous_web else ""
+            same_web = bool(saved_subject and prior_question and not is_topic_change(prior_question)
+                            and (prior_question in saved_subject or saved_subject in prior_question))
+            if same_web:
+                prior_question = saved_subject
+            refined = bool(same_web and is_refinement(clean_query))
+            follow_public = bool(is_open_lookup(clean_query) and not is_topic_change(prior_question)
+                                 and (can_anchor_public(prior_question) or same_web))
+            web = PublicTurn(clean_query, prior=prior_question if refined or follow_public else "", notify=search_started)
+            web_slots = mixed_request(clean_query)
+            addressed_for_web = bool(self._source(message) or message.data.get("_contextual_frame"))
+            both_sources = False
             if not inventory:
                 with work("理解问题", prepare_until):
                     routing = material_needs(judge, clean_query, snapshot, quote_hint, previous)
+                if refined and web.allowed:
+                    routing = replace(routing, public=True, history="", route="按需")
+                elif web_slots and web.allowed:
+                    routing = replace(routing, public=True, history=routing.history or "topic", route="定向查找")
+                elif not web.allowed and routing.public:
+                    routing = replace(routing, public=False, correcting_public=False)
+                both_sources = bool(web.allowed and routing.public and routing.history)
                 mark("取材判断")
 
             if routing and (routing.history or raw_quote.get("ref_type") not in ("3", "47")):
@@ -1459,7 +1520,9 @@ class Plugin:
                 planning_model = getattr(ctx, "llm", None)
             except ValueError:
                 planning_model = None
-            if (investigation is None and not personal and callable(getattr(planning_model, "complete_json", None))
+            public_summary = ()
+            research_notes = ()
+            if ((investigation is None and not personal or both_sources) and callable(getattr(planning_model, "complete_json", None))
                     and not (missing_quote or quoted_image or inventory) and can_prepare()):
                 target_quote = quote or quote_hint
                 if "correction" in intents and (quote_is_bot or (not target_quote and originals)):
@@ -1468,7 +1531,7 @@ class Plugin:
                     with work("理解问题", prepare_until):
                         routing = material_needs(judge, clean_query, snapshot, target_quote, previous)
                 fresh, route, correcting_public = routing.public, routing.route, routing.correcting_public
-                fresh = bool(matches.refresh) or (fresh and (not matches.answers or correcting_public))
+                fresh = web.allowed and (bool(matches.refresh) or (fresh and (not matches.answers or correcting_public)))
                 learning = corrections is not None and (correcting_public or "correction" in intents or matches.refresh)
                 has_link = "https://" in message.text or "http://" in message.text
 
@@ -1500,17 +1563,24 @@ class Plugin:
                                 prepare_until = active_budget.local_research()
                             else:
                                 active_budget.llm_limit = max(5, active_budget.llm_limit)
-                    lookup = self._tools(ctx).search if fresh and self.tools is not None else None
+                    lookup = None
+                    if fresh and self.tools is not None and web.subject:
+                        runner = self._tools(ctx)
+                        runner.public = web
+                        lookup = runner.search
+                    local_part = investigation if both_sources and fresh else None
                     done_event = threading.Event() if not fresh else None
                     if done_event is not None:
                         submit_research_ack(done_event)
                     try:
-                        yield  # 与原有联网流程一样，让同群其他人的任务先运行。
+                        yield PUBLIC_WAIT if fresh and lookup is not None else None
                         with work("联网查资料" if fresh else "查群聊资料", prepare_until, reserve_llm=0 if fresh else 2):
                             investigation = gather_answer_material(
-                                planning_model, self.members, ctx.knowledge, message, snapshot, clean_query, target_quote,
+                                planning_model, self.members, ctx.knowledge, message, snapshot,
+                                "\n".join((prior_question, clean_query)) if refined else clean_query, target_quote,
                                 current=fresh, search=lookup, guard=lambda: ctx.response_guard(snapshot, personality),
-                                logger=ctx.logger, evidence=evidence if not fresh else None, previous=previous, route=route)
+                                logger=ctx.logger, evidence=evidence if not fresh else None, previous=previous, route=route,
+                                allocate=web.batch if fresh else None)
                             if investigation and investigation.person_queries:
                                 personal = investigation.person_queries
                     except LLMContentBlocked:
@@ -1520,6 +1590,26 @@ class Plugin:
                     finally:
                         if done_event is not None:
                             done_event.set()
+                    if fresh:
+                        research_notes = web.gaps()
+                        if web.attempts:
+                            with self._followup_lock:
+                                _remember_tool_followup(self._last_searches, search_key, message.received_at,
+                                                       (web.subject, web.subject))
+                        if local_part:
+                            if investigation and investigation.public:
+                                if local_part.local:
+                                    investigation = replace(investigation, local=local_part.local + investigation.local)
+                                else:
+                                    public_summary = ("本群旧记录没有找到能支持本次问题的原话",)
+                                personal = None
+                            elif local_part.local:
+                                investigation = local_part
+                                fresh = False
+                                if not research_notes:
+                                    research_notes = ("这次没能核实对应的公开资料",)
+                        if fresh and both_sources and not local_part:
+                            public_summary = ("本群资料本次未查到可用依据",)
                     if investigation is not None and facts and not matches.facts and not matches.refresh:
                         more = [{"消息编号": item.get("消息编号"), "发言人": item.get("发言人"),
                                  "内容": item["内容"][:300]} for item in investigation.local
@@ -1539,6 +1629,13 @@ class Plugin:
                         yield from respond("；".join(row.statement.rstrip("。") for row in matches.answers) + "。", QA)
                     elif investigation and any(row.get("类别") == "公开搜索结果" for row in investigation.sources):
                         reply = public_limit()
+                        if reply:
+                            remember_draft(reply)
+                            yield from respond(reply, QA)
+                    elif addressed_for_web:
+                        state = research_notes or ("本次没有启动公开搜索，无法据此核实",)
+                        ctx.logger.info("公开查询无正文资料：消息=%s 已调用=%d", snapshot.anchor_id, len(web.attempts))
+                        reply = local_status({"公开查询状态": "；".join(state)})
                         if reply:
                             remember_draft(reply)
                             yield from respond(reply, QA)
@@ -1666,7 +1763,7 @@ class Plugin:
                 ctx.logger.info("艾特准备计时：消息=%s %s", snapshot.anchor_id, " ".join(marks))
                 outcome = yield from self._run_tools(message, ctx, clean_query, snapshot, resolved_quote=quote, follow=plain,
                                                      group_context=context.search_scope(snapshot.history),
-                                                     stop_at=prepare_until, vision_until=vision_until)
+                                                     stop_at=prepare_until, vision_until=vision_until, public=web)
             pending_choices = outcome.image_choices
             material = [{"id": row["消息编号"], "name": item["对象"], "time": row["时间"], "text": row["内容"]}
                         for item in personal or () for row in item["消息"]]
@@ -1707,6 +1804,9 @@ class Plugin:
                         "直接用一句口语解释这段话想表达的意思。只谈你的本意，省去背景复述和对其他发言者言行、动机的归因。"
                     )
                     options["turn_context"] = "\n".join(filter(None, (options.get("turn_context"), explanation)))
+            if research_notes or public_summary:
+                options["turn_context"] = "\n".join(filter(None, (options.get("turn_context"),
+                    "【本轮各来源实际结果】" + "；".join((*research_notes, *public_summary)))))
             can_voice = fixed_voice or (not detail and not outcome.used and voice_supported)
             if can_voice:
                 options["system"] = SYSTEM + VOICE_PROMPT
@@ -1843,9 +1943,12 @@ class Plugin:
                 with work("核对回复", review_until):
                     if fresh:
                         public_review = review_current_answer(judge, clean_query, reply, investigation.public_text,
-                                                              now=self.members.now())
+                                                              now=self.members.now(),
+                                                              **({"local": investigation.local} if investigation.local else {}))
                         accepted = public_review == ACCEPTED
                         contradicts = False
+                        ctx.logger.info("公开答复核验：消息=%s 判定=%s 公开组=%d 群内组=%d", snapshot.anchor_id,
+                                        public_review, len(investigation.public), len(investigation.local))
                     elif cited_local:
                         decision, checked_text, batches, checked, cited = review_cited_reply(judge, answer_question, reply, claims, investigation)
                         accepted = decision.status == ACCEPTED
@@ -1906,8 +2009,18 @@ class Plugin:
                         return
                 elif contradicts and matches.answers:
                     reply = "；".join(row.statement.rstrip("。") for row in matches.answers) + "。"
-                elif fresh and public_review == REJECTED:
-                    reply = public_limit()
+                elif fresh:
+                    if investigation.local and addressed_for_web:
+                        reply = local_status({
+                            "公开查询核对": "这次没有核实出可靠公开结论",
+                            "本群找到的独立原话": [row["内容"][:180] for row in investigation.local[:3]],
+                        })
+                    elif public_review == REJECTED:
+                        reply = public_limit()
+                    elif addressed_for_web:
+                        reply = local_status({"公开查询核对": "本次找到公开资料，但没能完成核对，不能确认结论"})
+                    else:
+                        return
                     if not reply:
                         return
                 else:

@@ -107,6 +107,7 @@ class ReplyBudget:
         self.calls = {}
         self.llm_limit = 3
         self.jev_limit = 8
+        self.search_limit = 2
         self.reading = ReadingBudget()
         self.source_id = 0
         self.stage = "排队"
@@ -199,7 +200,7 @@ class ReplyBudget:
             if self.closed or remaining <= 0:
                 raise ReplyExpired("本轮回复已到截止时间")
             if kind:
-                limit = {"llm": self.llm_limit - reserve_llm, "jev": self.jev_limit, "search": 2}[kind]
+                limit = {"llm": self.llm_limit - reserve_llm, "jev": self.jev_limit, "search": self.search_limit}[kind]
                 if self.calls.get(kind, 0) >= limit:
                     raise ReplyCallLimit("本轮调用额度已用完")
                 self.calls[kind] = self.calls.get(kind, 0) + 1

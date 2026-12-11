@@ -67,6 +67,10 @@ class MagpieToolsFormatError(MagpieToolsError):
     """响应不符合 MCP/JSON-RPC 约定。"""
 
 
+class MagpieToolsNoText(MagpieToolsFormatError):
+    """The tool returned a recognized text result, but without any text."""
+
+
 class MagpieToolsToolError(MagpieToolsError):
     """工具本身执行失败（``isError``），例如图片读不出来。"""
 
@@ -253,7 +257,10 @@ def _tool_text(result):
     text = "\n".join(item["text"] for item in content
                      if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str))
     if not text.strip():
-        raise MagpieToolsFormatError("Magpie MCP 工具没有返回文本")
+        if not content or any(isinstance(item, dict) and item.get("type") == "text"
+                              and isinstance(item.get("text"), str) for item in content):
+            raise MagpieToolsNoText("Magpie MCP 工具没有返回文本")
+        raise MagpieToolsFormatError("Magpie MCP 工具的结果不是文本")
     return text
 
 
@@ -369,10 +376,10 @@ class _McpEndpoint:
         finally:
             self._lock.release()
 
-    def call(self, name, arguments, *, timeout=None):
-        return _tool_text(self.call_raw(name, arguments, timeout=timeout))
+    def call(self, name, arguments, *, timeout=None, on_request=None):
+        return _tool_text(self.call_raw(name, arguments, timeout=timeout, on_request=on_request))
 
-    def call_raw(self, name, arguments, *, timeout=None):
+    def call_raw(self, name, arguments, *, timeout=None, on_request=None):
         """调用一个工具并返回原始结果；同一请求最多重试一次（仅会话过期时）。
 
         ``timeout`` 可缩短配置的时限。搜索未指定时限时，仅初始化受配置约束。
@@ -389,7 +396,9 @@ class _McpEndpoint:
         for attempt in (0, 1):
             request["id"] = next(self._ids)
             try:
-                events = self._post(request, None if unbounded else deadline, request["id"])
+                from contextlib import nullcontext
+                with on_request() if on_request is not None else nullcontext():
+                    events = self._post(request, None if unbounded else deadline, request["id"])
             except _SessionExpired:
                 if attempt:
                     raise MagpieToolsUnavailableError("Magpie MCP 会话失效且重新初始化后仍被拒绝") from None
@@ -497,7 +506,7 @@ class MagpieTools:
             arguments["prompt"] = prompt
         return self._bounded(self._vision.call("analyze_image", arguments, timeout=timeout), limit)
 
-    def search(self, query, *, max_chars=None, timeout=None):
+    def search(self, query, *, max_chars=None, timeout=None, on_request=None):
         """等待搜索服务返回网页摘要和 URL。可选 timeout 限制整次调用。"""
         if not isinstance(query, str) or not query.strip():
             raise ValueError("搜索词不能为空")
@@ -506,7 +515,8 @@ class MagpieTools:
             raise ValueError(f"搜索词不能超过 {MAX_QUERY_CHARS} 字")
         limit = self._result_limit(max_chars)
         timeout = self._call_timeout(timeout)
-        return self._bounded(self._web.call("web_search", {"query": query}, timeout=timeout), limit)
+        return self._bounded(self._web.call("web_search", {"query": query}, timeout=timeout,
+                                            on_request=on_request), limit)
 
     def fetch(self, url, *, max_chars=None, offset=0):
         """抓取网页正文；``max_chars`` 同时作为服务端和本地的长度上限。"""

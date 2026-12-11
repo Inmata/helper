@@ -13,6 +13,7 @@ from ..integrations.reply_measure import emit
 from ..messaging.text_receipts import PendingText, TEXT_RECEIPT_SECONDS, TextNotSubmitted
 from ..messaging.reply_piece import CURRENT_PIECE, Piece, PreviousPiecePending, piece_scope
 from .members import SnapshotExpired
+from .slow_replies import PUBLIC_WAIT
 from .turns import CLARIFICATION_SECONDS, FOLLOW_SECONDS, judge_turn, turn_key
 from .utterance import Interjected
 
@@ -253,8 +254,13 @@ class ReplyWait:
             while True:
                 token = CURRENT.set(budget)
                 try:
-                    budget.remaining(1)
+                    with budget.lock:
+                        budget.remaining(1)
+                        budget.public_queued = False
                     step = next(turn)
+                    if step is PUBLIC_WAIT:
+                        with budget.lock:
+                            budget.public_queued = True
                 except StopIteration:
                     return
                 finally:
@@ -269,7 +275,7 @@ class ReplyWait:
             if budget.research_started is not None:
                 self.finish(budget, "这次查历史资料的时间预算到了，还没查完，不是不想查", quiet=False)
             else:
-                self.finish(budget, timeout_reason(budget.stage), quiet=True)
+                self.finish(budget, timeout_reason(budget.stage), quiet=True, expired=True)
         except SnapshotExpired:
             return
         except Exception as error:
@@ -290,7 +296,7 @@ class ReplyWait:
             if job is not None:
                 emit("turn_closed", source_id=budget.source_id, submitted=budget.sent, stage=budget.stage)
 
-    def finish(self, budget, reason, *, blocked=False, quiet=False):
+    def finish(self, budget, reason, *, blocked=False, quiet=False, expired=False):
         with self.lock:
             job = self.jobs.pop(id(budget), None)
             if job is None:
@@ -301,6 +307,9 @@ class ReplyWait:
             key = turn_key(message)
             with budget.lock:
                 budget.closed = True
+                public_queue_expired = expired and budget.public_queued and budget.public_addressed
+                if public_queue_expired:
+                    reason = "等待公开搜索的时间已超时，本轮没轮到启动这次搜索，没有查证结果"
                 draft = budget.ready
                 if blocked or (draft is not None and not budget.draft_is_current(draft)):
                     draft = None
@@ -322,6 +331,14 @@ class ReplyWait:
                     self.outcomes.popitem(last=False)
         if draft is not None:
             self._send(job, draft)
+        elif public_queue_expired and not budget.attempted:
+            @contextmanager
+            def current_request():
+                with self._guard(job)():
+                    if not budget.recovery_valid or not budget.authorization_current():
+                        raise SnapshotExpired("排队中的问题已被替换或撤回")
+                    yield
+            self.status.submit(message, ctx, facts, personality=personality, guard=current_request, final=True)
         elif blocked or (not quiet and not budget.attempted):
             self.status.submit(message, ctx, facts, personality=personality, guard=self._guard(job), question="")
 
@@ -430,7 +447,7 @@ class ReplyWait:
                     due = (draft is not None and draft.send_seconds > 0 and not budget.attempted and
                            now + draft.send_seconds + 0.5 >= budget.deadline)
                 if expired or due:
-                    self.finish(budget, timeout_reason(stage), quiet=True)
+                    self.finish(budget, timeout_reason(stage), quiet=True, expired=expired)
 
     def close(self):
         self.stopped.set()

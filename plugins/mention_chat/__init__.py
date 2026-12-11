@@ -1211,6 +1211,9 @@ class Plugin:
             web = PublicTurn(clean_query, prior=prior_question if refined or follow_public else "", notify=search_started)
             web_slots = mixed_request(clean_query)
             addressed_for_web = bool(self._source(message) or message.data.get("_contextual_frame"))
+            if active_budget is not None:
+                with active_budget.lock:
+                    active_budget.public_addressed = addressed_for_web
             both_sources = False
             if not inventory:
                 with work("理解问题", prepare_until):

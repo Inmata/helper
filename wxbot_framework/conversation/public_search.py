@@ -37,7 +37,7 @@ _CLAUSES = re.compile(r"[，,；;。！？!?\r\n]+")
 _ENTITY_SUFFIX = re.compile(r"(?:产品|公司|展览|场馆|功能|方案|服务|型号|版本|项目)$")
 _QUESTION_SHAPE = re.compile(r"[?？]|什么|哪个|哪家|多少|几时|几点|怎么|如何|是否|吗[。！!]*$")
 _PUBLIC_REQUEST = re.compile(
-    r"^(?:(?:那就|那你就|另外(?:一个问题)?|另一个问题|另一件事|先|再|并|同时|还|也|顺便|请|能否|能不能|你|帮我|给我|麻烦|"
+    r"^(?:(?:那就|那你就|另外(?:一个问题)?|另一个问题|另一件事|然后|接着|接下来|最后|先|再|并|同时|还|也|顺便|请|能否|能不能|你|帮我|给我|麻烦|"
     r"只|仅|按项|逐项|分别|去|到|在)[：:\\s]*)*"
     r"(?:(?:联网|上网|网上|官网|公网)(?:去|上|直接)?(?:查|搜|核对|核实|确认)?|"
     r"查(?:看|查)?|搜(?:搜|索)?|查询|核实|核对|确认)")
@@ -61,7 +61,32 @@ def _surface(text):
     text = strip_at_labels(str(text or "")).strip()
     if _TRANSFORM.match(text):
         return ""
-    return _QUOTED_SPEECH.sub(" ", text)
+    # Preserve offsets so the authorized clause can be sliced from the original, including actual titles.
+    return _QUOTED_SPEECH.sub(lambda match: " " * len(match[0]), text)
+
+
+def _asks_public(part):
+    return bool(_PUBLIC_REQUEST.match(part.strip()) or
+                (_QUESTION_SHAPE.search(part) and _PUBLIC_LOOKUP.search(part)))
+
+
+def _outside_lookup(text):
+    return any(_asks_public(part) for part in _CLAUSES.split(text))
+
+
+def _split_spoken_clauses(text, quoted):
+    clauses = [""]
+    left = 0
+    for match in _QUOTED_SPEECH.finditer(text):
+        outside = _CLAUSES.split(text[left:match.start()])
+        clauses[-1] += outside[0]
+        clauses.extend(outside[1:])
+        clauses[-1] += quoted(match)
+        left = match.end()
+    outside = _CLAUSES.split(text[left:])
+    clauses[-1] += outside[0]
+    clauses.extend(outside[1:])
+    return clauses
 
 
 def _public_clause(question):
@@ -69,12 +94,14 @@ def _public_clause(question):
     actual = _surface(raw)
     if not actual:
         return ""
+    if any(_outside_lookup(match[0][1:-1]) for match in _QUOTED_SPEECH.finditer(raw)) and not _outside_lookup(actual):
+        return ""  # A command inside quoted material never authorizes that action.
     if _WEB_STOP.search(actual) or _LOCAL_ONLY.search(actual):
         permission = _FRESH_AUTH.search(actual)
         if not permission or _WEB_STOP.search(actual[permission.start()+1:]):
             return ""
         # An explicit new direction can authorize its own clause, not the earlier refusal.
-        raw = raw[permission.start()+1:] if "「" not in raw and "『" not in raw and "“" not in raw else actual[permission.start()+1:]
+        raw = raw[permission.start()+1:]
     return raw
 
 
@@ -98,17 +125,20 @@ def public_words(question):
     """Only the requester's public clauses. No quote, recent group text or OCR is an egress source."""
     source = _public_clause(question)
     decision_text = _surface(source)
+    authorizes_object = bool(_PUBLIC_LOOKUP.search(decision_text) or _outside_lookup(decision_text))
+
     def object_name(match):
         label = match[0][1:-1].strip()
-        if (not _PUBLIC_LOOKUP.search(decision_text) or _WEB_STOP.search(label)
+        if (not authorizes_object or _WEB_STOP.search(label)
                 or _QUOTED_SPEECH.search(label) or _LOCAL_CLAUSE.search(label)
                 or _PRIVATE_FORM.search(label) or len(label) > 55
-                or re.search(r"给我|请你|搜索一下|搜一下|网上搜|上网查|联网", label)):
+                or _outside_lookup(label)):
             return " "
         return label
+
     parts = []
-    for piece in _CLAUSES.split(source):
-        part = _QUOTED_SPEECH.sub(object_name, piece).strip()
+    for piece in _split_spoken_clauses(source, object_name):
+        part = piece.strip()
         if not part or _PRIVACY_CLAUSE.search(part):
             continue
         local = _LOCAL_CLAUSE.search(part)
@@ -125,13 +155,11 @@ def public_words(question):
     # Positive query clauses select the scope. Direction-only instructions such as
     # "请核实公开资料" can constrain a question but are not a subject themselves.
     requests = [index for index, part in enumerate(parts)
-                if not _SOURCE_DIRECTIVE.fullmatch(part) and
-                (_PUBLIC_REQUEST.match(part) or
-                 (_QUESTION_SHAPE.search(part) and _PUBLIC_LOOKUP.search(part)))]
-    if not requests and parts:
-        subject = next((index for index, part in enumerate(parts)
-                        if not _SOURCE_DIRECTIVE.fullmatch(part) and _QUESTION_SHAPE.search(part)), 0)
-        requests = [subject]
+                if not _SOURCE_DIRECTIVE.fullmatch(part) and _asks_public(part)]
+    if not requests:
+        questions = [index for index, part in enumerate(parts) if not _SOURCE_DIRECTIVE.fullmatch(part)
+                     and _QUESTION_SHAPE.search(part)]
+        requests = questions if len(questions) == 1 else [0] if len(parts) == 1 else []
     if not requests:
         return ""
     first = requests[0]

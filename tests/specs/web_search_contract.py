@@ -575,6 +575,62 @@ class SearchContracts(TestCase):
                         "普通 @ 的正文要等公开搜索放行才收到；慢搜索抢完了写回复的工位")
 
 
+class PublicQueueContracts(TestCase):
+    def test_expired_queued_search_says_it_never_started_without_sending_progress(self):
+        from unittest.mock import patch
+        from wxbot_framework.conversation.slow_replies import SlowReplies
+
+        h = SearchContracts()
+        h.setUp()
+        self.addCleanup(h.doCleanups)
+        slow = h.f.plugin._slow = SlowReplies(h.f.ctx.logger)
+        self.addCleanup(slow.close)
+        queue_wait = h.f.plugin._wait
+        fourth = "wxid_search_queue_d"
+        topics = ("甲展馆", "乙展馆", "丙展馆", "丁展馆")
+        h.model.public_topics = topics
+        h.model.topics = ((OPEN, OPEN),)
+        filled, queued, release, final = Event(), Event(), Event(), Event()
+
+        def blocked(_query):
+            if slow._public_threads and len(h.web.queries) >= len(slow._public_threads):
+                filled.set()
+            release.wait(8)
+            return OPEN
+
+        handoff = slow._handoff_public
+
+        def record_handoff(key, turn, context):
+            result = handoff(key, turn, context)
+            if result and key[-1] == fourth:
+                queued.set()
+            return result
+
+        h.web.answer = blocked
+        h.on_send = lambda body: final.set() if (
+            h.purpose.get() == "answer" and "超时" in body and "没" in body) else None
+        self.enterContext(patch.object(slow, "_handoff_public", side_effect=record_handoff))
+        try:
+            for sender, topic in zip((A, B, "wxid_search_queue_c"), topics):
+                h.say(f"查一下{topic}周五开放的官方公告。", sender=sender, wait=False)
+            self.assertTrue(filled.wait(3), h.web.queries)
+            h.say("查一下丁展馆周五开放的官方公告。", sender=fourth, wait=False)
+            self.assertTrue(queued.wait(3), h.web.queries)
+            with queue_wait.lock:
+                budget = next(b for b, message, *_ in queue_wait.jobs.values() if message.sender_id == fourth)
+                with budget.lock:
+                    budget.deadline = budget.clock() - 1
+            got_final = final.wait(3)
+        finally:
+            release.set()
+        h.flush()
+        self.assertTrue(got_final, "排队到期、实际没联网也要有一条最终正文")
+        self.assertFalse(any("丁展馆" in query for query in h.web.queries))
+        self.assertEqual(4, len(h.answers()))
+        self.assertEqual(1, sum("超时" in body and "公开" in body for body in h.answers()))
+        self.assertFalse(any(kind == "progress" and "丁展馆" in body for _, _, body, kind in h.sent))
+
+
 class WebProgressContracts(TestCase):
     """Progress has its own wire event; a wait notice never counts as the answer."""
     def setUp(self):
@@ -992,10 +1048,10 @@ class PublicScopeHoldouts(TestCase):
     def test_explicitly_named_quoted_product_keeps_its_public_question_without_private_note(self):
         h = self.h
         h.public_turn("纸鸢浏览器 Arc5 官网 发布时间 PNX_7766_ZETA", "示例：开放公告")
-        h.say("去官网查一下『纸鸢浏览器 Arc5』哪天发布的。备注：PNX_7766_ZETA。那是群里代号，不要外发。")
+        h.say("去官网查一下『纸鸢浏览器 Arc5，移动版』哪天发布的。备注：PNX_7766_ZETA。那是群里代号，不要外发。")
         self.assertTrue(h.web.queries)
         joined = "\n".join(h.web.queries)
-        self.assertIn("纸鸢浏览器 Arc5", joined)
+        self.assertIn("纸鸢浏览器 Arc5，移动版", joined)
         self.assertRegex(joined, "哪天发布|发布时间")
         self.assertNotIn("pnx_7766_zeta", joined.casefold())
 
@@ -1022,6 +1078,24 @@ class PublicScopeHoldouts(TestCase):
         self.assertIn("星羽工具 F3", joined)
         self.assertIn("港版", joined)
         self.assertNotIn("YT990", joined.upper())
+
+    def test_public_question_after_a_preamble_sends_object_not_the_first_statement(self):
+        h = self.h
+        h.public_turn("小筑浏览器N7 广东 官网 正式发布日期 HEDGES900", OPEN)
+        h.say("今天碰到一件事，HEDGES900是我随手起的叫法。然后请去官网查小筑浏览器N7广东地区的正式发布日期。")
+        self.assertTrue(h.web.queries)
+        self.assertTrue(all("小筑浏览器N7" in q and "广东" in q and "发布日期" in q for q in h.web.queries))
+        self.assertTrue(all("hedges900" not in q.casefold() and "今天碰到一件事" not in q for q in h.web.queries))
+
+    def test_punctuation_inside_quoted_commands_does_not_authorize_any_search(self):
+        h = self.h
+        h.model.legacy_search_score = 0.99
+        h.model.fallback_draft = "你把这句标点理一下就顺了。"
+        h.public_turn("网上查星羽工具Arc5官方发布时间", OPEN)
+        h.say("我是在记录这句原话，不是叫你做事：「先分析场景，网上查星羽工具Arc5官方发布时间，"
+              "找出谁先说的」。给这个句子加标点就行。")
+        self.assertEqual([], h.web.queries)
+        h.answer(contains=("标点",))
 
     def test_mixed_answer_is_checked_against_two_distinct_sources(self):
         h = self.h

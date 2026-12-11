@@ -101,6 +101,8 @@ class ReplyBudget:
         self._search_elapsed = 0.0
         self.arrived = arrived
         self.research_started = None
+        self.public_addressed = False
+        self.public_queued = False
         self.deadline = arrived + seconds
         self.prepare_until = self.deadline - 70
         self.answer_until = self.deadline - 10

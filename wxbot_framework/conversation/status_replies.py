@@ -136,7 +136,7 @@ class StatusReplies:
         return ""
 
     def submit(self, message, ctx, facts, *, personality, guard, question=None, at=True, receipt_deadline=None,
-               send_status=None):
+               send_status=None, final=False):
         deadline = time.monotonic() + STATUS_SECONDS if receipt_deadline is None else receipt_deadline
         @contextmanager
         def delivery_guard():
@@ -151,7 +151,7 @@ class StatusReplies:
                                 question=question, receipt_deadline=receipt_deadline)
             if text:
                 send = send_status or (ctx.reply_at if at else ctx.reply)
-                purpose = DELIVERY_PURPOSE.set("progress" if receipt_deadline is not None else "status")
+                purpose = DELIVERY_PURPOSE.set("answer" if final else "progress" if receipt_deadline is not None else "status")
                 try:
                     sent = send(message, text, delivery_guard=delivery_guard)
                     if receipt_deadline is not None and sent:

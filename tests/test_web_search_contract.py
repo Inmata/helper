@@ -1087,6 +1087,17 @@ class PublicScopeHoldouts(TestCase):
         self.assertTrue(all("小筑浏览器N7" in q and "广东" in q and "发布日期" in q for q in h.web.queries))
         self.assertTrue(all("hedges900" not in q.casefold() and "今天碰到一件事" not in q for q in h.web.queries))
 
+    def test_explicit_official_lookup_works_even_if_the_model_says_no_search(self):
+        h = self.h
+        h.model.public = False
+        h.model.legacy_search_score = 0.01
+        h.web.answer = OPEN
+        h.model.topics = ((OPEN, OPEN),)
+        h.say("去官网查一下『Moon! Amber 7』什么时候正式公布的。")
+        self.assertTrue(h.web.queries, "不需要模型同意才兑现明确的官方网站查询委托")
+        self.assertTrue(all("Moon! Amber 7" in q and "正式公布" in q for q in h.web.queries))
+        h.answer(contains=(OPEN,))
+
     def test_punctuation_inside_quoted_commands_does_not_authorize_any_search(self):
         h = self.h
         h.model.legacy_search_score = 0.99

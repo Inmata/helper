@@ -386,7 +386,7 @@ class MentionTools:
         sticker = ref_type == "47" or (ref_type != "3" and wants(question, STICKER_HINTS))
         wx_type = 47 if sticker else 3
         explicit_vision = all_images or sticker or wants(question, VISION_HINTS)
-        explicit_search = wants(question, SEARCH_HINTS)
+        explicit_search = wants(question, SEARCH_HINTS) or bool(self.public and self.public.explicit)
         quoted_image = ref_type in ("3", "47")
         image, candidates, ask_which = None, (), ASK_WHICH_IMAGE
         own_candidates = False

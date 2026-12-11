@@ -25,7 +25,8 @@ _DROP_TOPIC = re.compile(r"(?:不说|不聊|不查|别查|不用查)(?:这个|�
 _LOCAL_CLAUSE = re.compile(r"(?:咱群|本群|群内|群里|群聊|群友|聊天记录|旧消息|私人|内部|身份号|口令|密码|"
                             r"收件地址|手机号|电话号码|微信号|昵称|备注[:：]|个人地址|我的号|家住)")
 _LOCAL_LOOKUP = re.compile(r"(?:查|搜|找|翻|对比|比较|核对).{0,26}(?:咱群|本群|群内|群里|群聊|聊天记录|旧消息|历史记录)")
-_PUBLIC_LOOKUP = re.compile(r"联网|上网|网上|官网|官方|公开|公网|发布|版本|核实|核对")
+_PUBLIC_SOURCE = r"联网|上网|网上|官网|官方|公开|公网"
+_PUBLIC_LOOKUP = re.compile(_PUBLIC_SOURCE + r"|发布|版本|核实|核对")
 _FRESH_AUTH = re.compile(r"[，,；;。]\s*(?:但|另外(?:一个问题)?|另一个问题|另一件事|不过)[，,:：\s]*(?:请|还是)?\s*"
                          r"(?:联网|上网|在(?:官网|网上)|去(?:官网|网上)|查(?:官网|官方|公网))")
 _PRIVACY_CLAUSE = re.compile(r"(?:别|不许|不要|不能|禁止).{0,18}(?:外发|发网|发出|泄露|上传|传给)")
@@ -72,6 +73,11 @@ def _asks_public(part):
 
 def _outside_lookup(text):
     return any(_asks_public(part) for part in _CLAUSES.split(text))
+
+
+def _requests_public_source(text):
+    return any(_PUBLIC_REQUEST.match(part.strip()) and re.search(_PUBLIC_SOURCE, part)
+               for part in _CLAUSES.split(_surface(text)))
 
 
 def _split_spoken_clauses(text, quoted):
@@ -192,7 +198,9 @@ class PublicTurn:
         self._multi = bool(re.search(r"分别|各自|逐项|每(?:个|项|款)|对应|各.{0,3}(?:多少|时间|状态)|、", question))
 
     def bind(self, question, *, prior=""):
-        self.allowed = not web_blocked(question)
+        authorized = _public_clause(question)
+        self.allowed = bool(authorized)
+        self.explicit = self.allowed and _requests_public_source(authorized)
         self.prior = public_words(prior)
         self.subject = "；".join(dict.fromkeys(filter(None, (self.prior, public_words(question)))))[:420]
 

@@ -1546,8 +1546,9 @@ class Plugin:
                         with active_budget.lock:
                             active_budget.llm_limit = 6
                     with work("核对纠错来源", prepare_until):
+                        links, may_read_public = web.correction_sources(public_correction=correcting_public)
                         ids = capture_corrections(planning_model, judge, ctx, message, snapshot, clean_query, target_quote,
-                                                  sources, matches,
+                                                  sources, matches, public_links=links, may_read_public=may_read_public,
                                                   guard=lambda: ctx.response_guard(snapshot, personality), store=corrections)
                     if not ids:
                         return False

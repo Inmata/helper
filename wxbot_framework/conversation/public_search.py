@@ -29,7 +29,21 @@ _PUBLIC_SOURCE = r"联网|上网|网上|官网|官方|公开|公网"
 _PUBLIC_LOOKUP = re.compile(_PUBLIC_SOURCE + r"|发布|版本|核实|核对")
 _FRESH_AUTH = re.compile(r"[，,；;。]\s*(?:但|另外(?:一个问题)?|另一个问题|另一件事|不过)[，,:：\s]*(?:请|还是)?\s*"
                          r"(?:联网|上网|在(?:官网|网上)|去(?:官网|网上)|查(?:官网|官方|公网))")
-_PRIVACY_CLAUSE = re.compile(r"(?:别|不许|不要|不能|禁止).{0,18}(?:外发|发网|发出|泄露|上传|传给)")
+_PRIVACY_CLAUSE = re.compile(
+    r"(?:别|不许|不要|不能|禁止).{0,18}(?:外发|发网|发出|泄露|上传|传给|传到外|发到外|带出去)"
+    r"|(?:只|仅)留(?:在)?(?:本地|咱们这|这里|这儿)")
+_PERSONAL_ASSERTION = re.compile(
+    r"^(?:我|咱们|我们)(?:自己|刚|用|的|现在|只|写|起|取|说)"
+    r"|(?:是|指|叫|当|由|属于|给|留|归)(?:的)?(?:我(?:们)?|咱们)(?:刚|的|自己|用|这边|写|取|起)")
+
+PUBLIC_LINK = re.compile(r'https?://[^\s\])}>，。；」』”"\x27]+')
+_READ_VETO = re.compile(
+    r"(?:别|不要|不许|不用|不必|无需|禁止)(?:再)?\s*(?:点(?:开|击)|打开|访问|读取|查看|抓取|点)"
+    r"(?=[^\r\n。；;]{0,18}(?:链接|网址|网页|https?://))|"
+    r"(?:链接|网址|网页)[^\r\n。；;]{0,8}(?:别|不要|不许|不用|不必|无需|禁止)(?:再)?\s*(?:点|打开|访问|读取|查看|抓取)")
+_SOURCE_ATTACHMENT = re.compile(
+    r"[\s，,:：。；;？?！!]*(?:(?:官方|公开|原始)?(?:链接|出处|来源|依据|资料|公告|原文)"
+    r"[\s：:=]*(?:是|在|见)?[\s：:=]*)?")
 _PRIVATE_FORM = re.compile(r"(?:wxid_[a-z0-9_]+|\w+@chatroom|[\w.+-]+@[\w.-]+\.[a-z]{2,}|"
                            r"(?<![A-Za-z0-9])(?:\+?\d{2,3}[- ]?)?1\d{2}[- ]?\d{4}[- ]?\d{4}(?![A-Za-z0-9])"
                            r"|\b\d{11,}\b)", re.I)
@@ -148,8 +162,9 @@ def public_words(question, *, correction=False):
             return " "
         return label
 
+    clauses = _split_spoken_clauses(source, object_name)
     parts, positions = [], []
-    for position, piece in enumerate(_split_spoken_clauses(source, object_name)):
+    for position, piece in enumerate(clauses):
         part = piece.strip()
         if not part or _PRIVACY_CLAUSE.search(part):
             continue
@@ -174,11 +189,16 @@ def public_words(question, *, correction=False):
             lead = _CORRECTION_LEAD.match(part)
             if lead:
                 replacement = part[lead.end():].strip()
-                if replacement:
-                    parts[index] = replacement
-                    requests = [index]
-                elif index + 1 < len(parts) and positions[index + 1] == positions[index] + 1:
-                    requests = [index + 1]
+                target = index
+                if not replacement and index + 1 < len(parts) and positions[index + 1] == positions[index] + 1:
+                    target = index + 1
+                    replacement = parts[target]
+                next_clause = clauses[positions[target]+1:positions[target]+2]
+                if (not replacement or _PERSONAL_ASSERTION.search(replacement)
+                        or any(_PRIVACY_CLAUSE.search(clause) for clause in next_clause)):
+                    return ""
+                parts[target] = replacement
+                requests = [target]
                 break
     if not requests:
         questions = [index for index, part in enumerate(parts) if not _SOURCE_DIRECTIVE.fullmatch(part)
@@ -216,11 +236,29 @@ class PublicTurn:
         self._multi = bool(re.search(r"分别|各自|逐项|每(?:个|项|款)|对应|各.{0,3}(?:多少|时间|状态)|、", question))
 
     def bind(self, question, *, prior="", correction=False):
-        authorized = _public_clause(question)
+        authorized = self._authorized = _public_clause(question)
         self.allowed = bool(authorized)
         self.explicit = self.allowed and _requests_public_source(authorized)
         self.prior = public_words(prior)
         self.subject = "；".join(dict.fromkeys(filter(None, (self.prior, public_words(question, correction=correction)))))[:420]
+
+    def correction_sources(self, *, public_correction):
+        # The correctioner's raw message (and quoted copy) never grants permission to fetch.
+        visible = _surface(self._authorized)
+        may_read = bool(visible and not _READ_VETO.search(visible))
+        if not may_read or not (public_correction or self.explicit):
+            return (), may_read
+        claims = public_words(visible, correction=public_correction).split("；")
+        links = []
+        for match in PUBLIC_LINK.finditer(visible):
+            url = match[0]
+            lead = visible[:match.start()]
+            for claim in filter(None, claims):
+                found = lead.rfind(claim)
+                if url in claim or (found != -1 and _SOURCE_ATTACHMENT.fullmatch(lead[found+len(claim):])):
+                    links.append(url)
+                    break
+        return tuple(dict.fromkeys(links))[:2], may_read
 
     def batch(self, calls):
         budget = CURRENT.get()

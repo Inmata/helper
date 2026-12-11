@@ -1110,6 +1110,14 @@ class PublicScopeHoldouts(TestCase):
         self.assertEqual([], h.web.queries)
         h.answer(contains=("标点",))
 
+    def test_personal_correction_is_not_public_just_because_the_model_labeled_it_public(self):
+        h = self.h
+        h.model.correcting_public = True
+        h.public_turn("HEDGES900 接头记号", OPEN)
+        h.say("你搞错了，HEDGES900是我刚写的接头记号，只留咱们这儿，别传到外面。")
+        self.assertEqual([], h.web.queries)
+        h.answer(excludes=("已搜索", "断网", OPEN))
+
     def test_public_correction_submits_only_the_replacement_claim_not_adjacent_notes(self):
         h = self.h
         h.model.correcting_public = True

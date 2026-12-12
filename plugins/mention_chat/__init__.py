@@ -1169,7 +1169,14 @@ class Plugin:
             return  # 本轮排队期间设置了冷处理。
         personality = ctx.personality(message)
         guard = lambda: self._delivery_guard(message, ctx.personality_guard, personality)
-        key = (message.session_id, message.chat_id, message.sender_id, clean_query)
+        # Identical words can refer to two different pictures. A native reply has
+        # both a target and its own incoming identity; only a replay is a duplicate.
+        identity = clean_query
+        if native_reply(message):
+            from wxbot_framework.conversation.outbound import native_key
+            identity = (native_key(message.data["quote"]["svrid"]),
+                        native_key(message.data.get("native_message_id")) or clean_query)
+        key = (message.session_id, message.chat_id, message.sender_id, identity)
         if not self._claim(key, message.received_at):
             ctx.logger.info("艾特对话跳过：相同提问仍在回复中 room=%s", message.chat_id)
             return

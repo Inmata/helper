@@ -249,15 +249,61 @@ class QuotedImageContracts(TestCase):
         self.assertEqual(len(self.plan_calls), 1)
         self.assertEqual(self.assets(), [{str(path)}])
 
-    def confirmed_bot_photo(self):
+    def confirmed_bot_photo(self, number=BASE):
         from wxbot_framework.messaging.message import IdentifiedSubmission
-        path = self.picture(sender=BOT, publish=False)
+        path = self.picture(number, sender=BOT, publish=False)
         ledger = self.f.members.outbound
         ticket = ledger.prepare(ROOM, "image", "", 42)
-        ledger.finish(ticket, IdentifiedSubmission("image", BASE))
-        ledger.image_seen(ROOM, BOT, BASE, path, DIGEST)
-        self.assertTrue(ledger.confirmed_image(ROOM, BASE, 42))
+        ledger.finish(ticket, IdentifiedSubmission("image", number))
+        ledger.image_seen(ROOM, BOT, number, path, DIGEST)
+        self.assertTrue(ledger.confirmed_image(ROOM, number, 42))
         return path
+
+    def quote_while_replying(self, *, target=OTHER, replay=False):
+        from threading import Event
+        from wxbot_framework.conversation.reply_wait import ReplyWait
+        from wxbot_framework.conversation.slow_replies import SlowReplies
+
+        self.confirmed_bot_photo()
+        self.confirmed_bot_photo(OTHER)
+        self.route = "text"
+        plugin = self.f.plugin
+        plugin._wait = ReplyWait(plugin._status)
+        self.addCleanup(plugin._wait.close)
+        plugin._slow = SlowReplies(self.f.ctx.logger)
+        self.addCleanup(plugin._slow.close)
+        started, release = Event(), Event()
+        writes = []
+
+        def compose(system, body, **options):
+            writes.append(body)
+            started.set()
+            self.assertTrue(release.wait(5))
+            return "标志是蓝色的。" if len(writes) == 1 else "这个是个圆形图标。"
+
+        question = "你这张图右边的标志是什么？"
+        with patch.object(self.f.ctx._llm, "complete_text", side_effect=compose):
+            try:
+                first = self.ask(question, owner=BOT, at=False, wait=False)
+                self.assertTrue(started.wait(3))
+                if replay:
+                    self.case.ingress.submit(replace(first, sequence=self.sequence_next()))
+                else:
+                    self.ask(question, owner=BOT, number=target, at=False, wait=False)
+            finally:
+                release.set()
+            self.f.wait_done()
+        self.assertFalse(self.assets())
+        return (len(self.plan_calls), len(writes), len(self.f.backend.texts))
+
+    def test_identical_questions_about_two_distinct_images_while_first_reply_is_busy(self):
+        self.assertEqual(self.quote_while_replying(), (2, 2, 2))
+
+    def test_separate_native_replies_to_the_same_photo_are_not_packet_replays(self):
+        self.assertEqual(self.quote_while_replying(target=BASE), (2, 2, 2))
+
+    def test_native_replay_while_first_reply_is_busy_gets_no_duplicate(self):
+        self.assertEqual(self.quote_while_replying(replay=True), (1, 1, 1))
 
     def test_observed_missing_bot_photo_is_still_a_direct_address(self):
         self.confirmed_bot_photo().unlink()

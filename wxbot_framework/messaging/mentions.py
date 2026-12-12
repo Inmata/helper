@@ -6,7 +6,7 @@
 * 引用机器人自己的消息（``refermsg`` 的 ``chatusr``/``fromusr`` 是本账号）。
 
 引用消息的正文在 ``appmsg/title``，被引用的原文在 ``refermsg``；解析只做只读 XML 查询，
-拒绝 DOCTYPE/ENTITY，超长直接放弃。
+拒绝 DOCTYPE/ENTITY，消息大小由桥接接收缓冲限制。
 """
 import re
 import threading
@@ -21,7 +21,6 @@ _EMAIL_CHARS = "._-"
 # 结构艾特的可见标签：微信在名字后插入 U+2005 作为分隔符。
 _VISIBLE_AT = re.compile(r"@([^@\r\n\u2005]{1,24})\u2005")
 
-QUOTE_MAX_CHARS = 8191
 QUOTE_TEXT_MAX_CHARS = 300
 _IMAGE_MD5 = re.compile(r"(?<![\w])md5\s*=\s*[\"']([0-9a-fA-F]{32})[\"']")
 _VOICE_CLIENT_ID = re.compile(r"[0-9a-f]{32}([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", re.I)
@@ -109,7 +108,7 @@ def parse_quote(source):
     ``title`` 是这次回复的正文，``text`` 是被引用的原文（只取文本类引用，截断到 300 字）；
     ``svrid`` 是被引用消息的编号；引用图片或表情时 ``image_md5`` 可用于查找本地文件。
     """
-    if not isinstance(source, str) or len(source) > QUOTE_MAX_CHARS:
+    if not isinstance(source, str):
         return None
     upper = source.upper()
     if "<!DOCTYPE" in upper or "<!ENTITY" in upper:

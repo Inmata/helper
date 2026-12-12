@@ -25,6 +25,10 @@ class MagpieImageRejectedError(MagpieToolsToolError):
     """生图服务明确因安全审核拒绝请求。"""
 
 
+class MagpieImageInterruptedError(MagpieToolsToolError):
+    """Magpie 报告响应中断，远端是否已生成图片未知。"""
+
+
 @dataclass(frozen=True)
 class ImageResult:
     task_id: str = ""
@@ -54,8 +58,11 @@ class MagpieImages:
         try:
             result = self.endpoint.call_raw(tool, arguments, timeout=timeout)
         except MagpieToolsToolError as error:
-            if "rejected by the safety system" in str(error).casefold():
+            reason = str(error).casefold()
+            if "rejected by the safety system" in reason:
                 raise MagpieImageRejectedError("生图请求被安全审核拒绝") from error
+            if "unexpected eof" in reason:
+                raise MagpieImageInterruptedError("生图服务响应中断") from error
             raise
         metadata = result.get("_meta", {})
         if not isinstance(metadata, dict) or any(not isinstance(item, dict) for item in result["content"]):

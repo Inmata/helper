@@ -16,7 +16,8 @@ from wxbot_framework.conversation.mention_tools import _within
 from wxbot_framework.conversation.turns import FOLLOW_SECONDS, PHOTO_TOPIC, judge_turn, turn_key
 from wxbot_framework.integrations.jev import JevError
 from wxbot_framework.integrations.llm import LLMConnectionError, LLMContentBlocked, LLMFormatError
-from wxbot_framework.integrations.magpie_images import MagpieImageRejectedError, MagpieImages, REQUEST_SECONDS
+from wxbot_framework.integrations.magpie_images import (MagpieImageInterruptedError, MagpieImageRejectedError,
+                                                       MagpieImages, REQUEST_SECONDS)
 from wxbot_framework.integrations.magpie_tools import MagpieToolsError, MagpieToolsUnavailableError
 from wxbot_framework.integrations.reply_budget import CURRENT, ReplyBudget
 from wxbot_framework.messaging.mentions import addressed_elsewhere, strip_at_labels
@@ -974,6 +975,8 @@ class ImageReply:
                     job.failure = "图片已生成；提交结果未确认，已停止补发"
                 elif isinstance(error, MagpieImageRejectedError):
                     job.failure = "生图服务的安全审核拒绝该请求，未生成图片；如再发需调整图片内容"
+                elif isinstance(error, MagpieImageInterruptedError):
+                    job.failure = "生图服务的响应中断，未拿到图片，可以重新发起生图"
                 elif isinstance(error, LLMContentBlocked):
                     job.failure = "生图前的需求整理被模型安全审核拦截，未提交图片生成"
                 elif job.stage == "planning":

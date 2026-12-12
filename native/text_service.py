@@ -298,6 +298,8 @@ class NativeTextService(NativeFileHelperService):
             if quote is None:
                 forwarded = forwarded_text(body)
                 if not forwarded:
+                    if "<refermsg" in body:
+                        logger.warning("引用消息解析失败：序号=%s 字符数=%d", message.sequence, len(body))
                     return None
         previous = self.self_wxid
         previous_unparsed = self.router.unparsed_groups

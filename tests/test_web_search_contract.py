@@ -62,6 +62,7 @@ class Boundaries:
         self.public_review = "accept"
         self.legacy_search_score = 0.01
         self.use_vision = False
+        self.quote_audience = "ambient"
         self.write_inputs = []
         self.plan_inputs = []
         self.reviews = []
@@ -76,7 +77,7 @@ class Boundaries:
     def choices(self, state, questions, **_):
         current = state.get("这轮要回答的问题", "")
         wants_public = self.public or any(topic in current for topic in self.public_topics)
-        keys = {"next": "text", "source": "present", "scope": "fact" if self.local else "other",
+        keys = {"quote_audience": self.quote_audience, "next": "text", "source": "present", "scope": "fact" if self.local else "other",
                 "history": "topic" if self.local else "none", "available_source": "lookup",
                 "public": "yes" if wants_public else "no", "correction": "yes" if self.correcting_public else "no",
                 "continue_history": "yes",
@@ -513,6 +514,30 @@ class SearchContracts(TestCase):
         self.assertTrue(self.web.queries)
         self.assertTrue(all(NANO in q for q in self.web.queries))
         self.assertTrue(all("吃完一个多小时了" not in q for q in self.web.queries))
+
+    def test_looking_at_a_quote_does_not_use_an_unrelated_nearby_photo(self):
+        _, photo = self.f.reference_fixture("other-ocr", sender=A)
+        self.seq += 1
+        self.ingress.submit(Message("", ROOM, sender_id=A, is_group=True, type=3,
+                                    session_id=self.f.backend.session_id, sequence=self.seq,
+                                    data={**photo, "dispatch_to_plugins": False}))
+        self.model.use_vision = True
+        self.model.quote_audience = "bot"
+        actual = photo["native_message_id"]
+        for num, owner, room, at in [("7483257944120070999", A, ROOM, True),
+                                     ("7483257944120070998", A, ROOM, False),
+                                     (actual, B, ROOM, True),
+                                     (actual, A, "12345@chatroom", False)]:
+            with self.subTest(num=num, owner=owner, room=room, at=at):
+                before = len(self.answers())
+                self.say("看图，能读出照片上写了什么吗？", at=at,
+                         data={"quote": {"fromusr": room, "chatusr": owner, "ref_type": "3", "svrid": num}})
+                self.assertFalse(self.web.images)
+                self.assertFalse(self.web.queries)
+                self.assertEqual(len(self.answers()), before+1)
+        self.say("看图，能读出照片上写了什么吗？", at=False,
+                 data={"quote": {"fromusr": ROOM, "chatusr": A, "ref_type": "3", "svrid": actual}})
+        self.assertEqual(len(self.web.images), 1)
 
     def test_image_analysis_is_not_a_license_to_send_private_image_text_to_public_search(self):
         _, photo = self.f.reference_fixture("spec-ocr", sender=A)

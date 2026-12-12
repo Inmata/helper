@@ -215,7 +215,11 @@ class ReplyVoiceContracts(unittest.TestCase):
                 ref = None
                 if attached:
                     image, ref = self.image_fixture(f)
+                    # A native /生图 request is now judged like other quoted input. The fixture
+                    # otherwise votes silent, which would never reach the voice contract.
+                    f.models.frame_answers = {"quote_audience": "bot", "next": "edit", "authority": "yes"}
                     f.send(fixture.quote("/生图 " + source, "10001", fixture.OWNER, image, 3), kind=49)
+                    f.models.frame_answers.clear()
                 else:
                     f.ask(source)
                 self.assertTrue(any(fixture.ASK in body for _, body, _ in f.texts), f.texts)

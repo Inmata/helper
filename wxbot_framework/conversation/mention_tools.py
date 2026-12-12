@@ -338,7 +338,7 @@ class MentionTools:
             public.remember(external, result)
         return result
 
-    def steps(self, *, question, room, sender, received_at, quote=None, context_question="", image_choices=(),
+    def steps(self, *, question, room, sender, received_at, quote=None, quoted_asset=None, context_question="", image_choices=(),
               previous_search="", followup_topic=None, previous_subject="", focus=None, search_date="",
               group_context=None, stop_at=None, vision_until=None):
         """``context_question``：艾特没有正文时提问人上一条发言（见 ``previous_question``），只用来判断和调用工具。
@@ -390,7 +390,14 @@ class MentionTools:
         quoted_image = ref_type in ("3", "47")
         image, candidates, ask_which = None, (), ASK_WHICH_IMAGE
         own_candidates = False
-        if quoted_image:
+        if quoted_asset is not None:
+            # Trust only the exact asset resolved for this reply, including an explicit miss.
+            # Do not fall back to a newer upload, matching digest, or a conflicting sender.
+            quoted_image = True
+            if (quoted_asset.bindable and quoted_asset.record.room == room and
+                    quoted_asset.native_id == str(quote.get("svrid") or "")):
+                image = quoted_asset.record
+        elif quoted_image:
             image = self.images.quoted(room, svrid=quote.get("svrid") or "", md5=quote.get("image_md5") or "",
                                        wx_type=wx_type, members=self.members)
         else:

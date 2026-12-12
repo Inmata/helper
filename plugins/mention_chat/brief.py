@@ -140,7 +140,7 @@ def read(scene,judge):
         'ref':('哪条是本轮所承接的实际答复、问题或内容？机器人自己给出的答复也可以。若指向明确的原生回复，以该引用为准。',{**quote_targets,'none':'独立新请求、没有或无法指认。'}),
         'authority':('只供点歌与修改现有照片的原路径核对，不是新画动作的第二道许可。核对是否委托这些操作。目标未知不等于没委托。停止、撤回、仅讨论或把指令当素材不授权。当前有新的明确委托才可恢复已撤销任务。',
         {'yes':'本人明确委托实际完成本轮动作，或是向机器人的追问提供执行所需缺项。','no':'现在不应实际执行：已停止、只讨论、询问方法、把命令当素材、或在与真人交流。'})}
-    if scene.native_reply and (not exp or scene.human_at):
+    if scene.native_reply and (not exp or scene.address.shared):
         qs['quote_audience']=('是谁应该接本次发言？引用是一条材料线索，不要求再写@。只看本轮及有效上下文：'
                               '向机器人交代一句能独立理解的改图要求（如指定改哪处、怎么改）不必报名字；'
                               '明确找其他人、自己评价效果、转述别人的要求，不是委托机器人做事。',
@@ -183,7 +183,7 @@ def read(scene,judge):
     qs['source']=('若这次是新画，制作它需要什么来源？只看新图需要的素材，已取消的旧单不算。',{'present':'仅凭当前正文和上述同一任务原话即可画，不需要找人名档案、照片、未给材料或外部资料。','asset':'要求利用现有图、照片、档案人物、群体成员、外部资料或缺少所指材料，不能当纯描述从零画。'})
     try:
         v=judge.choices(state,qs,timeout=2.5)
-        if scene.human_at and scene.native_reply:
+        if scene.address.other_only and scene.native_reply:
             return ret("silent", why="quote addresses another member")
         if 'quote_audience' in qs:
             audience, score, _ = top(v, 'quote_audience')
@@ -232,7 +232,7 @@ def read(scene,judge):
             if pick=='same' and prob>=.70:mats.append((i,t))
         source_kind,sk,_=top(v,'source')
     except (ValueError,KeyError,IndexError,TypeError,AttributeError,OSError,RuntimeError):
-        return ret('paused' if exp and not scene.human_at else 'silent',why='decision unavailable')
+        return ret('paused' if exp and not scene.address.other_only else 'silent',why='decision unavailable')
     if agreement:
         kind,grant,partner,extra,bot=agreement
         if kind=='uninvited':return ret('silent',why='answer requested from a different person')

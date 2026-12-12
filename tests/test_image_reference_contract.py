@@ -221,6 +221,118 @@ class QuotedImageContracts(TestCase):
         receipts.check_reports(force=True)
         self.assertEqual(self.f.members.context_text(ROOM, BASE), words)
 
+    def test_outer_image_command_that_is_an_example_is_judged_not_executed(self):
+        self.picture()
+        self.quote_audience = "ambient"
+        self.native_quote("/生图 把这张图右边的人换成小岚")
+        self.assertEqual(len(self.plan_calls), 1)
+        self.assertFalse(self.assets())
+        self.assertFalse(self.f.backend.images)
+
+    def test_outer_image_command_that_is_a_request_edits_the_exact_image(self):
+        path = self.picture()
+        self.native_quote("/生图 把这张图右上角的字去掉")
+        self.assertEqual(len(self.plan_calls), 1)
+        self.assertEqual(self.assets(), [{str(path)}])
+        self.assertEqual(self.case.draws[0][0], "把这张图右上角的字去掉")
+
+    def test_plural_at_can_assign_the_edit_to_the_other_member_not_the_bot(self):
+        self.picture()
+        self.quote_audience = "ambient"
+        self.native_quote("@a姐 @小周 a姐你先看着就行，小周你来把这张图右边的人换掉。", mentioned=f"{BOT},wxid_zhou")
+        self.assertEqual(len(self.plan_calls), 1)
+        self.assertFalse(self.assets())
+
+    def test_plural_at_can_assign_the_edit_to_the_bot_not_the_other_member(self):
+        path = self.picture()
+        self.native_quote("@a姐 @小周 小周你先看着，A姐帮我把右边的字擦掉。", mentioned=f"{BOT},wxid_zhou")
+        self.assertEqual(len(self.plan_calls), 1)
+        self.assertEqual(self.assets(), [{str(path)}])
+
+    def confirmed_bot_photo(self):
+        from wxbot_framework.messaging.message import IdentifiedSubmission
+        path = self.picture(sender=BOT, publish=False)
+        ledger = self.f.members.outbound
+        ticket = ledger.prepare(ROOM, "image", "", 42)
+        ledger.finish(ticket, IdentifiedSubmission("image", BASE))
+        ledger.image_seen(ROOM, BOT, BASE, path, DIGEST)
+        self.assertTrue(ledger.confirmed_image(ROOM, BASE, 42))
+        return path
+
+    def test_observed_missing_bot_photo_is_still_a_direct_address(self):
+        self.confirmed_bot_photo().unlink()
+        self.route, self.quote_audience = "silent", "ambient"
+        self.native_quote("你这图右边那个是什么？", owner=BOT)
+        self.assertTrue(self.plan_calls[0]["本轮明确叫机器人"])
+        self.assertEqual(len(self.f.backend.texts), 1)
+        self.assertFalse(self.assets())
+
+    def test_quoted_bot_image_resend_gets_a_status_not_a_new_drawing(self):
+        self.confirmed_bot_photo()
+        self.native_quote("我没看到，再发一遍吧", owner=BOT)
+        self.assertEqual(len(self.f.backend.texts), 1)
+        self.assertFalse(self.f.backend.images)
+        self.assertFalse(self.assets())
+
+    def test_quoted_bot_text_resend_is_addressed_just_like_at(self):
+        self.confirmed_bot_words()
+        self.native_quote("再发一下", owner=BOT, ref_type=1)
+        self.assertEqual(len(self.f.backend.texts), 1)
+        self.assertFalse(self.assets())
+
+    def test_plural_assignment_cannot_be_reversed_by_a_model_guess(self):
+        self.picture()
+        self.quote_audience = "bot"
+        self.native_quote("@a姐 @小周 a姐你先看着就行，小周你来把这张图右边的人换掉。", mentioned=f"{BOT},wxid_zhou")
+        self.assertEqual(len(self.plan_calls), 1)
+        self.assertFalse(self.assets())
+        self.assertFalse(self.f.backend.texts)
+
+    def voice(self, token):
+        from wxbot_framework.messaging.message import VoiceSubmission
+        ledger = self.f.members.outbound
+        ticket = ledger.prepare(ROOM, "voice", "我的想法是先从北边进", 42)
+        ledger.finish(ticket, VoiceSubmission("12345678-abcd-4123-8abc-123456789abc"))
+        self.route = "text"
+        seq = self.sequence_next()
+        data = {"native_message_id": str(7483257944120080000 + seq),
+                "quote": {"svrid": BASE, "ref_type": "34", "fromusr": ROOM, "chatusr": BOT,
+                          "voice_client_id": token}}
+        self.case.ingress.submit(Message("刚才你说从哪进？", ROOM, sender_id=A, is_group=True,
+                                         session_id=self.f.backend.session_id, sequence=seq, data=data))
+        self.f.wait_done()
+
+    def test_first_native_quote_of_bot_voice_passes_its_verified_transcript(self):
+        self.voice("12345678-abcd-4123-8abc-123456789abc")
+        self.assertEqual(self.f.members.context_text(ROOM, BASE), "我的想法是先从北边进")
+        self.assertEqual(self.plan_calls[0]["正在引用的对象"]["原话"], "我的想法是先从北边进")
+        self.assertEqual(len(self.f.backend.texts), 1)
+        self.assertNotRegex(self.reply_text(), "重新发|重发")
+        self.assertFalse(self.assets())
+
+    def test_unmatched_voice_id_never_exposes_transcript_or_forces_a_response(self):
+        self.quote_audience = "ambient"
+        self.voice("22345678-abcd-4123-8abc-123456789abc")
+        self.assertNotIn("北边", str(self.plan_calls))
+        self.assertFalse(self.f.backend.texts)
+        self.assertFalse(self.assets())
+
+    def test_observed_image_authored_by_the_bot_requires_exactly_one_reply(self):
+        self.confirmed_bot_photo()
+        self.route, self.quote_audience = "silent", "ambient"
+        self.native_quote("你这图右边那个是什么？", owner=BOT)
+        self.assertEqual(len(self.plan_calls), 1)
+        self.assertEqual(len(self.f.backend.texts), 1)
+        self.assertFalse(self.assets())
+
+    def test_same_account_hand_sent_image_does_not_prove_the_bot_is_addressed(self):
+        self.picture(sender=BOT)
+        self.route, self.quote_audience = "silent", "ambient"
+        self.native_quote("你这图右边那个是什么？", owner=BOT)
+        self.assertEqual(len(self.plan_calls), 1)
+        self.assertFalse(self.f.backend.texts)
+        self.assertFalse(self.assets())
+
     def test_confirmed_bot_quote_gets_one_reply_even_if_judged_silent(self):
         self.confirmed_bot_words()
         self.route = "silent"

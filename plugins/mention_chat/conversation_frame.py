@@ -7,6 +7,8 @@ import re
 from threading import Lock
 
 from wxbot_framework.conversation.outbound import native_key
+from wxbot_framework.conversation.authorship import local_quote
+from .direct_address import Address
 from wxbot_framework.recent_images import QuotedImage
 from wxbot_framework.timeutil import parse_utc
 
@@ -29,8 +31,7 @@ class Scene:
     awaiting: int
     quoted_image: QuotedImage | None = None
     native_reply: bool = False
-    human_at: bool = False
-    bot_quote: bool = False
+    address: Address = Address()
 
 @dataclass(frozen=True)
 class Plan:
@@ -78,7 +79,7 @@ def has_anchor(members, message, source, aliases=()):
             "ORDER BY id DESC LIMIT ?",(members.account,message.chat_id,top,members.account,message.chat_id,HISTORY))
         return any(r[0] or (r[4] and r[1] == members.account and r[2] == message.session_id) or (r[1]==message.sender_id and r[2]==message.session_id and _own_invocation(r[3],aliases)) for r in flags)
 
-def build_scene(members, message, snapshot, text, source, aliases=(), *, quoted_image=None, pending_image_choice=False):
+def build_scene(members, message, snapshot, text, source, aliases=(), *, quoted_image=None, pending_image_choice=False, address=Address()):
     if snapshot.room != message.chat_id or not snapshot.anchor_id:
         return None
     anchor=snapshot.anchor_id; session=message.session_id
@@ -96,10 +97,10 @@ def build_scene(members, message, snapshot, text, source, aliases=(), *, quoted_
     quote=message.data.get("quote") or {}; native=str(quote.get("svrid") or "")
     referenced = native_reply(message)
     target=None
-    local_room = not any(isinstance(x,str) and x.endswith("@chatroom") and x != message.chat_id
-                         for x in (quote.get("fromusr"),quote.get("chatusr")))
-    if local_room and quoted_image is None and native and native!="0":
-        target=next((r for r in bounded if str(r.get("context_message_id") or "")==native),None)
+    if local_quote(message.chat_id, quote) and quoted_image is None and referenced:
+        if address.bot_message and address.bot_message.get("context_kind") == "voice":
+            target = address.bot_message
+        target=target or next((r for r in bounded if str(r.get("context_message_id") or "")==native),None)
         if target is None:
             rows=members.recent_rows(message.chat_id,reference=(native,""),before_id=anchor,context=True,
                                      include_bot=True,limit=1,firsthand=True)
@@ -117,16 +118,7 @@ def build_scene(members, message, snapshot, text, source, aliases=(), *, quoted_
             (r.get("is_self") and r["sender_id"] == members.account) or
             (r["sender_id"]==message.sender_id and _own_invocation(r["text"],aliases)) for r in bounded):
         return None
-    # A display name or the account alone is not proof this was a bot reply.
-    # The native quote locates a specific, locally observed outbound message.
-    bot_quote = bool(local_room and target and target.get("bot_generated") and
-                     target.get("sender_id") == members.account and
-                     quote.get("chatusr") in (members.account, message.chat_id, "", None))
-    if source=="quote" and not bot_quote:
-        from wxbot_framework.conversation.authorship import BOT, quote_role
-        bot_quote = bool(referenced and local_room and quote_role(members, message.chat_id, quote, anchor) == BOT)
-        if not bot_quote: source=None
-    explicit=bool(source) or bot_quote
+    explicit=bool(source) and not address.other_only
     tagmap={r['sender_id']:str(r['speaker']) for r in bounded if r.get('speaker')}
     tagmap[message.sender_id]=snapshot.speaker_tag or tagmap.get(message.sender_id,"本轮发言者")
     rows={r['id']:r for r in bounded}; lookup={}
@@ -162,10 +154,13 @@ def build_scene(members, message, snapshot, text, source, aliases=(), *, quoted_
 
     state["正在引用的对象"] = ({"类型": "图片", "真实素材状态": quoted_image.fact} if quoted_image is not None
                                else lookup[qid] if qid else None)
-    human_at=bool(message.data.get("at_members") and members.account not in message.data["at_members"])
     if referenced:
-        state["本轮收件线索"] = ("明确@了其他人，没有@机器人" if human_at else
+        state["本轮收件线索"] = ("明确@了其他人，没有@机器人" if address.other_only else
                               "引用对象是材料，不一定是被叫来办事的人；按本轮原话判断。")
+        if address.shared:
+            state["本轮收件线索"] = ("同时点了机器人和其他人。区分叫谁看、让谁动手；"
+                                 "只判断真正交给机器人的那一部分。")
+            state["本轮可见点名及分工"] = re.sub(r'wxid_[A-Za-z0-9_-]+', '[成员]', message.text)
     state["要判的是"]=("明确在向机器人发言，只判断所需行为、所指对象；引用里的请求不是新的请求。"
                      if explicit else "找出眼下到底在接谁的话，必要时保持安静。")
     quote_old=False
@@ -186,7 +181,7 @@ def build_scene(members, message, snapshot, text, source, aliases=(), *, quoted_
     return Scene(state,rows,qid,bool(quote and not target and quoted_image is None),quote_old,tagmap[message.sender_id],explicit,frozenset(tie),bool(target and target.get("context_kind")=="image" and target.get("sender_id")==message.sender_id),rival,
                  snapshot.generation,anchor,message.sender_id,
                  next((i for i,r in reversed(list(rows.items())) if r["sender_id"]==message.sender_id and
-                       _own_invocation(r["text"],aliases)),0) if not last_bot else 0, quoted_image, referenced, human_at, bot_quote)
+                       _own_invocation(r["text"],aliases)),0) if not last_bot else 0, quoted_image, referenced, address)
 
 class FrameCache:
     def __init__(self):

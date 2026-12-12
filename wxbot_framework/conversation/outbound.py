@@ -208,13 +208,21 @@ class OutboundLedger:
                 self.observe(db, room, "image", sender, number, path=path, md5=md5)
 
     def confirmed_image(self, room, number, source):
-        if not self.enabled(room) or not native_key(number):
+        return source is not None and self._confirmed_image(room, number, source)
+
+    def authored_image(self, room, number):
+        """A confirmed bot send; a locally readable picture or the account ID alone is not authorship."""
+        return self._confirmed_image(room, number, None)
+
+    def _confirmed_image(self, room, number, source):
+        number = native_key(number)
+        if not self.enabled(room) or not number:
             return False
         with self.m.transaction() as db:
             gen = self.generation(db,room)
             return bool(db.execute("""SELECT 1 FROM outbound_attempts WHERE account=? AND room=? AND kind='image'
-                AND generation=? AND provider_id=? AND native_id=? AND state='observed' AND source_id=?""",
-                (self.m.account,room,gen,number,number,source)).fetchone())
+                AND generation=? AND provider_id=? AND native_id=? AND state='observed' AND (? IS NULL OR source_id=?)""",
+                (self.m.account,room,gen,number,number,source,source)).fetchone())
 
     def observed_image(self, room, number, *, require_path=True):
         with self.m.transaction() as db:

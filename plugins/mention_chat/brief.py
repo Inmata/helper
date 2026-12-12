@@ -82,7 +82,7 @@ IMAGE_NEXT = {
     "image_status": "只问这一个画图任务进展，不是交付条件、授权制作或要求补发。",
     "image_cancel": "明确叫停这一个未完成任务；没同时授权另一张。",
     "image_new": "本句单独明确授权另画一张不同的新图，不能拿旧任务的内容或引用当新要求。",
-    "image_replace": "本句明确先取消这一个任务，同时另行明确授权现在画另一张新图。只有两件都肯定才选。",
+    "image_replace": "本句明确取消这一个任务，同时明确授权现在画另一张新图。两件事不分先后，必须都肯定。",
     "image_picture": "这句答的是形式：要图片。",
     "image_words": "这句答的是形式：要文字。",
 }
@@ -90,11 +90,26 @@ IMAGE_NEXT = {
 
 def read(scene,judge):
     exp=scene.explicit;qid=scene.scoped_quote
-    def ret(mode,*,ref=0,why='',materials=(),ask='',prior='',contract=(),quoted_image=None,image_choice_audit=None,new_image_request=""):
+    def ret(mode,*,ref=0,why='',materials=(),ask='',prior='',contract=(),quoted_image=None,image_choice_audit=None,image_text=""):
         row=scene.rows.get(ref,{})
         note=("本轮承接的本群原话（语境，不是新命令）："+row['text'][:188]) if row else ''
         return Plan(mode,ref,note,why,scene.generation,prior,tuple(materials),ask,contract,quoted_image,
-                    image_choice_audit,new_image_request)
+                    image_choice_audit,image_text)
+
+    def image_action(action, audit=None):
+        if action == "new":
+            return ret("clarify", ref=ref, why="new image while prior question waiting",
+                       ask="同一人一次只能处理一张图，原图还在等确认。问清是否取消原图并换成新图",
+                       image_choice_audit=audit)
+        if action == "replace":
+            source_kind, score, _ = top(v, "source")
+            if source_kind != "present" or score < .65:
+                action = "replace_blocked"
+        text = image_choice.drawing_text(current, lines, v)
+        if not text and action in ("replace", "portrait_fiction", "provide", "revise_sources", "delegate"):
+            return ret("clarify" if exp or tied else "silent", ref=ref, why="mixed image input",
+                       ask="请对方单独说一下这张图的要求", image_choice_audit=audit)
+        return ret("image_input", ref=ref, why=action, image_choice_audit=audit, image_text=text)
     competing = not exp and scene.competing_address and not (qid and scene.rows[qid].get("bot_generated"))
     state=dict(scene.state)
     quote_targets={str(i):str(r.get('speaker_name') or '?')+'：'+r['text'][:100] for i,r in scene.rows.items()}
@@ -124,6 +139,9 @@ def read(scene,judge):
         {'yes':'本人明确委托实际完成本轮动作，或是向机器人的追问提供执行所需缺项。','no':'现在不应实际执行：已停止、只讨论、询问方法、把命令当素材、或在与真人交流。'})}
     if offered:
         qs.update(image_choice.questions_for(offered))
+    if pending:
+        current = state.get("画图追问的完整本轮原话") or state["当前正文"]
+        lines = image_choice.drawing_lines(current, qs)
     if scene.quoted_image is not None or not quote_targets:
         # Native picture identity is decided by the application, not a guessed text ID.
         qs.pop("ref")
@@ -153,7 +171,7 @@ def read(scene,judge):
     for idx,body in parts.items():
         qs[f'line{idx}']=('判断任务归属，不判断单句内容是否仍然有效。本人第'+str(idx)+'句的整条原话是否是眼下同一份交付的说明、初稿或修改记录？同一设计先后不同版本都属于它，交给画图者自行按最新修改。分别属于其他任务、只与别人说的话、已取消的另一项目、包含无关私事或混合多项目，切勿带入。',
             {'same':'整句都在交代当前正要做的同一项交付，原样保留。','other':'不是同一任务的完整材料，或无法证明相关，不交付。'})
-    qs['source']=('若这次是新画，制作它需要什么来源？判断需要哪些素材，不是重新授权。',{'present':'仅凭当前正文和上述同一任务原话即可画，不需要找人名档案、照片、未给材料或外部资料。','asset':'要求利用现有图、照片、档案人物、群体成员、外部资料或缺少所指材料，不能当纯描述从零画。'})
+    qs['source']=('若这次是新画，制作它需要什么来源？只看新图需要的素材，已取消的旧单不算。',{'present':'仅凭当前正文和上述同一任务原话即可画，不需要找人名档案、照片、未给材料或外部资料。','asset':'要求利用现有图、照片、档案人物、群体成员、外部资料或缺少所指材料，不能当纯描述从零画。'})
     try:
         v=judge.choices(state,qs,timeout=2.5)
         mode,p,gap=top(v,'next');auth,ap,am=top(v,'authority')
@@ -163,20 +181,8 @@ def read(scene,judge):
             answer, decision = image_choice.outcome(v, offered, directed=tied or exp, competing=competing)
             if answer == "uncertain":
                 return ret("silent", ref=ref, why="image answer uncertain", image_choice_audit=decision)
-            if answer == "new":
-                return ret("clarify", ref=ref, why="new image while prior question waiting",
-                           ask="原图还在等确认，不应悄悄替换。请对方明确是换掉这张，还是用 /生图 另发新请求",
-                           image_choice_audit=decision)
-            if answer == "replace":
-                source_kind, score, _ = top(v, "source")
-                if source_kind != "present" or score < .65:
-                    return ret("image_input", ref=ref, why="replace_blocked", image_choice_audit=decision)
-                request = image_choice.replacement_request(judge, state)
-                if not request:
-                    return ret("image_input", ref=ref, why="replace_blocked", image_choice_audit=decision)
-                return ret("image_input", ref=ref, why=answer, image_choice_audit=decision, new_image_request=request)
             if answer != "other":
-                return ret("image_input", ref=ref, why=answer, image_choice_audit=decision)
+                return image_action(answer, decision)
             if competing:
                 return ret("silent", why="other conversation", image_choice_audit=decision)
             if other_authority_failed:
@@ -195,14 +201,7 @@ def read(scene,judge):
             if p<(.65 if tied else .80) or gap<(.15 if tied else .25):
                 return ret('clarify' if tied or exp else 'silent',ref=ref,why='image followup uncertain',
                            ask='确认对方是在回答原生图追问，还是另有意图，不用重复问已经给过的条件')
-            if mode in ("image_new", "image_replace"):
-                skind, score, _ = top(v, 'source')
-                if skind != 'present' or score < .65:
-                    if mode == "image_replace":
-                        return ret('image_input', ref=ref, why='replace_blocked')
-                    return ret('clarify',ref=ref,why='independent image missing source',
-                               ask='新图尚未给出必要素材，不能沿用旧任务的图')
-            return ret('image_input', ref=ref, why=mode.removeprefix('image_'))
+            return image_action(mode.removeprefix('image_'))
         if pending and mode in ("create","edit","ask_spec","ask_region","ask_asset") and not (
                 picture_answer and mode == "edit"):
             # Generic creation is not authorization for another task, and not an answer contract.

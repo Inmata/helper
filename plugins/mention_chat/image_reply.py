@@ -51,6 +51,8 @@ EDIT_HINT = re.compile(r"这[张幅个].{0,8}(?:图|照)?.{0,8}(?:改|换|调整
 
 
 PROGRESS_WORDS = ("图呢", "图好了吗", "画好了吗", "好了没", "画不出来", "重试", "再试一次")
+
+
 @dataclass
 class ImageQuestion:
     wording: str
@@ -58,6 +60,7 @@ class ImageQuestion:
     epoch: int = 0
     sent_at: float = field(default_factory=time.monotonic)
     choice: ImageChoice | None = None
+    supplements: dict = field(default_factory=dict)
     asked_again: bool = False
     reask: "ImageQuestion | None" = None
     native_number: str = field(default="", init=False)
@@ -156,9 +159,10 @@ class ImageInput:
     def facts(self):
         prior = self.job
         choice = self.question.choice
+        revisions = (*prior.revisions, *self.question.supplements.values()) if prior else ()
         return {
             "当前请求": self.prompt[:500],
-            "此前补充": [text[:230] for text in prior.revisions[-4:]] if prior else [],
+            "此前补充": [text[:230] for text in revisions[-4:]],
             "机器人追问": (self.quoted_question or self.question).wording[:240],
             "待解决": prior.failure[:240] if prior else "选择图或文字",
             **({"可选操作": choice.offered} if choice else {}),
@@ -454,12 +458,14 @@ class ImageReply:
             return "no_longer_waiting", None
         job = item.job
         choice = item.question.choice
-        if choice and action == "await_photo":
-            return ("waiting" if choice.accepts_picture else "incompatible"), None
-        if choice and action == "clarify_choice":
+        if choice and action in ("await_photo", "revise", "clarify_choice"):
+            if action == "await_photo" and not choice.accepts_picture:
+                return "incompatible", None
             with self._lock:
-                if (self._jobs.get(item.owner) is not job or job.question is not item.question
-                        or item.question.asked_again):
+                if text:
+                    event = message.data.get("native_message_id") or ctx.members.message_id(message)
+                    item.question.supplements[event] = text
+                if action != "clarify_choice" or item.question.asked_again:
                     return "waiting", None
                 item.question.asked_again = True
             self._notify(job, message, ctx, choice.facts(), stages=("needs_input",), choice_question=item.question)
@@ -487,6 +493,11 @@ class ImageReply:
                     self._format_questions.pop(item.owner)
                 else:
                     return "no_longer_waiting", None
+            if action == "replace":
+                independent = replace(message, data={**message.data, "quote": {}})
+                queued = self.request(independent, ctx, text, mode="replace", cold=cold,
+                                      recovery_epoch=item.question.epoch)
+                return ("queued" if queued else "not_queued"), None
             if action == "cancel":
                 if not job:
                     return "cancel_format", None
@@ -496,24 +507,24 @@ class ImageReply:
             result = self.format_answer(message, ctx, text, "format", selected="图" if action == "picture" else "文字",
                                         exact_entry=item.format_entry)
             return ("format" if result else "no_longer_waiting"), result
-        if action not in ("provide", "delegate", "portrait_fiction", "revise_sources") or not job:
+        if not job:
+            return "incompatible", None
+        if action == "portrait_fiction":
+            if not (choice and job.portrait_question and choice.person == job.portrait_question.name):
+                return "incompatible", None
+            if item.kind != "等可选人物资料":
+                return "missing_required_input", None
+            queued = self.request(message, ctx, job.prompt, cold=cold, prior=job, supplement=text,
+                                  portrait_answer=(choice.person, None), waiting_question=item.question)
+            return ("queued" if queued else "not_queued"), None
+        if action not in ("provide", "delegate", "revise_sources"):
             return "incompatible", None
         if action == "delegate" and (job.missing_reference or job.required_references > len(job.references)
                                       or job.portrait_question or job.subject_question):
             # Delegating design cannot fill a required image or consent to changing the subject.
             return "missing_required_input", None
-        if job.portrait_question and action != "portrait_fiction":
+        if job.portrait_question:
             return "missing_required_input", None
-        if action == "portrait_fiction":
-            if not (choice and job.portrait_question and choice.person == job.portrait_question.name):
-                return "incompatible", None
-            if (item.kind != "等可选人物资料" or job.missing_reference
-                    or job.required_references > len(job.portrait_question.plan.references)):
-                return "missing_required_input", None
-            # This answer grants one missing portrait only. The frozen drawing and its assets remain untouched.
-            queued = self.request(message, ctx, job.prompt, cold=cold, prior=job,
-                                  portrait_answer=(choice.person, None), waiting_question=item.question)
-            return ("queued" if queued else "not_queued"), None
         # When the answer provides or explicitly changes source material, the regular image
         # planner revalidates actual available files and preserves mandatory references.
         queued = self.request(message, ctx, job.prompt, cold=cold, prior=job, supplement=text)
@@ -607,35 +618,41 @@ class ImageReply:
         if job.stage == "needs_input":
             if not job.question_text or time.monotonic() >= job.clarification_until:
                 return False
-            author_is_bot = ctx.members.account in (quote.get("fromusr"), quote.get("chatusr"))
-            quoted_question = author_is_bot and job.question.confirms_quote(native_key(quote.get("svrid")))
+            picture = quote.get("ref_type") == "3"
+            item = None
+            if job.portrait_question and not picture:
+                item = self.waiting_input(message, ctx, directed=addressed)
+                if not item or item.relation == "unbound" or not item.question.choice:
+                    return False
+                quoted_question = item.relation == "quoted"
+            else:
+                author_is_bot = ctx.members.account in (quote.get("fromusr"), quote.get("chatusr"))
+                quoted_question = author_is_bot and job.question.confirms_quote(native_key(quote.get("svrid")))
             if is_control(message.text) and (job.subject_question or not quoted_question):
                 return False  # An unquoted /生图 command starts a separate request, not a guessed answer.
-            picture = quote.get("ref_type") == "3"
-            missing_picture = (job.portrait_question or job.material_question
-                               or len(job.references) < max(1, job.required_references))
+            if item:
+                offered = item.question.choice.offered
+                questions = image_choice.questions_for(offered)
+                lines = image_choice.drawing_lines(text, questions)
+                try:
+                    scores = ctx.jev.choices({**item.facts(), "当前正文": text}, questions, timeout=2.5)
+                    action, _ = image_choice.outcome(scores, offered, directed=addressed or item.relation == "quoted")
+                    text = image_choice.drawing_text(text, lines, scores)
+                except (JevError, TimeoutError, ValueError, KeyError, TypeError):
+                    return False
+                if action in ("new", "replace") or not text:
+                    return False
+                result, _ = self.use_waiting_input(item, message, ctx, text, action, cold=cold)
+                return result in ("queued", "waiting", "cancel", "status")
             if picture:
+                missing_picture = (job.portrait_question or job.material_question
+                                   or len(job.references) < max(1, job.required_references))
                 if not missing_picture or (not addressed and addressed_elsewhere(
                         replace(message, data={**message.data, "quote": {}}))):
                     return False
             elif not quoted_question and (quote or (not addressed and addressed_elsewhere(message))):
                 return False
             supplies_picture = picture and re.fullmatch(r"(?:就用|补上|补发|用)?这张(?:图|照片)?[。！!]*", text.strip())
-            if job.portrait_question and not picture:
-                item = self.waiting_input(message, ctx, directed=addressed)
-                if not item or item.relation == "unbound" or not item.question.choice:
-                    return False
-                offered = item.question.choice.offered
-                try:
-                    scores = ctx.jev.choices({**item.facts(), "当前正文": text}, image_choice.questions_for(offered),
-                                             timeout=2.5)
-                    action, _ = image_choice.outcome(scores, offered, directed=addressed or item.relation == "quoted")
-                except (JevError, TimeoutError, ValueError, KeyError, TypeError):
-                    return False
-                if action in ("new", "replace"):
-                    return False  # The normal router must validate the independent image before any replacement.
-                result, _ = self.use_waiting_input(item, message, ctx, text, action, cold=cold)
-                return result in ("queued", "waiting", "cancel", "status")
             if not supplies_picture:
                 try:
                     if not judge_turn(ctx.jev, "clarify", job.prompt, previous=job.question_text, new=text):
@@ -776,25 +793,28 @@ class ImageReply:
             if original_quote.get("ref_type") == "3":
                 quote = original_quote
         quoted = quote.get("ref_type") == "3"
-        text = supplement or prompt
+        # 换单已确认新图仅需文字。取消旧单的原话交给画图模型，不再据此取旧图。
+        reference_text = "" if mode == "replace" else prompt
+        text = supplement or reference_text
         edit = mode == "edit" or bool((prior is None or quoted) and EDIT_HINT.search(text))
         mentioned_another = quoted and RECENT_REFERENCE.search(text)
         if image_quote is not None and image_quote.record.sender == message.sender_id:
             mentioned_another = mentioned_another and ADDITIONAL_REFERENCE.search(text)
         paired = bool(PAIR_HINT.search(text) or (FIRST_IMAGE.search(text) and SECOND_IMAGE.search(text))
                       or mentioned_another)
-        previous_image = not paired and uses_previous_picture(prompt)
+        previous_image = not paired and uses_previous_picture(reference_text)
         required_references = max(2 if paired else int(quoted or edit or previous_image),
                                   prior.required_references if prior else 0)
         references = prior.references if prior else ()
         recent_pictures = prior.recent_pictures if prior else ()
-        if "group.image.receive" in ctx.capabilities and (not prior or supplement):
+        receive_images = mode != "replace" and "group.image.receive" in ctx.capabilities
+        if receive_images and (not prior or supplement):
             recent_pictures = RECENT_IMAGES.preceding(message.chat_id, before=message.received_at, within=120)
         missing_reference = prior.missing_reference if prior else False
         if quoted and "group.image.receive" not in ctx.capabilities:
             inform({"原因": "当前连接收不到引用的群图", "可用操作": "可使用本群档案照或文字描述"})
             return
-        if (portrait_answer is None and "group.image.receive" in ctx.capabilities
+        if (portrait_answer is None and receive_images
                 and (prior is None or quoted or (required_references == 2 and prior.stage == "needs_input"))):
             candidates = RECENT_IMAGES.recent(message.chat_id, message.sender_id, before=message.received_at,
                                                within=120) if required_references == 2 or not quoted else ()
@@ -830,9 +850,10 @@ class ImageReply:
                                       edit_job.delivered_at, path=edit_job.delivered_path, outgoing=True),) if unique else ()
             recent_pictures = references
             previous_image, missing_reference = True, not unique
-        revisions = prior.revisions if prior else ()
+        updates = tuple(prior.question.supplements.values()) if portrait_answer is not None else ()
         if supplement:
-            revisions = (*revisions, supplement)
+            updates = (*updates, supplement)
+        revisions = (*prior.revisions, *updates) if prior else updates
         key = (*member, prompt.strip(), quoted, tuple(record.key for record in references), revisions)
 
         with self._lock:
@@ -880,9 +901,11 @@ class ImageReply:
                 material_sources = prior.material_sources.copy() if replacement_role else {}
                 base_reference = prior.base_reference if prior and (not quoted or replacement_role or portrait_answer) else ""
                 portrait_answers = prior.portrait_answers.copy() if portrait_answer is not None else {}
+                portrait_question = None
                 if portrait_answer is not None:
                     name, record = portrait_answer
                     portrait_answers[name] = record
+                    portrait_question = prior.portrait_question.with_revisions(updates)
                 job = ImageJob(message, ctx, prompt.strip(), references, snapshot, guard, key, uuid4().hex,
                                time.monotonic() + TASK_SECONDS, personality,
                                revisions=revisions, source_id=prior.source_id if prior else snapshot.anchor_id,
@@ -892,12 +915,12 @@ class ImageReply:
                                previous_image=previous_image, bind_delivered=bind_delivered,
                                recent_pictures=recent_pictures,
                                replacement_role=replacement_role,
-                               portrait_question=prior.portrait_question if portrait_answer is not None else None,
+                               portrait_question=portrait_question,
                                portrait_answers=portrait_answers,
                                material_sources=material_sources,
                                base_reference=base_reference,
                                required_references=required_references,
-                               raw_create=bool((raw_create and mode == "create" and prior is None)
+                               raw_create=bool(mode == "replace" or (raw_create and mode == "create" and prior is None)
                                                or (prior and prior.subject_question and supplement and not quoted)),
                                edit=edit or bool(prior and (prior.edit or (prior.plan and prior.plan.edit))))
                 if prior is not None:

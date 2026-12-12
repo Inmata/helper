@@ -58,6 +58,12 @@ class MissingPortrait:
     names: tuple[str, ...]
     request: str
 
+    def with_revisions(self, revisions):
+        # 追问之前的要求已在原方案里。保留随后每次改口，让画图模型按顺序理解。
+        instruction = "\n".join((self.plan.instruction, "后续要求按先后排列，按最后版本制作，未修改的要求保留。", *revisions))
+        return replace(self, plan=replace(self.plan, instruction=instruction))
+
+
 class RoomPortraits:
     def __init__(self, room, candidates, max_bytes, room_aliases=()):
         self.room_aliases = room_aliases
@@ -164,4 +170,6 @@ class RoomPortraits:
             notes.append(f"第{len(paths)}张是{' / '.join(labels)}")
         if notes:
             guide += "人物外貌参考：" + "；".join(notes) + "。按对应照片保留人物长相，姿势和场景按绘图要求。\n"
-        return replace(plan, instruction=guide + plan.instruction[:2000 - len(guide)], references=tuple(paths)), ""
+        if len(guide) + len(plan.instruction) > 2000:
+            return None, "人物说明和绘图要求合计超过 2000 字，请把最终要求精简后重新发送。"
+        return replace(plan, instruction=guide + plan.instruction, references=tuple(paths)), ""

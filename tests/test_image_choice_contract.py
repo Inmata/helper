@@ -67,7 +67,7 @@ class ImageChoiceContractTests(unittest.TestCase):
             if key == "image_answer":
                 pick = {"yes": "invent_appearance", "no": "other", "cancel": "cancel",
                         "status": "status", "unsure": "unclear",
-                        "photo_later": "await_photo", "mixed": "invent_appearance",
+                        "photo_later": "await_photo", "mixed": "invent_appearance", "revise": "revise",
                         "new": "new_only", "replace": "replace"}[self.choice]
                 result[key] = ({code: self.scores.get(code, 0.0) for code in options}
                                if self.scores is not None else {code: float(code == pick) for code in options})
@@ -160,6 +160,35 @@ class ImageChoiceContractTests(unittest.TestCase):
         self.assertLess(instruction.index(first), instruction.index(second))
         self.assertLess(instruction.index(second), instruction.index(final))
         self.assertNotIn("绿衣服", instruction)
+
+    def test_changes_before_a_portrait_decision_survive_the_photo_upload(self):
+        self.ask(REQUEST + "，戴灰围巾")
+        self.choice = "photo_later"
+        first = "等我发照片。灰围巾取消，换成条纹领带。"
+        message = self.send(first)
+        self.replay.submit(replace(message, sequence=message.sequence + 1))
+        self.choice = "unsure"
+        second = "要不要发照片还没想好。刚才的领带撤回，换白围巾。"
+        self.send(second)
+        self.choice = "revise"
+        third = "围巾再加一圈蓝边。"
+        self.send(third)
+        self.assertFalse(self.replay.harness.draws)
+        sender = self.replay.harness.author
+        face, data = self.f.reference_fixture("face", sender=sender)
+        self.f.plugin.on_message(self.f.message("", sender=sender, type=3, data=data), self.f.ctx)
+        self.f.wait_done()
+        (instruction, refs), = self.replay.harness.draws
+        self.assertEqual((str(face),), refs)
+        self.assertEqual(1, instruction.count(first))
+        self.assertLess(instruction.index(first), instruction.index(second))
+        self.assertLess(instruction.index(second), instruction.index(third))
+
+    def test_long_portrait_changes_do_not_draw_a_truncated_version(self):
+        self.ask()
+        self.send("长相你定。" + "围巾绣上" + "蓝" * 1940 + "。刚才那句取消，改穿白衣。")
+        self.assertFalse(self.replay.harness.draws)
+        self.assertTrue(any("2000" in call.args[1] for call in self.f.ctx._llm.complete_text.call_args_list))
 
     def test_chat_to_someone_else_cannot_consent(self):
         self.ask()
@@ -314,6 +343,13 @@ class ImageChoiceContractTests(unittest.TestCase):
         self.ask()
         self.choice = "replace"
         request = "原来那张生鱼片取消现在画一只蓝猫"
+        self.send("@a姐\u2005" + request)
+        self.assertEqual([(request, ())], self.replay.harness.draws)
+
+    def test_cancelled_reference_does_not_turn_a_new_picture_into_an_edit(self):
+        self.ask()
+        self.choice = "replace"
+        request = "用上一张图改成蓝色那条取消，换成画一只猫"
         self.send("@a姐\u2005" + request)
         self.assertEqual([(request, ())], self.replay.harness.draws)
 

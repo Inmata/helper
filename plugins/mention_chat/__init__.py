@@ -797,19 +797,9 @@ class Plugin:
                         return
                     if frame_plan.mode == "image_input":
                         action = frame_plan.reason
-                        if action == "new":
-                            result, selected = ("new", None) if self.image_reply.waiting_is_current(image_input, message, ctx) else ("no_longer_waiting", None)
-                        else:
-                            result, selected = self.image_reply.use_waiting_input(image_input, message, ctx, clean_query,
-                                                                                 action, cold=self.cold)
+                        result, selected = self.image_reply.use_waiting_input(
+                            image_input, message, ctx, frame_plan.image_text, action, cold=self.cold)
                         ctx.logger.info("生图追问处理：消息=%s 建议=%s 判定=%s", snapshot.anchor_id, action, result)
-                        if result in ("new", "replace"):
-                            independent = replace(message, data={**message.data, "quote": {}})
-                            queued = self.image_reply.request(independent, ctx, frame_plan.new_image_request or clean_query,
-                                                              mode="create", cold=self.cold,
-                                                              recovery_epoch=image_input.question.epoch)
-                            ctx.logger.info("生图独立任务处理：消息=%s 是否入队=%s", snapshot.anchor_id, bool(queued))
-                            return
                         if selected:
                             message, original, mode = selected
                             if mode == "create":

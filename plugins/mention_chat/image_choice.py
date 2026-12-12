@@ -1,6 +1,7 @@
 """和已发送的生图追问绑定的选择，不是群聊动作或机器人台词。"""
 from dataclasses import dataclass
-import re
+
+from wxbot_framework.conversation.utterance import split_sentences
 
 
 @dataclass(frozen=True)
@@ -21,8 +22,9 @@ class ImageChoice:
 
 
 ANSWER_OPTIONS = {
-    "other": "不在回答这道题，也没有明确委托机器人现在另画；如对其他群友说、转述、闲聊、求教程或提到改天再画。",
+    "other": "与这张图无关，也没有明确委托机器人现在另画；如对其他群友说、转述、闲聊、求教程或提到改天再画。",
     "unclear": "明确是在答这道生图问题，但给的选择互相矛盾、指向另一人或无法确定；不要因没引用就选本项。",
+    "revise": "只补充或修改这张待画的图，还没决定人物长相。保留原话，继续等。",
     "cancel": "明确叫停当前这一单，但没有要求现在另做一张；不是暂时等照片，不是别人的任务或转述。",
     "replace": "明确叫停当前这一单，同时要求机器人现在另画一张不同的图，两件事必须都肯定。",
     "new_only": "明确委托机器人现在做一张不同的新图，不是在答当前选项，也未授权取消当前任务；改天、建议、假设不算。",
@@ -41,8 +43,8 @@ def questions_for(offered):
     return {
         "image_answer": (ANSWER_INSTRUCTION, {**ANSWER_OPTIONS, **offered}),
         "image_answer_relation": (
-            "只判断这句是否在回答眼下这道生图选择，不判断选哪个。回答哪边拿不定也可以是在答本题。",
-            {"answering": "结合实际追问与当前原话，确实在回答这道选择，或者确实在决定这张正在等待的图是否继续。",
+            "只判断这句是否在接着说眼下这张待画的图，不判断选哪个。",
+            {"answering": "在回答这道选择、补充或修改同一张图，或决定是否继续。拿不定主意也可以是在答本题。",
              "other": "没有足够证据表明针对这道题；发给别人、独立新图、别人的旧图、另起话题或只是闲聊。"}),
     }
 
@@ -60,28 +62,26 @@ def outcome(scores, offered, *, directed, competing=False):
     if attached >= threshold and probability >= threshold and gap >= margin:
         if answer in offered:
             return ("portrait_fiction" if answer == "invent_appearance" else answer), audit
-        if answer in ("status", "cancel", "replace", "unclear"):
+        if answer in ("status", "cancel", "replace", "revise", "unclear"):
             return ("clarify_choice" if answer == "unclear" else answer), audit
     if attached >= (.90 if competing else .80) or (directed and attached >= .60):
         return "clarify_choice", audit
     return "uncertain", audit
 
 
-def replacement_request(judge, state):
-    """Only the actual new instructions may become a second job, never the cancellation clause."""
-    current = state.get("画图追问的完整本轮原话") or state["当前正文"]
-    starts = [match.end() for match in re.finditer(r"[，,；;。！!？?\n]+", current)]
-    endings = [match.start() for match in re.finditer(r"[；;。！!？?\n]+", current)] + [len(current)]
-    segments = list(dict.fromkeys(current[start:end].strip() for start in starts[-8:] for end in endings[-4:]
-                                  if current[start:end].strip()))
-    if not segments:
-        return ""
-    parts = {f"part{i}": clause for i, clause in enumerate(segments)}
-    scores = judge.choices({"替换原话": current}, {"replacement_request": (
-        "只选当前确实要求立刻画的新图原话。不能包含取消的旧题、比较、真人插话；须保留新图的全部要求。"
-        "没有恰当完整的片段时选 none，绝不替用户写新指令。",
-        {**parts, "none": "没有一个片段只包含完整的新任务要求。"},
-    )}, timeout=2.5)["replacement_request"]
-    best = max(scores, key=scores.get)
-    second = max(value for name, value in scores.items() if name != best)
-    return parts.get(best, "") if scores[best] >= .78 and scores[best] - second >= .20 else ""
+def drawing_lines(text, questions):
+    lines = split_sentences(text)
+    if len(lines) <= 1:
+        return {}
+    parts = {f"image_line{i}": line for i, line in enumerate(lines)}
+    for key, line in parts.items():
+        questions[key] = (
+            f"只判断本轮这句原话属于哪个话题，不判断要求是否还有效：「{line}」",
+            {"same": "本次绘图对话，包括取消、改口、否定、恢复前一版和补充要求，全部按原顺序保留。",
+             "other": "与这次绘图无关的旁话、私事或另一件任务。"})
+    return parts
+
+
+def drawing_text(text, lines, scores):
+    kept = [line for key, line in lines.items() if scores[key]["other"] < .8]
+    return text if len(kept) == len(lines) else "\n".join(kept)

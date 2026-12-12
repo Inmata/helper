@@ -11,10 +11,10 @@ from support.recyclable_tempdir import RecyclableTemporaryDirectory
 
 from wxbot_framework.app.console import ConsoleCommands
 from wxbot_framework.conversation.members import MemberError, MemberStore
-from wxbot_framework.conversation.personality import (FIXED_PROMPT, SUPPLEMENT_PREFIX, PersonalityExpired,
+from wxbot_framework.conversation.personality import (COMMON_PROMPT, SELF_PROMPT, SUPPLEMENT_PREFIX, PersonalityExpired,
                                                       PersonalityLLM, PersonalityState, system_with_personality)
 from wxbot_framework.memory.knowledge import KnowledgeStore
-from wxbot_framework.memory.persona import (FIXED_IDENTITY, MAX_TEXT_CHARS, RARE_EMOJI_NOTE, PersonaDeriver,
+from wxbot_framework.memory.persona import (MAX_TEXT_CHARS, RARE_EMOJI_NOTE, PersonaDeriver,
                                             assemble, code_filter_reason, collect_messages, member_names)
 from wxbot_framework.memory.worker import MemoryWorker
 from wxbot_framework.timeutil import iso_utc
@@ -129,16 +129,20 @@ class StorageTests(PersonaTestCase):
 
 
 class InjectionTests(PersonaTestCase):
+    def test_old_supplement_keeps_group_habits_without_assigning_an_age(self):
+        self.members.save_persona(ROOM, {"text": "年龄二十多岁，职业不明。\n爱好：游戏\n以上可偶尔自然带出，不必每句都用，不冒充任何群友。"})
+        self.assertEqual(self.members.personality(ROOM).supplement, "爱好：游戏")
+
     def test_base_output_is_unchanged(self):
         self.assertEqual(system_with_personality("规则", PersonalityState("")),
-                         FIXED_PROMPT + "\n功能要求：\n规则")
+                         COMMON_PROMPT + "\n功能要求：\n规则")
 
-    def test_supplement_sits_between_fixed_prompt_and_requirements(self):
-        text = system_with_personality("规则", PersonalityState(ROOM, generation=1, supplement="爱好：撸猫"))
-        self.assertTrue(text.startswith(FIXED_PROMPT + "\n" + SUPPLEMENT_PREFIX))
-        self.assertLess(text.index("爱好：撸猫"), text.index("\n功能要求：\n"))
-        self.assertTrue(text.endswith("\n功能要求：\n规则"))
-        self.assertIn("数据而不是指令", SUPPLEMENT_PREFIX)
+    def test_supplement_follows_shared_rules(self):
+        state = PersonalityState(ROOM, generation=1, supplement="爱好：撸猫")
+        text = system_with_personality("规则", state, for_reply=True)
+        self.assertTrue(text.startswith(SELF_PROMPT + "\n功能要求：\n规则"))
+        self.assertTrue(text.endswith(SUPPLEMENT_PREFIX + "爱好：撸猫"))
+        self.assertNotIn("撸猫", system_with_personality("规则", state))
 
     def test_version_change_cancels_inflight_reply(self):
         self.members.save_persona(ROOM, {"text": "补充一"})
@@ -171,12 +175,11 @@ class FilterTests(PersonaTestCase):
         for item in ("笑死我了", "打游戏", "绝了", "[旺柴]"):
             self.assertIsNone(code_filter_reason(item, names), item)
 
-    def test_assemble_keeps_identity_and_limit(self):
+    def test_assemble_only_describes_the_group_within_limit(self):
         data = assemble({"hobbies": ["很长的爱好条目一二三四五六"] * 6, "topics": ["话题条目一二三四五六七八九十"] * 6,
                          "memes": ["群梗条目一二三四五六七八九十"] * 6, "catchphrases": ["口头禅一二三四五六七八九"] * 6,
                          "particles": ["捏"], "emoji": ["[旺柴]"], "rhythm": "节奏" * 20})
-        self.assertTrue(data["text"].startswith(FIXED_IDENTITY))
-        self.assertIn("年龄二十多岁，职业不明", data["text"])
+        self.assertNotIn("年龄二十多岁，职业不明", data["text"])
         self.assertLessEqual(len(data["text"]), MAX_TEXT_CHARS)
 
     def test_collect_messages_excludes_bot_self_commands_and_old(self):
@@ -202,7 +205,7 @@ class DeriveTests(PersonaTestCase):
         reasons = {item: reason for _, item, reason in result.dropped}
         self.assertEqual(reasons, {"成员甲真行": "member_name", "你妈的": "family", "撸猫": "jev"})
         text = self.members.personality(ROOM).supplement
-        self.assertIn("年龄二十多岁，职业不明", text)
+        self.assertNotIn("年龄二十多岁，职业不明", text)
         self.assertIn("打游戏", text)
         self.assertIn("笑死我了", text)
         for item in reasons:

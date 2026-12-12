@@ -25,6 +25,10 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from wxbot_framework.conversation.planner import PARTICIPATION
+
 DEFAULT_DB = ROOT / ".runtime" / "member_data.sqlite3"
 EVAL_DIR = ROOT / ".runtime" / "proactive_eval"
 DATASET = EVAL_DIR / "dataset.json"
@@ -33,7 +37,6 @@ CONFIG = ROOT / "llm_config.json"
 
 WINDOW = 15
 LOCAL_TZ = dt.timezone(dt.timedelta(hours=8))
-PERSONA = "熟人损友：二十多岁、口语自然、懂群梗、能适度调侃；不是客服，不抢话，不刷存在感。"
 
 # —— 片段类别判定用的通用关键词（不含任何真实聊天内容）——
 MENTION_RE = re.compile(r"(?<![a-z])(ai|bot)(?![a-z])|机器人|人工智能", re.I)
@@ -217,7 +220,7 @@ def cmd_sample(args):
             s["batch"] = 2
         snippets = sorted(existing + snippets, key=lambda s: int(s["id"][1:]))
     EVAL_DIR.mkdir(parents=True, exist_ok=True)
-    DATASET.write_text(json.dumps({"window": WINDOW, "persona": PERSONA, "snippets": snippets},
+    DATASET.write_text(json.dumps({"window": WINDOW, "persona": PARTICIPATION, "snippets": snippets},
                                   ensure_ascii=False, indent=1), encoding="utf-8")
     counts = {}
     for s in snippets:
@@ -285,7 +288,7 @@ def state_basic(s):
         "机器人上次发言": describe_gap(s["bot_last_spoke_seconds_ago"]),
         "最近是否有人提到机器人（未艾特）": s["someone_mentioned_bot_without_at"],
         "当前时间": s["local_time"],
-        "机器人人格": PERSONA,
+        "机器人人格": PARTICIPATION,
     }
 
 
@@ -363,7 +366,7 @@ def state_focus(s):
         "机器人上次发言": describe_gap(s["bot_last_spoke_seconds_ago"]),
         "最近是否有人提到机器人（未艾特）": s["someone_mentioned_bot_without_at"],
         "当前时间": s["local_time"],
-        "机器人人格": PERSONA,
+        "机器人人格": PARTICIPATION,
     }
 
 

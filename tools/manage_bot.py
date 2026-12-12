@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT))
 from wxbot_framework.authorization import LOCAL_EDITOR
 from wxbot_framework.app.bootstrap import open_knowledge
 from wxbot_framework.config import ConfigStore
+from wxbot_framework.feature_config import maintenance_options
 from wxbot_framework.locking import InstanceLock
 from wxbot_framework.app.maintenance import MaintenanceService
 

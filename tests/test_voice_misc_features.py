@@ -88,14 +88,13 @@ class MiscReplyVoiceTests(TestCase):
         self.assertIn("实际1条", self.messages()[-1])
         self.assertIn("测试成员说晚饭吃面。", self.messages()[-1])
 
-    def test_same_empty_summary_rewrites_for_each_active_personality(self):
+    def test_empty_summary_can_vary_under_the_same_identity(self):
         self.voice.phrase = "这段没什么可总结的。"
         self.send(self.fx.plugin, "/总结群聊 今天")
-        self.fx.store.set_personality(fixtures.ROOM, "俏皮")
         self.voice.phrase = "今天还没攒到能捋的料呢。"
         self.send(self.fx.plugin, "/总结群聊 今天")
         self.assertEqual(self.messages(), ["这段没什么可总结的。", "今天还没攒到能捋的料呢。"])
-        self.assertNotEqual(self.voice.calls[0][0], self.voice.calls[1][0])
+        self.assertEqual(self.voice.calls[0][0], self.voice.calls[1][0])
         self.assertEqual(self.voice.calls[0][1], self.voice.calls[1][1])
 
     def test_archive_chooser_preserves_both_exact_numbers_and_only_arms_after_send(self):

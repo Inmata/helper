@@ -109,8 +109,9 @@ class ColdReply:
         now = time()
         if not entry or not entry["next_reply"] <= now < entry["until"]:
             return
+        persona = ctx.personality(message)
         try:
-            reply = ctx.llm_for(message, for_reply=True).complete_text(
+            reply = ctx.llm_for(message, personality=persona, for_reply=True).complete_text(
                 SYSTEM, f"对方刚说：{query or '（只艾特了你，没说话）'}", brief_persona=True, max_tokens=128).strip()
         except (LLMError, SnapshotExpired) as error:
             ctx.logger.info("冷处理本轮跳过：%s", type(error).__name__)
@@ -127,10 +128,11 @@ class ColdReply:
         @contextmanager
         def guard():
             ensure_running()
-            current = self.room_state.get(message.chat_id, FEATURE) or {}
-            if current.get(message.sender_id) != entry or entry["until"] <= time():
-                raise SnapshotExpired("冷处理已解除或重设")
-            yield
+            with ctx.personality_guard(persona):
+                current = self.room_state.get(message.chat_id, FEATURE) or {}
+                if current.get(message.sender_id) != entry or entry["until"] <= time():
+                    raise SnapshotExpired("冷处理已解除或重设")
+                yield
 
         if reply:
             try:

@@ -257,12 +257,12 @@ def reply_kwargs(dialogue_mod, case, hints):
     return kwargs
 
 
-def run_one(dialogue, personality_mod, case, day, kwargs):
+def run_one(dialogue, case, day, kwargs):
     outcome = {}
 
     def target():
         try:
-            outcome["reply"] = personality_mod.personality_text(dialogue.reply(snapshot_for(case, day), **kwargs))
+            outcome["reply"] = dialogue.reply(snapshot_for(case, day), **kwargs).strip()
         except real_llm.LLMError as error:
             outcome["error"], outcome["error_kind"] = str(error), classify_error(error)
         except Exception as error:  # 只记类型，避免异常文本带出地址等配置。
@@ -321,7 +321,7 @@ def run_batch(data, versions, config_path, selected):
                 before = len(recorder.calls)
                 kwargs = reply_kwargs(dialogue_mod, case, hints)
                 dialogue = build_dialogue(dialogue_mod, personality_mod, clients[version])
-                outcome = run_one(dialogue, personality_mod, case, data["day"], kwargs)
+                outcome = run_one(dialogue, case, data["day"], kwargs)
                 calls = recorder.calls[before:]
                 row = {"id": case["id"], "defect": case["defect"], "version": version,
                        "detail": bool(kwargs.get("detail")), "requests": len(calls),
@@ -469,7 +469,7 @@ def run_effort_batch(data, version, config_path, selected, efforts):
                 before = len(recorder.calls)
                 kwargs = reply_kwargs(dialogue_mod, case, hints)
                 dialogue = build_dialogue(dialogue_mod, personality_mod, client)
-                outcome = run_one(dialogue, personality_mod, case, data["day"], kwargs)
+                outcome = run_one(dialogue, case, data["day"], kwargs)
                 calls = recorder.calls[before:]
                 row = {"id": case["id"], "defect": case["defect"], "version": "new", "effort": effort,
                        "detail": bool(kwargs.get("detail")), "requests": len(calls),

@@ -13,14 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SequentialAcceptanceTest(unittest.TestCase):
-    def run_series(self, fail_turn=False, playful=False, echo_first=False):
+    def run_series(self, fail_turn=False, echo_first=False):
         temporary = RecyclableTemporaryDirectory(prefix="helper-acceptance-series-")
         self.addCleanup(temporary.cleanup)
         output = Path(temporary.name) / "series"
         if not fail_turn:
             command = ["-m", "tools.acceptance.series", "--out", str(output)]
-            if playful:
-                command.append("--playful")
             if echo_first:
                 command.append("--echo-first")
         else:
@@ -46,22 +44,18 @@ class SequentialAcceptanceTest(unittest.TestCase):
             self.assertTrue(any(first in message["content"] for message in row["http_request"]["messages"]))
         self.assertTrue(all(row["fixture"] and row["usage_source"] == "fixture" for row in writes))
 
-    def test_both_personalities_repeat_the_wire_packet_and_untrimmed_answer(self):
-        for playful in (False, True):
-            with self.subTest(playful=playful):
-                rounds, events = self.run_series(playful=playful)
-                writes = [row for row in events if row.get("write_attempt")]
-                self.assertEqual([row["ok"] for row in rounds], [True, True, True])
-                self.assertEqual([row["exact_append"] for row in rounds], [False, True, True])
-                self.assertEqual(len({row["system_sha256"] for row in rounds}), 1)
-                for row in writes:
-                    headers = row["http_session_headers"]
-                    self.assertEqual(headers, {"x-magpie-session": rounds[0]["session_scope"]})
-                    self.assertEqual(row["http_response"]["fixture_session"], rounds[0]["session_scope"])
-                    self.assertTrue(row["http_response"]["choices"][0]["message"]["content"].startswith(" "))
-                if playful:
-                    self.assertTrue(any(row.get("case_id") == "P0" and row.get("kind") == "received"
-                                        and "俏皮损友" in row["body"] for row in events))
+    def test_followups_repeat_the_wire_packet_and_untrimmed_answer(self):
+        rounds, events = self.run_series()
+        writes = [row for row in events if row.get("write_attempt")]
+        self.assertEqual([row["case_id"] for row in events if row["kind"] == "ingress"], ["T1", "T2", "T3"])
+        self.assertEqual([row["ok"] for row in rounds], [True, True, True])
+        self.assertEqual([row["exact_append"] for row in rounds], [False, True, True])
+        self.assertEqual(len({row["system_sha256"] for row in rounds}), 1)
+        for row in writes:
+            headers = row["http_session_headers"]
+            self.assertEqual(headers, {"x-magpie-session": rounds[0]["session_scope"]})
+            self.assertEqual(row["http_response"]["fixture_session"], rounds[0]["session_scope"])
+            self.assertTrue(row["http_response"]["choices"][0]["message"]["content"].startswith(" "))
 
     def test_failed_write_stops_followup_even_if_other_events_exist(self):
         rounds, events = self.run_series(fail_turn=True)

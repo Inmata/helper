@@ -18,16 +18,21 @@ from wxbot_framework.conversation.mention_tools import ToolOutcome, ToolResult
 from wxbot_framework.integrations.jev import JevError
 from wxbot_framework.messaging.mentions import (at_source, learned_aliases, parse_at_members, parse_quote,
                                                 reset_learned_aliases, strip_at_labels, typed_at)
-from wxbot_framework.conversation.dialogue import SYSTEM as CHAT_SYSTEM
-from wxbot_framework.conversation.personality import (FIXED_NAME, FIXED_PROMPT, PLAYFUL_NAME, PLAYFUL_PROMPT,
-                                                      CHAT_STYLE_PROMPT, REPLY_TAIL, VOICE_FEATURE, PersonalityExpired, PersonalityState,
-                                                      prepare_switch, game_reply)
+from wxbot_framework.conversation.dialogue import CHAT_STYLE_PROMPT, SYSTEM as CHAT_SYSTEM
+from wxbot_framework.conversation.personality import (SELF_NAME, SELF_PROMPT, REPLY_TAIL,
+                                                      VOICE_FEATURE, PersonalityExpired, game_reply)
+from wxbot_framework.app.maintenance import MaintenanceService
+from wxbot_framework.authorization import LOCAL_EDITOR
 from wxbot_framework.app.runtime import BotApplication
 from wxbot_framework.commands import COMMANDS, help_text
 from wxbot_framework.sdk import Message
 from wxbot_framework.messaging.message import VoiceSubmission
 
 ROOM, CAT, ROBOT, OTHER = daily.ROOM, daily.CAT, daily.ROBOT, daily.OTHER
+
+
+def reply_history(provider):
+    return json.loads(provider.call_args.args[1].split("【历史聊天记录】\n", 1)[1].splitlines()[0])
 
 
 class FixedPersonalityTests(unittest.TestCase):
@@ -54,72 +59,70 @@ class FixedPersonalityTests(unittest.TestCase):
         self.addCleanup(plugin.on_unload, self.ctx)
         return plugin
 
-    def test_personality_commands_view_and_switch_with_admin_permission(self):
+    def test_identity_is_the_same_for_all_speakers(self):
         plugin = PersonalityPlugin()
         plugin.on_load(self.ctx)
         initial = self.store.personality(ROOM)
-        for command in ("/人格", "/切换人格"):
-            plugin.on_message(prepare_switch(self.message(command, sender=OTHER), self.store), self.ctx)
-            self.assertIn("当前人格：熟人损友", self.backend.sent[-1][1])
-            self.assertIn("俏皮", self.backend.sent[-1][1])
-            self.assertEqual(self.store.personality(ROOM), initial)
-        plugin.on_message(prepare_switch(self.message("/人格 俏皮", sender=OTHER), self.store), self.ctx)
-        self.assertIn("只有管理员", self.backend.sent[-1][1])
+        plugin.on_message(self.message("/人格", sender=OTHER), self.ctx)
+        plugin.on_message(self.message("@机器人\u2005/人格 俏皮"), self.ctx)
+        self.assertEqual(self.backend.sent, [(ROOM, "A 姐"), (ROOM, "A 姐")])
         self.assertEqual(self.store.personality(ROOM), initial)
-        for command, name in (("/人格 俏皮", PLAYFUL_NAME), ("/人格 损友", FIXED_NAME),
-                              ("/切换人格 俏皮损友", PLAYFUL_NAME), ("/人格 熟人损友", FIXED_NAME)):
-            plugin.on_message(prepare_switch(self.message("@机器人\u2005" + command), self.store), self.ctx)
-            self.assertIn("已切换为" + name, self.backend.sent[-1][1])
-            self.assertEqual(self.store.personality(ROOM).name, name)
-        before = self.store.personality(ROOM)
-        plugin.on_message(prepare_switch(self.message("/人格 嘴臭"), self.store), self.ctx)
-        self.assertIn("可选人格", self.backend.sent[-1][1])
-        self.assertEqual(self.store.personality(ROOM), before)
         self.assertIn("/人格", COMMANDS)
         self.assertIn("/人格：", help_text(False))
         self.assertNotIn("/人格 <", help_text(False))
-        self.assertIn("/人格 <损友|俏皮>", help_text(True))
+        self.assertNotIn("/人格 <", help_text(True))
 
     def test_personality_command_scope_does_not_change_state(self):
+        plugin = PersonalityPlugin()
+        plugin.on_load(self.ctx)
         before = self.store.personality(ROOM)
         for message in (self.message("/人格 俏皮", is_self=True),
                         self.message("/人格 俏皮", data={"bot_generated": True}),
                         self.message("/人格 俏皮", data={"dispatch_to_plugins": False}),
                         self.message("/人格 俏皮", room="999@chatroom"),
                         self.message("/人格化 俏皮"), Message("/人格 俏皮", CAT, sender_id=CAT)):
-            self.assertIs(prepare_switch(message, self.store), message)
+            plugin.on_message(message, self.ctx)
+        self.assertEqual(self.backend.sent, [])
         self.assertEqual(self.store.personality(ROOM), before)
 
     def test_personality_persists_per_room_and_account_and_keeps_supplements(self):
         self.store.save_persona(ROOM, {"text": "爱好：游戏"})
-        self.store.set_personality(ROOM, "俏皮")
+        author = self.knowledge.link(ROOM, CAT, "测试成员", CAT, create_if_missing=True)
+        manage = MaintenanceService(self.knowledge)
+        manage.execute(f"创造者 设置 #{author['id']} 自嘲背景", LOCAL_EDITOR, explicit_room=ROOM)
         saved = self.store.personality(ROOM)
+        self.assertEqual(saved.creator.name, "测试成员")
+        self.assertEqual(saved.creator.joke, "自嘲背景")
         reopened = self.new_store()
         self.assertEqual(reopened.personality(ROOM), saved)
-        self.assertEqual(reopened.personality(daily.OTHER_ROOM).name, FIXED_NAME)
-        self.assertEqual(self.new_store(account="wxid_second").personality(ROOM).name, FIXED_NAME)
+        self.assertIsNone(reopened.personality(daily.OTHER_ROOM).creator)
+        self.assertIsNone(self.new_store(account="wxid_second").personality(ROOM).creator)
         self.store.save_persona(ROOM, {"text": "爱好：火锅"})
-        self.assertEqual(self.store.personality(ROOM).name, PLAYFUL_NAME)
         self.store.rollback_persona(ROOM)
         self.assertEqual(self.store.personality(ROOM).supplement, "爱好：游戏")
         self.store.activate_persona(ROOM, 0)
-        self.assertEqual(self.store.personality(ROOM).name, PLAYFUL_NAME)
+        self.store.reset_context(ROOM)
+        self.assertEqual(self.store.personality(ROOM).creator, saved.creator)
         self.assertEqual(len(self.store.persona_versions(ROOM)), 2)
-        with self.assertRaisesRegex(MemberError, "不在配置中"):
-            self.store.set_personality("999@chatroom", "俏皮")
-        with self.assertRaises(MemberError):
-            self.store.set_personality(ROOM, "嘴臭")
+        self.knowledge.change_identity(ROOM, author["id"], CAT, name="新主名")
+        renamed = self.store.personality(ROOM)
+        self.assertEqual(renamed.creator.name, "新主名")
+        self.knowledge.link(ROOM, "wxid_replacement", "新主名", CAT, replace=True)
+        self.assertIsNone(self.store.personality(ROOM).creator)
+        with self.assertRaises(PersonalityExpired), self.store.personality_delivery_guard(renamed):
+            pass
 
-    def test_legacy_personality_falls_back_to_original_style(self):
+    def test_legacy_selection_no_longer_defines_identity(self):
         with self.store.transaction() as db:
             db.execute("INSERT INTO room_personalities(account,room,name,generation,revision) VALUES(?,?,?,0,1)",
-                       (ROBOT, ROOM, "嘴臭"))
-        self.assertEqual(self.store.personality(ROOM).name, FIXED_NAME)
+                       (ROBOT, ROOM, "俏皮损友"))
+        self.assertEqual(self.store.personality(ROOM).name, SELF_NAME)
 
     def test_personality_round_trip_cancels_reply_and_old_derivation(self):
         before = self.store.personality(ROOM)
-        self.store.set_personality(ROOM, "俏皮")
-        self.store.set_personality(ROOM, "损友")
+        author = self.knowledge.link(ROOM, CAT, "测试成员", CAT, create_if_missing=True)
+        self.store.set_creator(ROOM, author)
+        self.store.set_creator(ROOM, None)
         self.assertFalse(self.store.personality_is_current(before))
         with self.assertRaises(PersonalityExpired), self.store.personality_delivery_guard(before):
             pass
@@ -127,48 +130,55 @@ class FixedPersonalityTests(unittest.TestCase):
             self.store.save_persona(ROOM, {"text": "过时补充"}, expected_revision=before.revision)
         self.assertEqual(self.store.persona_versions(ROOM), [])
 
-    def test_playful_personality_reaches_text_and_voice_generation(self):
-        plugin, provider = self.setup_fixed_voice("【文字】再夸两句，我爱听。")
-        self.store.set_personality(ROOM, "俏皮")
+    def test_shared_identity_reaches_text_and_voice_generation(self):
+        plugin, provider = self.setup_fixed_voice("【文字】今天脑子转得快。")
+        author = self.knowledge.link(ROOM, CAT, "测试成员", CAT, create_if_missing=True)
+        self.store.set_creator(ROOM, author)
         observed_reply(self.store, ROOM, "你还好意思说，真笨。")
         plugin.on_message(self.chat("你真聪明，打字回我", sequence=100), self.ctx)
-        self.assertTrue(provider.call_args.args[0].startswith(PLAYFUL_PROMPT))
-        self.assertNotIn(CHAT_STYLE_PROMPT, provider.call_args.args[0])
+        self.assertTrue(provider.call_args.args[0].startswith(SELF_PROMPT))
+        self.assertIn("当前发言人是 测试成员 本人", provider.call_args.args[1])
+        self.assertIn(CHAT_STYLE_PROMPT, provider.call_args.args[0])
         self.assertTrue(provider.call_args.args[1].endswith(REPLY_TAIL))
         self.assertIn("你还好意思说，真笨。", provider.call_args.args[1])
         self.assertNotIn("history", provider.call_args.kwargs)
-        self.assertIn("再夸两句", "".join(row[1] for row in self.backend.sent))
+        self.assertIn("今天脑子转得快", "".join(row[1] for row in self.backend.sent))
+        plugin.on_message(self.chat("谁给你起的名字？", sender=OTHER, sequence=101), self.ctx)
+        self.assertIn("碳基生物爹", provider.call_args.args[0])
+        self.assertIn("当前发言人是另一位群友", provider.call_args.args[1])
         plugin.on_message(self.message("/语音回复 测试成员"), self.ctx)
-        provider.return_value = "再夸两句，我爱听。"
-        plugin.on_message(self.chat("你今天心情不错呀", sequence=101), self.ctx)
-        self.assertTrue(provider.call_args.args[0].startswith(PLAYFUL_PROMPT))
+        provider.return_value = "今天脑子转得快。"
+        plugin.on_message(self.chat("你今天心情不错呀", sequence=102), self.ctx)
+        self.assertTrue(provider.call_args.args[0].startswith(SELF_PROMPT))
+        self.assertIn("当前发言人是 测试成员 本人", provider.call_args.args[1])
         self.assertTrue(provider.call_args.args[1].endswith(REPLY_TAIL))
-        plugin.voice_reply._local.synthesize.assert_called_once_with("星瞳", "再夸两句，我爱听。")
+        plugin.voice_reply._local.synthesize.assert_called_once_with("星瞳", "今天脑子转得快。")
 
-    def test_personality_switch_during_generation_discards_old_reply(self):
+    def test_creator_change_during_generation_discards_old_reply(self):
+        author = self.knowledge.link(ROOM, CAT, "测试成员", CAT, create_if_missing=True)
+        self.store.set_creator(ROOM, author)
+
         def change(*args, **kwargs):
-            prepare_switch(self.message("/人格 俏皮"), self.store)
+            self.store.set_creator(ROOM, None)
             return "这条已经过时"
         plugin = self.setup_chat(change)
         plugin.on_message(self.chat(), self.ctx)
         self.assertEqual(self.backend.sent, [])
 
-    def test_runtime_switches_personality_before_plugin_dispatch(self):
-        app = object.__new__(BotApplication)
-        app.config, app.members, app.plugins = {"chat_allowlist": []}, self.store, Mock()
-        app.plugins.capture.side_effect = lambda message: message
+    def test_unbound_person_cannot_replace_the_creator(self):
+        author = self.knowledge.link(ROOM, CAT, "测试成员", CAT, create_if_missing=True)
+        self.store.set_creator(ROOM, author)
         before = self.store.personality(ROOM)
-        app._emit(self.message("/人格 俏皮"))
-        state = app.plugins.dispatch.call_args.args[0].data["personality_switch"]
-        self.assertEqual(state.name, PLAYFUL_NAME)
-        self.assertFalse(self.store.personality_is_current(before))
+        with self.assertRaises(MemberError):
+            self.store.set_creator(ROOM, self.knowledge.entity(ROOM, "未绑定人物"))
+        self.assertEqual(self.store.personality(ROOM), before)
 
     def test_fixed_style_wraps_function_constraints_without_truncation(self):
         provider = Mock(return_value={"reply": "回答"})
         self.ctx._llm = Mock(complete_json=provider)
         self.ctx.llm_for(self.message("问题")).complete_json("必须遵守JSON字段", "输入")
         system = provider.call_args.args[0]
-        self.assertIn("熟人损友", system)
+        self.assertNotIn(SELF_PROMPT, system)
         self.assertIn("必须遵守JSON字段", system)
         self.assertNotIn("每次回复控制在 20", system)
 
@@ -192,22 +202,18 @@ class FixedPersonalityTests(unittest.TestCase):
     def test_length_guidance_is_defined_once_and_deferred_by_personality(self):
         for old in ("120—220", "50—120"):
             self.assertNotIn(old, CHAT_SYSTEM)
-            self.assertNotIn(old, FIXED_PROMPT)
+            self.assertNotIn(old, SELF_PROMPT)
         self.assertIn("用户明确要求详细", CHAT_SYSTEM)
         self.assertIn("分多段", CHAT_SYSTEM)
-        self.assertIn("篇幅按功能要求决定", FIXED_PROMPT)
+        self.assertIn("篇幅按功能要求决定", SELF_PROMPT)
 
-    def test_sensitive_event_and_repeated_joke_rules_are_defined_once(self):
-        for phrase in ("日常拌嘴默认按玩笑接", "确认真实后后续回复也不再拿它玩梗",
-                       "自己近期回复里用过的梗和开头词不再重复", "对方明确表示不舒服或要求停止时收住",
-                       "政治与时事争议不下确定结论", "不用加粗等Markdown标记"):
-            with self.subTest(phrase=phrase):
-                self.assertEqual(FIXED_PROMPT.count(phrase), 1)
-                self.assertNotIn(phrase, CHAT_SYSTEM)
-        # 原有“不拿真实创伤攻击”被扩展而不是另起一条。
-        self.assertEqual(FIXED_PROMPT.count("现实创伤"), 1)
-        self.assertEqual(FIXED_PROMPT.count("机械复读梗"), 1)
-        self.assertEqual(FIXED_PROMPT.count("Markdown"), 1)
+    def test_room_without_creator_has_no_family_history_or_scripted_lines(self):
+        plugin = self.setup_chat()
+        plugin.on_message(self.chat(), self.ctx)
+        system = self.ctx._llm.complete_text.call_args.args[0]
+        self.assertIn(SELF_PROMPT, system)
+        for phrase in ("碳基生物爹", "损友", "表达参考", "再夸两句"):
+            self.assertNotIn(phrase, system)
 
     def test_voice_banter_uses_relaxed_prompt_and_keeps_original_words(self):
         provider = Mock()
@@ -229,7 +235,7 @@ class FixedPersonalityTests(unittest.TestCase):
                     pass
                 self.assertEqual(provider.call_count, 1)
                 system = provider.call_args.args[0]
-                self.assertIn("日常拌嘴默认按玩笑接", system)
+                self.assertIn("朗读给定台词按转述处理", system)
                 self.assertIn("轻度互损、粗口、谐音梗和略低俗的玩笑可以照念", system)
                 self.assertIn("历史里拒读过别的句子也不延续成一律禁念的规则", system)
                 self.assertIn("对方明确表示不舒服或要求停止时收住", system)
@@ -758,7 +764,7 @@ class FixedPersonalityTests(unittest.TestCase):
         stored = self.store.recent_rows(ROOM, include_bot=True)
         self.assertIn("B 是这样来的。", [row["text"] for row in stored])
         plugin.on_message(self.chat("那你为什么觉得 B 是这样？", sequence=11), self.ctx)
-        history = provider.call_args.kwargs["history"]
+        history = reply_history(provider)
         self.assertEqual([row["role"] for row in history], ["user", "assistant"])
         self.assertIn("A 是什么", history[0]["content"])
         self.assertEqual(history[1]["content"], "[机器人发言] B 是这样来的。")
@@ -773,7 +779,7 @@ class FixedPersonalityTests(unittest.TestCase):
                 session_id=self.backend.session_id,sequence=seq,data={"native_message_id":str(45500+seq),
                                                                    "bot_generated":seq==91}))
         plugin.on_message(self.chat("那为什么 B 还有例外？",sequence=11),self.ctx)
-        history=provider.call_args.kwargs["history"]
+        history = reply_history(provider)
         self.assertEqual([r["content"] for r in history[-2:]],["[本账号发言·来源未确认] B 是这样来的。",
             "[本账号发言·来源未确认] 我手机补充：还有个例外。"])
         self.assertTrue(all(r["role"]=="user" for r in history[-2:]))
@@ -954,7 +960,7 @@ class FixedPersonalityTests(unittest.TestCase):
         sent = provider.call_args.args[1]
         self.assertIn("详细展开", sent)
         self.assertIn("继续展开", sent)
-        history = provider.call_args.kwargs["history"]
+        history = reply_history(provider)
         self.assertEqual([row["role"] for row in history], ["user", "assistant"])
         self.assertIn("前面聊了甲", history[0]["content"])
         self.assertEqual(history[1]["content"], "[机器人发言] 机器人说过乙")
@@ -976,7 +982,7 @@ class FixedPersonalityTests(unittest.TestCase):
         self.assertTrue(self.store.history("测试成员", ROOM))
 
     def test_game_reply_preserves_next_word_and_rule(self):
-        reply = game_reply(FIXED_NAME, True, "", "一心一意", "意气风发", "发扬光大")
+        reply = game_reply(True, "", "一心一意", "意气风发", "发扬光大")
         self.assertIn("发扬光大", reply)
         self.assertIn("以“大”", reply)
 

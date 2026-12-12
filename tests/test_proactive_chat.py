@@ -7,7 +7,7 @@ import unittest
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import test_chat_summary as daily
 from plugins.proactive_chat import Plugin, read_options
@@ -15,8 +15,10 @@ from wxbot_framework.conversation.planner import (REPLY, SKIP, WAIT, Action, Jev
                                                   SpeakContext, anonymize_text, build_speak_context,
                                                   describe_gap, generate_proactive, jev_state, mentions_bot)
 from wxbot_framework.conversation.members import SnapshotExpired
-from wxbot_framework.conversation.personality import (PLAYFUL_NAME, PLAYFUL_PROMPT, PersonalityLLM, PersonalityState)
+from wxbot_framework.conversation.personality import Creator, SELF_PROMPT, PersonalityState
+from wxbot_framework.conversation.planner import PARTICIPATION
 from wxbot_framework.integrations.jev import JevClient, JevError, JevFormatError
+from wxbot_framework.plugin_engine.context import PluginContext
 from wxbot_framework.sdk import Message
 
 ROOM = "12345678@chatroom"
@@ -296,19 +298,46 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.ctx.reply.call_args.args[1], "在这呢")
         self.assertEqual(self.plugin.budget.count(ROOM), 1)
 
-    def test_selected_personality_reaches_decision_and_generation(self):
-        state = PersonalityState(ROOM, name=PLAYFUL_NAME, supplement="爱好：火锅")
+    def test_group_wide_reply_has_no_speaker(self):
+        state = PersonalityState(ROOM, supplement="爱好：火锅")
         self.plugin.members.personality.return_value = state
-        self.ctx.llm_for.return_value = PersonalityLLM(self.model, state, current=lambda: True)
         self.plugin.planner = MagicMock()
         self.plugin.planner.decide.return_value = Action(REPLY)
         self.assertTrue(self.consider())
         context = self.plugin.planner.decide.call_args.args[0]
-        self.assertIn(PLAYFUL_NAME, context.persona)
+        self.assertIn(PARTICIPATION, context.persona)
         self.assertIn(state.supplement, context.persona)
-        self.assertTrue(self.model.complete_json.call_args.args[0].startswith(PLAYFUL_PROMPT))
-        self.assertEqual(self.ctx.llm_for.call_args.kwargs["personality"], state)
-        self.assertTrue(self.ctx.llm_for.call_args.kwargs["for_reply"])
+        self.ctx.llm_for.assert_called_once_with(ANY, personality=state, for_reply=True, speaker=None)
+        self.assertNotIn("【本轮想接的原话】", self.model.complete_json.call_args.args[1])
+
+    def test_creator_target_is_marked_as_creator_even_when_another_member_triggers_reply(self):
+        self.assert_target_identity("wxid_creator", "wxid_other", "当前发言人是 测试作者 本人")
+
+    def test_other_target_is_marked_as_other_even_when_creator_triggers_reply(self):
+        self.assert_target_identity("wxid_other", "wxid_creator", "当前发言人是另一位群友")
+
+    def assert_target_identity(self, target_sender, latest_sender, identity):
+        state = PersonalityState(ROOM, creator=Creator(2, "测试作者", "wxid_creator", "测试用玩笑"))
+        members = self.plugin.members
+        members.personality.return_value = state
+        context = PluginContext("proactive_chat", {}, MagicMock(), (), member_store=members)
+        context._llm = self.model
+        self.ctx.llm_for.side_effect = context.llm_for
+        now = datetime.now(timezone.utc).isoformat()
+        members.recent_rows.return_value = [
+            {"id": 9, "sender_id": target_sender, "text": "机器人去哪了", "received_at": now},
+            {"id": 10, "sender_id": latest_sender, "text": "刚进群", "received_at": now},
+        ]
+        message = make_message("刚进群", sender=latest_sender)
+        with patch("plugins.proactive_chat.pick_speech_examples", return_value=[]):
+            self.assertTrue(self.plugin.consider(ROOM, message, self.ctx))
+        self.ctx.llm_for.assert_called_once_with(message, personality=state, for_reply=True, speaker=target_sender)
+        system, user = self.model.complete_json.call_args.args
+        self.assertIn(SELF_PROMPT, system)
+        self.assertIn(identity, system + "\n" + user)
+        target_line = user.split("【本轮想接的原话】", 1)[1].splitlines()[0]
+        self.assertEqual(json.loads(target_line)["text"], "机器人去哪了")
+        self.ctx.reply.assert_called_once()
 
     def test_banter_waits_for_another_message_and_passes_the_original_line(self):
         self.plugin.planner = JevSpeakPlanner(fake_jev(reply_banter=0.12, silent_conversation=0.88))

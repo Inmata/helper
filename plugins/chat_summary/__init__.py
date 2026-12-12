@@ -78,7 +78,7 @@ class Plugin:
                                       "要求条数": count if scope == "recent" else None, "可总结条数": 0},
                                personality=personality, delivery_guard=guard)
                 return
-            summarizer = ChatSummarizer(ctx.llm_for(message, personality=personality, for_reply=True),
+            summarizer = ChatSummarizer(ctx.llm_for(message, personality=personality),
                                        chunk_chars=self.chunk_chars,
                                        display_timezone=ctx.display_timezone)
             summary = summarizer.summarize(snapshot, rows,

@@ -151,7 +151,7 @@ class Plugin:
                                    facts={"姓名": material["name"], "记忆数": 0}, required=(material["name"],),
                                    personality=personality, delivery_guard=guard)
                     return
-                blocks = write_profile(ctx.llm_for(message, personality=personality, for_reply=True), material)
+                blocks = write_profile(ctx.llm_for(message, personality=personality), material)
             for part in profile_messages(blocks):
                 if not ctx.reply(message, part, delivery_guard=guard):
                     raise RuntimeError("档案文本发送未成功")

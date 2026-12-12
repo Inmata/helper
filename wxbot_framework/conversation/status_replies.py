@@ -109,9 +109,8 @@ class StatusReplies:
                         prompt = ("用当前人格问清同名称呼在这张图里指什么。不要索要照片；按原话措辞。"
                                   if state.get("确认类型") == "画面主体" else
                                   "用当前人格问一句，把实际状态中需要对方确认的素材问清。保留对象和来源。")
-                    options = {"brief_persona": True} if receipt_deadline is not None or clarification else {}
                     text = " ".join(strip_links(model.complete_text(prompt, json.dumps(payload, ensure_ascii=False),
-                                                                    max_tokens=128, **options)).split())
+                                                                    max_tokens=128, brief_persona=True)).split())
                     if 0 < len(text) <= 120:
                         if choices:
                             if (text.endswith(("？", "?")) and all(option in text for option in choices)

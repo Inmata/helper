@@ -431,23 +431,30 @@ class MemberStore:
         return self.transcript.history(name, room, limit=limit, since=since)
 
     def personality(self, room):
-        """当前群人格：所选语气加生效的人格补充版本（0 表示无补充）。"""
-        from .personality import FIXED_NAME, PROMPTS, PersonalityState, room_voice
+        """群习惯与创造关系取自同一份群快照。"""
+        from .personality import PersonalityState, room_voice
         with self.database.lock:
             db = self.connection()
             voice = room_voice(self.room_state, room)
-            row = db.execute("SELECT generation, revision, name FROM room_personalities WHERE account=? AND room=?",
-                             (self.account, room)).fetchone()
-            version, revision = (row[0], row[1]) if row else (0, 0)
-            name = row[2] if row and row[2] in PROMPTS else FIXED_NAME
-            if not version:
-                return PersonalityState(room, name=name, revision=revision, voice=voice)
-            stored = db.execute("SELECT supplement FROM persona_versions WHERE account=? AND room=? AND version=?",
-                                (self.account, room, version)).fetchone()
-        text = _persona_text(stored[0]) if stored else ""
-        if not text:
-            return PersonalityState(room, name=name, revision=revision, voice=voice)
-        return PersonalityState(room, name=name, generation=version, supplement=text, revision=revision, voice=voice)
+            row = db.execute("""SELECT generation, revision, supplement FROM room_personalities AS active
+                LEFT JOIN persona_versions AS saved ON saved.account=active.account
+                AND saved.room=active.room AND saved.version=active.generation
+                WHERE active.account=? AND active.room=?""",
+                (self.account, room)).fetchone()
+            text = _persona_text(row[2]) if row and row[2] else ""
+            text = text.removeprefix("年龄二十多岁，职业不明。").removesuffix("以上可偶尔自然带出，不必每句都用，不冒充任何群友。").strip()
+            return PersonalityState(room, generation=row[0] if text else 0, supplement=text,
+                                    revision=row[1] if row else 0, voice=voice, creator=self._creator(room))
+
+    def _creator(self, room):
+        from .personality import Creator
+        setting = self.room_state.get(room, "creator")
+        if not setting:
+            return None
+        row = self.connection().execute("""SELECT id, name, wxid FROM knowledge_entities
+            WHERE account=? AND room=? AND id=? AND wxid=? AND wxid<>'' AND status='active' AND entity_key LIKE 'person:%'""",
+            (self.account, room, setting.get("entity_id"), setting.get("wxid"))).fetchone()
+        return Creator(row["id"], row["name"], row["wxid"], setting.get("joke", "")) if row else None
 
     def persona_revision(self, room):
         """本群人格切换计数；归纳开始时取一次，存版时比对，期间有切换就作废结果。"""
@@ -512,12 +519,12 @@ class MemberStore:
             return self.activate_persona(room, row[0] or 0)
 
     def _activate_persona(self, db, room, version):
-        from .personality import FIXED_NAME
+        from .personality import SELF_NAME
         # revision 与生效指针同一条语句写入：每次切换（含切回同一版）都加一。
         db.execute("INSERT INTO room_personalities(account,room,name,generation,revision) VALUES(?,?,?,?,1) "
-                   "ON CONFLICT(account,room) DO UPDATE SET generation=excluded.generation, "
+                   "ON CONFLICT(account,room) DO UPDATE SET name=excluded.name, generation=excluded.generation, "
                    "revision=room_personalities.revision + 1",
-                   (self.account, room, FIXED_NAME, version))
+                   (self.account, room, SELF_NAME, version))
 
     def record_persona_run(self, room, status):
         """记录最近一次归纳尝试（成功、内容未变或失败都记），供调度间隔判断。"""
@@ -532,18 +539,15 @@ class MemberStore:
                                             (self.account, room)).fetchone()
         return (parse_utc(row[0]), row[1]) if row else None
 
-    def set_personality(self, room, name):
-        from .personality import PERSONALITY_ALIASES, PROMPTS
-        if room not in self.groups:
-            raise MemberError("该群不在配置中")
-        name = PERSONALITY_ALIASES.get(name, name)
-        if name not in PROMPTS:
-            raise MemberError("可选人格：损友（熟人损友）、俏皮（俏皮损友）。用法：/人格 名称")
+    def set_creator(self, room, entity, joke=""):
         with self.transaction() as db:
-            db.execute("INSERT INTO room_personalities(account,room,name,generation,revision) VALUES(?,?,?,0,1) "
-                       "ON CONFLICT(account,room) DO UPDATE SET name=excluded.name, "
-                       "revision=room_personalities.revision + 1", (self.account, room, name))
-            return self.personality(room)
+            if entity is None:
+                self.room_state.clear(room, "creator")
+            else:
+                self.room_state.put(room, "creator", {"entity_id": entity["id"], "wxid": entity["wxid"], "joke": joke})
+                if not self._creator(room):
+                    raise MemberError("请选择本群已绑定微信的有效人物")
+            self._activate_persona(db, room, self.personality(room).generation)
 
     def personality_is_current(self, state):
         return self.personality(state.room) == state
@@ -553,7 +557,7 @@ class MemberStore:
         from .personality import PersonalityExpired
         with self.database.lock:
             if not self.personality_is_current(state):
-                raise PersonalityExpired("人格已切换")
+                raise PersonalityExpired("群内关系、音色或表达习惯已变化")
             yield
 
     def _member(self, row):

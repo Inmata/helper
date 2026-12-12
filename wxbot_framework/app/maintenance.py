@@ -99,6 +99,15 @@ class MaintenanceService:
                 return f"已同步微信内存群成员缓存：成员 {synced['members']} 人，有效微信昵称 {synced['names']} 个。"
             if words == ["状态"]:
                 return self._status_text(room)
+            if words[:1] == ["创造者"] and editor is LOCAL_EDITOR:
+                if words == ["创造者", "解除"]:
+                    self.members.set_creator(room, None)
+                    return "本群已解除创造关系。"
+                if len(words) >= 3 and words[1] == "设置":
+                    entity = self.knowledge.admin_entity(room, words[2])
+                    self.members.set_creator(room, entity, " ".join(words[3:]))
+                    return f"本群创造者已设为 #{entity['id']} {entity['name']}。"
+                raise MemberError("用法：创造者 设置 #人物编号 [自嘲背景] 或 创造者 解除")
             if words[:1] == ["确认"] and len(words) == 2:
                 name = self.knowledge.confirm_clear(room, words[1], editor)
                 return f"已清空{name}的现行资料；将从此后的新聊天继续学习，原文和旧资料历史保留。"

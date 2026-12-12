@@ -131,9 +131,9 @@ class DialogueContextProperties(unittest.TestCase):
                 self.assertIn(f"【当前时间】{expected}", client.user)
 
     def test_reply_history_is_background_only_while_internal_tasks_keep_protocol(self):
-        from wxbot_framework.conversation.personality import PLAYFUL_NAME, PersonalityLLM, PersonalityState
+        from wxbot_framework.conversation.personality import PersonalityLLM, PersonalityState
 
-        state = PersonalityState("room", name=PLAYFUL_NAME, supplement="口头禅：兄弟")
+        state = PersonalityState("room", supplement="口头禅：兄弟")
         for method, history, active in (
             ("complete_text", [{"role": "assistant", "content": "旧答复说在北馆"}], "本轮确定是南馆"),
             ("complete_json", [{"role": "assistant", "content": "旧答复说是长文"}], "本轮只要一句话"),

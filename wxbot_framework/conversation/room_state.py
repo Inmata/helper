@@ -70,7 +70,8 @@ class RoomStateStore:
             raise RoomStateError("状态内容过大")
         self._prepare(room, feature)
         now = self.members.now().astimezone(timezone.utc).isoformat()
-        with self.members.database.lock, self._connection() as db:
+        with self.members.transaction() as db:
+            self._connection()
             db.execute("""INSERT INTO room_states(account,room,feature,payload,updated_at)
                 VALUES(?,?,?,?,?)
                 ON CONFLICT(account,room,feature) DO UPDATE SET
@@ -95,6 +96,7 @@ class RoomStateStore:
 
     def clear(self, room, feature):
         self._prepare(room, feature)
-        with self.members.database.lock, self._connection() as db:
+        with self.members.transaction() as db:
+            self._connection()
             db.execute("DELETE FROM room_states WHERE account=? AND room=? AND feature=?",
                        (self.members.account, room, feature))

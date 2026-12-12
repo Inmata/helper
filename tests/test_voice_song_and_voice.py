@@ -20,14 +20,13 @@ class VoiceSongTests(unittest.TestCase):
         scene.write_songs([])
         sentences = ("歌架是空的，今天还没录进来。", "歌单空空如也，手头还真没一首能唱的。")
         prompts = []
-        for name, sentence in zip(("熟人损友", "俏皮"), sentences):
-            scene.members.set_personality(existing_song.ROOM, name)
+        for sentence in sentences:
             scene.writer.return_value = sentence
             scene.post("/点歌")
             prompts.append(scene.writer.call_args.args[0])
             self.assertEqual(scene.reply_facts(), {"曲库条目数": 0})
         self.assertEqual(scene.backend.texts, list(sentences))
-        self.assertNotEqual(*prompts)
+        self.assertEqual(*prompts)
         self.assertEqual(scene.backend.voices, [])
 
     def test_copyable_accompaniment_command_is_the_same_under_two_models(self):

@@ -14,7 +14,7 @@ if __name__ == "__main__":
 from support.recyclable_tempdir import RecyclableTemporaryDirectory
 from wxbot_framework.conversation.dialogue import Dialogue, SYSTEM
 from wxbot_framework.conversation.members import MemberStore
-from wxbot_framework.conversation.personality import FIXED_NAME, PLAYFUL_NAME, PersonalityLLM, PersonalityState
+from wxbot_framework.conversation.personality import PersonalityLLM, PersonalityState, SELF_PROMPT
 from wxbot_framework.integrations.llm import LLMClient
 from wxbot_framework.lore import GROUP_LORE
 from wxbot_framework.sdk import Message
@@ -27,8 +27,8 @@ def record_text(index):
     return f"模拟记录{index:02d}已核对。"
 
 
-def capture(snapshot, *, quote=None, minute=5, style="本群风格甲", system=None, personality=PLAYFUL_NAME):
-    state = PersonalityState(snapshot.room, name=personality, supplement=style)
+def capture(snapshot, *, quote=None, minute=5, style="本群风格甲", system=None):
+    state = PersonalityState(snapshot.room, supplement=style)
     client = LLMClient({"model": "offline", "api_key": "offline", "base_url": "http://127.0.0.1:1"})
     model = PersonalityLLM(client, state, current=lambda: True, for_reply=True)
     captured = []
@@ -107,7 +107,9 @@ class PromptPrefixTests(unittest.TestCase):
         self.assertTrue(through(first, marker) == through(second, marker), problem)
 
     def test_repeat(self):
-        self.assertEqual(self.capture(), self.capture())
+        messages = self.capture()
+        self.assertIn(SELF_PROMPT, messages[0]["content"])
+        self.assertEqual(messages, self.capture())
 
     def test_reword_fixed_rules(self):
         new_rule = "模拟修订后的固定规则。"
@@ -160,44 +162,39 @@ class PromptPrefixTests(unittest.TestCase):
         b_snapshot = replace(self.store.conversation_snapshot(b_msg), current=a_snapshot.current)
         self.assertNotEqual(a_snapshot.speaker_tag, b_snapshot.speaker_tag)
         self.assertNotEqual(a_snapshot.group_messages, b_snapshot.group_messages)
-        for personality in (FIXED_NAME, PLAYFUL_NAME):
-            with self.subTest(personality=personality):
-                a, b = (capture(s, personality=personality) for s in (a_snapshot, b_snapshot))
-                self.same_through(a, b, record_text(40), "同一批历史因换人而提前发生变化")
-                for prompt, snapshot in ((a, a_snapshot), (b, b_snapshot)):
-                    recent = prompt[-1]["content"].split("【群内近期发言】", 1)[1].split("【", 1)[0]
-                    self.assertTrue(snapshot.group_messages and snapshot.messages)
-                    for row in snapshot.group_messages:
-                        self.assertNotEqual(row["sender_id"], next(
-                            member for member, name in NAMES.items() if name == snapshot.speaker_name))
-                        self.assertIn(row["text"], recent)
-                    for row in snapshot.messages:
-                        self.assertNotIn(row["text"], recent)
+        a, b = (capture(s) for s in (a_snapshot, b_snapshot))
+        self.same_through(a, b, record_text(40), "同一批历史因换人而提前发生变化")
+        for prompt, snapshot in ((a, a_snapshot), (b, b_snapshot)):
+            recent = prompt[-1]["content"].split("【群内近期发言】", 1)[1].split("【", 1)[0]
+            self.assertTrue(snapshot.group_messages and snapshot.messages)
+            for row in snapshot.group_messages:
+                self.assertNotEqual(row["sender_id"], next(
+                    member for member, name in NAMES.items() if name == snapshot.speaker_name))
+                self.assertIn(row["text"], recent)
+            for row in snapshot.messages:
+                self.assertNotIn(row["text"], recent)
 
     def test_rolling_history(self):
         quote = {"context_id": "20", "text": record_text(20)}
-        for personality in (FIXED_NAME, PLAYFUL_NAME):
-            for label, qa, qb, count in (
-                ("无引用", None, None, 33), ("相同引用", quote, quote, 32), ("新增引用", None, quote, 12),
-            ):
-                with self.subTest(personality=personality, label=label):
-                    a = self.capture(quote=qa, personality=personality)
-                    b = self.capture(first=2, quote=qb, personality=personality)
-                    self.assert_history(a, 1, (20,) if qa else ())
-                    self.assert_history(b, 2, (20,) if qb else ())
-                    common = [i for i in range(8, 41) if (i != 20 or not (qa or qb))
-                              and through(a, record_text(i)) == through(b, record_text(i))]
-                    self.assertEqual(len(common), count)
+        for label, qa, qb, count in (
+            ("无引用", None, None, 33), ("相同引用", quote, quote, 32), ("新增引用", None, quote, 12),
+        ):
+            with self.subTest(label=label):
+                a = self.capture(quote=qa)
+                b = self.capture(first=2, quote=qb)
+                self.assert_history(a, 1, (20,) if qa else ())
+                self.assert_history(b, 2, (20,) if qb else ())
+                common = [i for i in range(8, 41) if (i != 20 or not (qa or qb))
+                          and through(a, record_text(i)) == through(b, record_text(i))]
+                self.assertEqual(len(common), count)
 
     def test_voice_records_keep_their_history_roles(self):
-        normal = self.capture(personality=FIXED_NAME)
-        playful = self.capture()
-        rows = json.loads(playful[1]["content"].split("\n\n", 1)[0].split("\n", 1)[1])
+        messages = self.capture()
+        self.assertEqual([msg["role"] for msg in messages], ["system", "user"])
+        rows = json.loads(messages[1]["content"].split("\n\n", 1)[0].split("\n", 1)[1])
         for index in (5, 9):
             record = {"role": "assistant", "content": "[机器人发言] [语音] " + record_text(index)}
-            self.assertIn(record, normal[1:-1])
             self.assertIn(record, rows)
-        self.assertEqual([msg["role"] for msg in playful], ["system", "user"])
 
     def test_window_restarts_when_the_old_start_leaves_the_visible_set(self):
         self.assert_history(self.capture(), 1)

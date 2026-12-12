@@ -18,8 +18,7 @@ from .._shared.stickers import sticker_catalog
 from wxbot_framework.commands import is_control
 from wxbot_framework.conversation.context_tools import pick_speech_examples
 from wxbot_framework.conversation.members import BEIJING, SnapshotExpired
-from wxbot_framework.conversation.personality import PERSONA_SUMMARIES, personality_text
-from wxbot_framework.conversation.planner import (REPLY, WAIT, JevSpeakPlanner, build_speak_context,
+from wxbot_framework.conversation.planner import (PARTICIPATION, REPLY, WAIT, JevSpeakPlanner, build_speak_context,
                                                   generate_proactive)
 from wxbot_framework.conversation.turns import judge_turn
 from wxbot_framework.conversation.utterance import CHAT, QA, InterjectionGate, SpeakResult, interjection_probe, speak
@@ -318,7 +317,7 @@ class Plugin:
             row["received_at"] = parse_utc(row["received_at"])
         persona = self.members.personality(room)
         context = build_speak_context(rows, now=datetime.now(timezone.utc), bot_names=self._bot_names(room),
-                                      persona=PERSONA_SUMMARIES[persona.name] + (persona.supplement and "\n" + persona.supplement),
+                                      persona=PARTICIPATION + (persona.supplement and "\n" + persona.supplement),
                                       streak=self.budget.streak(room), local_time=describe_local(local))
         if newer():
             # 判断前就已有更新的消息：不浪费 Jev 调用，交给下一轮。
@@ -351,22 +350,25 @@ class Plugin:
                 return False
             if (action.type != REPLY and not callback) or self._superseded(room, version):
                 return False
-            model = ctx.llm_for(message, personality=persona, for_reply=True)
+            target = args.get("target")
+            target_row = rows[-len(context.lines) + target] if target is not None else None
+            speaker = target_row["sender_id"] if target_row is not None else None
+            model = ctx.llm_for(message, personality=persona, for_reply=True, speaker=speaker)
             stickers = sticker_catalog() if "group.image.send" in ctx.capabilities else {}
             stickers.pop(self._last_sticker.get(room), None)
-            target = args.get("target", len(context.lines) - 1)
             intent = args.get("intent", "")
-            ctx.logger.info("群聊接话：来源=主动 意图=%s 目标=%s", intent, rows[-len(context.lines) + target]["id"])
+            ctx.logger.info("群聊接话：来源=主动 意图=%s 目标=%s", intent,
+                            target_row["id"] if target_row is not None else "全群")
             from wxbot_framework.conversation.person_context import person_context
             material = person_context(self.members, ctx.knowledge, ctx.jev, room,
-                                      rows[-len(context.lines) + target]["text"], history=rows,
+                                      (target_row if target_row is not None else rows[-1])["text"], history=rows,
                                       before_id=rows[-1]["id"] + 1)
-            text = personality_text(generate_proactive(model, context.lines, local_time=context.local_time,
-                                                       recent_bot=self._recent_bot_texts(room),
-                                                       stickers=stickers,
-                                                       intent=intent, target=target, callback=callback,
-                                                       examples=pick_speech_examples(self.members, room),
-                                                       person_messages=material))
+            text = generate_proactive(model, context.lines, local_time=context.local_time,
+                                      recent_bot=self._recent_bot_texts(room),
+                                      stickers=stickers,
+                                      intent=intent, target=target, callback=callback,
+                                      examples=pick_speech_examples(self.members, room),
+                                      person_messages=material).strip()
             sticker_name = text.removeprefix("表情:") if text.startswith("表情:") else ""
             sticker = stickers.get(sticker_name)
             if text.startswith("表情:") and sticker is None:

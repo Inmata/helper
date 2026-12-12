@@ -502,13 +502,5 @@
     "text": "想听清单由管理员查看。想听哪首可以直接叫我唱。",
     "reason": "管理命令：限制想听清单查看对象",
     "count": 1
-  },
-  {
-    "fingerprint": "aecb0cbfa37923f171e97465924e7dff378cab4770264837d68146b5cf5cc2e2",
-    "path": "plugins/personality/__init__.py",
-    "scope": "Plugin.on_message",
-    "text": "当前人格：{…}",
-    "reason": "管理命令：人格查询和切换",
-    "count": 1
   }
 ]

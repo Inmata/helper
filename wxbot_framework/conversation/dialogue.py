@@ -8,10 +8,16 @@ from ..integrations.llm import LLMError, LLMFormatError
 from ..lore import GROUP_LORE
 from ..messaging.mentions import strip_at_labels
 from ..timeutil import describe_local, format_local
-from .personality import AVOID_PHRASES, CHAT_STYLE_PROMPT
 from .summary import summary_attribution
 
 logger = logging.getLogger(__name__)
+
+AVOID_PHRASES = ("了是吧", "接得漂亮", "好家伙", "哥你这", "属于是", "搁这儿", "少在这", "你这是", "赶紧把", "赶紧收",
+                 "纯粹是", "高强度", "纯纯的", "转头就", "直接把", "得连夜", "了都得", "高低得", "顺着网线", "怎么着",
+                 "还搁这", "复读机", "下一秒", "前脚刚")
+CHAT_STYLE_PROMPT = """像群里的一个群友那样说话，直接回应最新提问。闲聊接话一两句，通常15到40字。普通提问一句话直答，多数一二十字。短答最长不超过60个汉字。
+两句之间用句号断开，短答不要空行分段、列表或小标题。说到最有劲的地方就停。缺关键条件时先简短说明自己的假设。
+用户明确要求详细、完整或逐步解释时可分多段，内容完整优先。避免反复套用这些口头禅：""" + "、".join(f"“{phrase}”" for phrase in AVOID_PHRASES) + "。\n"
 
 PLANNING_PROMPT = """请求制订方案、准备展示或排程时，按用户的目标和限制给可执行步骤。若项目类型、受众或交付形式缺失，先简短说明必要假设或只问影响最大的缺项，同时尽量给通用的准备步骤。不要默认需要幻灯片、某类软件或演示环境。
 有明确材料、功能或操作条件时，先围绕已知功能和可观察的效果设计步骤。只把用户明确给出或前文已确认的配置写成事实；未经确认的部件、能源、功能或操作，只能作为带前提的选项，别让必做步骤或观众互动依赖它们。

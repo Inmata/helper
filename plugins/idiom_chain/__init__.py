@@ -310,7 +310,7 @@ class Plugin:
                 self._commit(ctx, room, game)
             return
         if not verdict.accepted:
-            response = game_reply(personality.name, False, verdict.reason, chain.current, answer, chain.current)
+            response = game_reply(False, verdict.reason, chain.current, answer, chain.current)
             response += f"\n不扣进度，换一个再试。{self._progress(game)}"
             if ctx.reply_at(message, response, display_name=name, delivery_guard=guard):
                 self._commit(ctx, room, game)
@@ -339,7 +339,7 @@ class Plugin:
                          f"你贡献了 {scores[message.sender_id]} 次。\n发送“成语接龙”再开一局。")
         else:
             updated = replace(updated, chain=Chain(verdict.next_idiom, (*chain.used, answer, verdict.next_idiom)))
-            response = game_reply(personality.name, True, verdict.reason, chain.current, answer, verdict.next_idiom)
+            response = game_reply(True, verdict.reason, chain.current, answer, verdict.next_idiom)
             if updated.rounds == updated.goal - 1:
                 response += "\n最后一棒！再接对一次就通关。"
             elif updated.rounds == (updated.goal + 1) // 2:

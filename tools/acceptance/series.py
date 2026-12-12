@@ -20,16 +20,12 @@ QUESTIONS = (
 )
 
 
-def cases(*, playful=False):
-    turns = [dict(case_id=f"T{index}", cohort="synthetic", source_id=900_000 + index,
+def cases():
+    return [dict(case_id=f"T{index}", cohort="synthetic", source_id=900_000 + index,
                  arrived_at=f"2026-01-01T10:00:{index:02d}+08:00",
                  room="acceptance_series@chatroom", sender="wxid_acceptance_gardener",
                  mode="mention", body=question, expectation="text")
             for index, question in enumerate(QUESTIONS, 1)]
-    if playful:
-        turns.insert(0, dict(turns[0], case_id="P0", source_id=900_000, arrived_at="2026-01-01T10:00:00+08:00",
-                             sender="wxid_acceptance_owner", mode="command", body="/人格 俏皮"))
-    return turns
 
 
 @contextmanager
@@ -135,11 +131,11 @@ def summarize(by_case, expected_name=None):
 
 
 def run(source, out, *, gateway_config=None, fixed_model=None, reasoning_effort=None, timeout=45, fail_turn=None,
-        playful=False, echo_first=False):
+        echo_first=False):
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     manifest = out / "synthetic.json"
-    manifest_cases = cases(playful=playful)
+    manifest_cases = cases()
     replay.write_json(manifest, {"schema": 1, "cases": manifest_cases})
     arguments = ["--source", str(source), "--manifest", str(manifest), "--out", str(out / "replay"),
                  "--limit", str(len(manifest_cases)), "--timeout", str(timeout)]
@@ -152,7 +148,7 @@ def run(source, out, *, gateway_config=None, fixed_model=None, reasoning_effort=
         replay.main(arguments + ["--gateway-config", str(gateway_config), "--fixed-model", fixed_model,
                                  "--reasoning-effort", reasoning_effort], series=True)
     checks = summarize(read_events(out / "replay" / "events.jsonl"), name)
-    replay.write_json(out / "result.json", dict(offline_http_fixture=gateway_config is None, playful=playful, rounds=checks))
+    replay.write_json(out / "result.json", dict(offline_http_fixture=gateway_config is None, rounds=checks))
     return checks
 
 
@@ -164,7 +160,6 @@ def main(argv=None):
     parser.add_argument("--fixed-model", choices=["agy-tui/gemini-4-hydrogen"])
     parser.add_argument("--reasoning-effort", choices=["low"])
     parser.add_argument("--timeout", type=float, default=45)
-    parser.add_argument("--playful", action="store_true", help="先从真实群人格命令入口切换为俏皮损友")
     parser.add_argument("--echo-first", action="store_true", help="离线模拟首轮微信回显先于正式回执入库")
     args = parser.parse_args(argv)
     if any((args.gateway_config, args.fixed_model, args.reasoning_effort)) and not all(
@@ -174,7 +169,7 @@ def main(argv=None):
     if args.echo_first and args.gateway_config:
         parser.error("回显先入库用例仅用于离线 HTTP 替身")
     checks = run(args.source, args.out, gateway_config=args.gateway_config, fixed_model=args.fixed_model,
-                 reasoning_effort=args.reasoning_effort, timeout=args.timeout, playful=args.playful,
+                 reasoning_effort=args.reasoning_effort, timeout=args.timeout,
                  echo_first=args.echo_first)
     print("首答收件与写回复证据通过：", sum(check["ok"] for check in checks), "/", len(checks))
     return 0 if all(check["ok"] for check in checks) else 2

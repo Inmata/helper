@@ -132,9 +132,9 @@ class ProfileTests(unittest.TestCase):
                     self.assertNotIn("profile_confirmation", self.store.profile_queries.prepare(msg).data)
                     self.store.profile_queries.clear()
                 elif action == "personality":
-                    self.store.set_personality(daily.ROOM, "俏皮")
+                    self.store.save_persona(daily.ROOM, {"text": "爱好：游戏"})
                     self.send("对")
-                    self.store.set_personality(daily.ROOM, "损友")
+                    self.store.activate_persona(daily.ROOM, 0)
                 else:
                     self.send("今晚吃什么")
                     self.send("对")

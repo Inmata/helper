@@ -7,7 +7,7 @@
 3. ``capture`` 先编号再落库，落库慢时发题水位仍能排除已收到的答案；
 4. 落库成功后通知学习线程；
 5. 冷处理成员单独分发，其余消息进入快速上下文清空、群维护分流；
-6. 查看或切换群人格，立即使旧人格回复失效，最后交给插件分发。
+6. 准备档案查询，交给插件分发。
 """
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ from dataclasses import replace
 
 from ..conversation import cold_state
 from ..conversation.controls import prepare_reset
-from ..conversation.personality import prepare_switch
 
 logger = logging.getLogger("Bot")
 
@@ -69,8 +68,6 @@ class MessageIngress:
                 message = prepare_reset(message, app.members)
                 if router and router.submit(message):
                     return
-                if app.plugins.is_active("personality"):
-                    message = prepare_switch(message, app.members)
                 if app.members is not None:
                     message = app.members.profile_queries.prepare(message)
                 app.plugins.dispatch(message)

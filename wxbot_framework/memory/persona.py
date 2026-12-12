@@ -27,8 +27,6 @@ MAX_ITEMS = 6
 MAX_ITEM_CHARS = 16
 MAX_RHYTHM_CHARS = 40
 MAX_TEXT_CHARS = 400
-FIXED_IDENTITY = "年龄二十多岁，职业不明。"
-USAGE_NOTE = "以上可偶尔自然带出，不必每句都用，不冒充任何群友。"
 FIRST_RUN_MESSAGES = 200
 JEV_DROP_AT = 0.5
 # 真人带表情的消息占比低于此值时不写“常用表情”，只提示偶尔点缀；否则模型会句句带表情。
@@ -301,13 +299,11 @@ def assemble(data, *, rare_emoji=False):
     data = {key: list(data.get(key, [])) for key in CATEGORIES} | {"rhythm": data.get("rhythm", "")}
 
     def render():
-        lines = [FIXED_IDENTITY]
-        lines += [f"{LABELS[key]}：{'、'.join(data[key])}" for key in CATEGORIES if data[key]]
+        lines = [f"{LABELS[key]}：{'、'.join(data[key])}" for key in CATEGORIES if data[key]]
         if data["rhythm"]:
             lines.append(f"{LABELS['rhythm']}：{data['rhythm']}")
         if rare_emoji:
             lines.append(RARE_EMOJI_NOTE)
-        lines.append(USAGE_NOTE)
         return "\n".join(lines)
 
     text = render()

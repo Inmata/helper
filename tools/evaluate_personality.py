@@ -17,7 +17,7 @@ from plugins.mention_chat.cold_reply import SYSTEM as COLD_SYSTEM
 from plugins.mention_chat.voice_reply import VOICE_PROMPT, voice_reply_format
 from wxbot_framework.conversation.dialogue import Dialogue, SYSTEM
 from wxbot_framework.conversation.members import ConversationSnapshot
-from wxbot_framework.conversation.personality import PersonalityLLM, PersonalityState, PLAYFUL_NAME
+from wxbot_framework.conversation.personality import PersonalityLLM, PersonalityState
 from wxbot_framework.conversation.planner import generate_proactive
 from wxbot_framework.integrations.llm import LLMClient
 from wxbot_framework.memory.hourly import SYSTEM as HOURLY_SYSTEM
@@ -51,7 +51,7 @@ def check_reply(case, replies):
 
 def run_case(case, config, repetition):
     client = LLMClient.from_file(config)
-    model = PersonalityLLM(client, PersonalityState("fictional@chatroom", name=PLAYFUL_NAME,
+    model = PersonalityLLM(client, PersonalityState("fictional@chatroom",
         supplement="口头禅：兄弟、急了、真的假的。群里经常互相调侃。"), current=lambda: True, for_reply=True)
     history = [{"role": role, "text": text} for role, text in case["context"]]
     replies, seconds = [], []
@@ -76,7 +76,7 @@ def run_case(case, config, repetition):
             elif case["kind"] == "catch_up":
                 reply = Dialogue(model, clock=lambda: NOW).catch_up(rows, query)
             elif case["kind"] == "cold":
-                reply = model.complete_text(COLD_SYSTEM, "对方刚说：" + query, max_tokens=128)
+                reply = model.complete_text(COLD_SYSTEM, "对方刚说：" + query, brief_persona=True, max_tokens=128)
             else:
                 snapshot = ConversationSnapshot("fictional@chatroom", "2026-11-12", 0, "小栗", (), query,
                     tuple(row for row in rows if not row["bot_generated"]), 0, rows, "P1", ())

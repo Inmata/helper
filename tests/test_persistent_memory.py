@@ -765,7 +765,7 @@ class HourlyTests(unittest.TestCase):
         self.assertEqual(len(self.backend.sent), 1)
         self.assertNotIn(CAT, scheduler.model.client.complete_json.call_args.args[1])
         self.assertNotIn("@", self.backend.sent[0][1])
-        result = json.loads(scheduler.model.client.complete_json.call_args.args[1])
+        result, _ = json.JSONDecoder().raw_decode(scheduler.model.client.complete_json.call_args.args[1])
         self.assertEqual(set(result), {"recent", "knowledge", "recent_topics", "相关成员原话"})
         self.assertEqual(scheduler.model.client.complete_json.call_count, 1)
         self.assertEqual(self.candidate_statuses(scheduler), ["sent"])
@@ -796,9 +796,8 @@ class HourlyTests(unittest.TestCase):
         self.assertEqual(self.backend.sent, [])
         scheduler.model.client.complete_json.assert_not_called()
 
-    def test_playful_hourly_generation_uses_reply_role(self):
+    def test_hourly_generation_uses_reply_role(self):
         from wxbot_framework.conversation.personality import REPLY_TAIL
-        self.store.set_personality(ROOM, "俏皮")
         scheduler = self.scheduler()
         self.activity(scheduler)
         self.assertEqual(self.candidate_statuses(scheduler), ["sent"])
@@ -806,7 +805,6 @@ class HourlyTests(unittest.TestCase):
 
     def test_hourly_long_context_summary_keeps_internal_task_contract(self):
         from wxbot_framework.conversation.personality import REPLY_TAIL
-        self.store.set_personality(ROOM, "俏皮")
         client = Mock()
 
         def generate(system, user, **options):
@@ -951,7 +949,7 @@ class HourlyTests(unittest.TestCase):
         with scheduler.knowledge.lock, scheduler.knowledge.connection():
             scheduler.knowledge.put(ROOM, entity["id"], "练习", "群内玩笑", "每天都说从明天练吉他", tags=["吉他"])
         self.activity(scheduler)
-        payload = json.loads(scheduler.model.client.complete_json.call_args.args[1])
+        payload, _ = json.JSONDecoder().raw_decode(scheduler.model.client.complete_json.call_args.args[1])
         self.assertEqual(payload["knowledge"][0]["kind"], "群内玩笑")
         self.assertIn("吉他", payload["knowledge"][0]["content"])
 

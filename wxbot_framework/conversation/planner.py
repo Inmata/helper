@@ -18,7 +18,6 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from .dialogue import AVOID_PHRASES, AVOID_REPEAT
-from .personality import FIXED_NAME, PERSONA_SUMMARIES
 from .repetition import too_similar
 from .utterance import QA, classify_tier
 
@@ -58,7 +57,9 @@ class SpeakContext:
     streak: int = 0
 
 
-PERSONA_SUMMARY = PERSONA_SUMMARIES[FIXED_NAME]
+PARTICIPATION = "A 姐是群友，懂群梗，能适度调侃，朋友分享时会好奇，也愿意认真听。不抢话，不刷存在感。"
+
+
 # 提到机器人但没有艾特：英文 ai/bot 要求前后不是字母，避免 “said”“robot” 之类误中。
 MENTION_RE = re.compile(r"(?<![a-z])(ai|bot)(?![a-z])|机器人|人工智能", re.I)
 
@@ -89,7 +90,7 @@ def anonymize_text(text, names=()):
     return text.replace(" ", " ")
 
 
-def build_speak_context(rows, *, now, bot_names=(), persona=PERSONA_SUMMARY, streak=0, local_time="",
+def build_speak_context(rows, *, now, bot_names=(), persona=PARTICIPATION, streak=0, local_time="",
                         window=15, text_limit=300):
     """把聊天记录行（含机器人自己的行，从旧到新）整理成 ``SpeakContext``。
 

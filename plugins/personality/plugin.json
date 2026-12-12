@@ -1,5 +1,5 @@
 {
   "api": "v1",
-  "description": "查看与切换本群的熟人损友、俏皮损友人格",
+  "description": "查看本群机器人身份",
   "requires": ["group.text.receive", "group.text.send"]
 }

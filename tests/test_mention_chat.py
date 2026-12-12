@@ -20,7 +20,7 @@ from wxbot_framework.conversation.tool_router import ActionDecision
 from wxbot_framework.commands import help_text
 from wxbot_framework.conversation.dialogue import SYSTEM, Dialogue
 from wxbot_framework.conversation.members import ConversationSnapshot, MemberStore, SnapshotExpired
-from wxbot_framework.conversation.personality import PersonalityState
+from wxbot_framework.conversation.personality import PersonalityLLM, PersonalityState
 from wxbot_framework.conversation.reply_wait import ReplyWait
 from wxbot_framework.conversation.room_state import RoomStateStore
 from wxbot_framework.conversation.status_replies import StatusReplies
@@ -473,7 +473,7 @@ class FakeCtx:
     def personality(self, message):
         return PersonalityState(ROOM)
 
-    def llm_for(self, message, *, personality=None, for_reply=False):
+    def llm_for(self, message, *, personality=None, for_reply=False, speaker=None):
         return self.client
 
     @contextmanager
@@ -539,7 +539,9 @@ class MentionDeliveryTests(unittest.TestCase):
         plugin.room_state = Mock(spec=RoomStateStore)
         plugin.room_state.get.side_effect = lambda room, feature: (
             {"wxid_player": True} if feature == "mention_voice_reply" else None)
-        ctx.client = LLMClient({"api_key": "dummy-test-key", "model": "fixture"})
+        ctx.client = PersonalityLLM(
+            LLMClient({"api_key": "dummy-test-key", "model": "fixture"}),
+            PersonalityState(ROOM), current=lambda: True, for_reply=True)
         plugin._status = StatusReplies(ctx.logger)
         plugin._wait = ReplyWait(plugin._status)
         self.addCleanup(plugin._status.close)
@@ -1055,6 +1057,7 @@ class ColdReplyTests(unittest.TestCase):
     def build(self, members):
         plugin = Plugin()
         ctx = FakeCtx(members, "正常回复")
+        ctx.personality_guard = members.personality_delivery_guard
         ctx.config = {"tools": {"enabled": False}}
         ctx.room_state = RoomStateStore(members)
         ctx.llm = ctx.client

@@ -53,7 +53,6 @@ from wxbot_framework.recent_images import RECENT_IMAGES
 from wxbot_framework.integrations.llm import LLMConnectionError, LLMContentBlocked, LLMError, LLMFormatError
 from wxbot_framework.conversation.members import BEIJING, SnapshotExpired
 from wxbot_framework.messaging.mentions import addressed_elsewhere, at_source, bot_names, strip_at_labels, strip_typed_address, typed_at
-from wxbot_framework.conversation.personality import personality_text
 from wxbot_framework.conversation.reply_voice import reply_in_voice, write_reply
 from wxbot_framework.conversation.utterance import (CHAT, DETAIL, QA, Interjected, InterjectionGate, SpeakResult, classify_tier,
                                                     interjection_probe, speak)
@@ -1802,7 +1801,7 @@ class Plugin:
             if catch_up and not missing_quote and not self_facts and investigation is None and not matches.facts:
                 rows = snapshot.group_messages
                 with work("写回复", active_budget.deadline if active_budget else None):
-                    reply = Dialogue(ctx.llm_for(message, personality=personality, for_reply=True),
+                    reply = Dialogue(ctx.llm_for(message, personality=personality, for_reply=True, speaker=message.sender_id),
                                      display_timezone=ctx.display_timezone).catch_up(rows, clean_query, quote=quote)
                 self._ensure_running()
                 remember_draft(reply)
@@ -1967,7 +1966,8 @@ class Plugin:
                 }
                 write_until = (active_budget.answer_until if cited_local else active_budget.deadline) if active_budget else None
                 with work("写回复", write_until), (write.capture() if write else nullcontext()):
-                    text = Dialogue(ctx.llm_for(message, personality=personality, for_reply=True)).reply(
+                    model = ctx.llm_for(message, personality=personality, for_reply=True, speaker=message.sender_id)
+                    text = Dialogue(model).reply(
                         snapshot, knowledge=context.knowledge, style=context.style,
                         speaker_profile=context.speaker_profile, people=context.people, person_messages=context.person_messages,
                         room_game=self.game_context(game) if game else None, quote=quote,
@@ -1975,7 +1975,7 @@ class Plugin:
                         corrections=correction_material, **prompt_options)
                     if cited_local:
                         text, claims = extract_references(text)
-                    text = personality_text(text, personality.name)
+                    text = text.strip()
                 text, preference = voice_reply_format(text) if can_voice else (text, None)
                 if not text:
                     raise LLMFormatError("大模型对话结果格式不正确")

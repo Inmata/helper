@@ -406,7 +406,8 @@ class FakeMembers:
         self.rows = [{"id": 9, "text": "早就睡了吧", "bot_generated": 0, "is_self": 0}]
 
     def conversation_snapshot(self, message):
-        return ConversationSnapshot(ROOM, "2026-10-16", 0, "小明", (), message.text, ())
+        return ConversationSnapshot(ROOM, "2026-10-16", 0, "小明", (), message.text, (),
+                                    anchor_id=self.message_id(message))
 
     def is_admin(self, sender_id):
         return False

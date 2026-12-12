@@ -215,9 +215,50 @@ class ImageWaitingTests(unittest.TestCase):
     def test_required_original_cannot_be_delegated(self):
         self.harness.spoken = "没找到你指定的原图，能引用那张照片吗？"
         self.ask(command="@a姐\u2005/生图 参考我上面发的原图改成水彩", image_quote=True)
+        waiting, = self.f.plugin.image_reply._jobs.values()
+        self.assertTrue(waiting.missing_reference)
+        self.assertEqual(waiting.stage, "needs_input")
+
+        def photo(label):
+            path, details = self.f.reference_fixture(label, sender=self.harness.author)
+            self.submit(replace(self.msg(""), type=3, data={**details, "dispatch_to_plugins": False}))
+            return path, details["native_message_id"]
+
+        photo("unrelated-recent")
         self.harness.route = "image_delegate"
         self.submit(self.msg("内容你随便定", quoted=True))
-        self.assertEqual([], self.f.backend.images)
+        self.assertFalse(self.harness.draws)
+        self.assertFalse(self.f.backend.images)
+        self.assertIs(next(iter(self.f.plugin.image_reply._jobs.values())), waiting)
+
+        original, number = photo("actual-original")
+        self.harness.route = "image_revise_sources"
+        self.plan.side_effect = lambda *_args, **_kwargs: {"绘图指令": "照原图改成水彩"}
+        def reply_with_photo(text):
+            message = self.msg(text)
+            return replace(message, data={**message.data, "quote": {
+                "svrid": number, "ref_type": "3", "fromusr": ROOM, "chatusr": self.harness.author}})
+
+        judge = self.f.ctx._jev.choices
+        votes = {"quote_audience": "bot", "authority": "no"}
+        def choices(state, questions, **options):
+            result = judge(state, questions, **options)
+            if self.harness.route == "image_revise_sources" and "next" in questions:
+                self.assertIn("当前等待用户回答的生图任务", state)
+                for key, answer in votes.items():
+                    if key in questions:
+                        result[key] = {name: float(name == answer) for name in questions[key][1]}
+            return result
+        with patch.object(self.f.ctx._jev, "choices", side_effect=choices):
+            self.submit(reply_with_photo("就给你看看效果，不用继续画"))
+            self.assertFalse(self.harness.draws)
+            votes["authority"] = "yes"
+            self.submit(reply_with_photo("原来那张，就用这个"))
+        self.assertEqual(1, len(self.f.backend.images))
+        (prompt, images), = self.harness.draws
+        self.assertIn("参考我上面发的原图改成水彩", prompt)
+        self.assertIn("原来那张，就用这个", prompt)
+        self.assertEqual(images, (str(original),))
 
     def format_question(self, *, number=NUMBER):
         self.harness.spoken = "小狐狸第一次出门冒险，要图还是文字？"

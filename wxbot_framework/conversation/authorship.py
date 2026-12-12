@@ -27,9 +27,12 @@ def bot_quotation(members, room, raw, anchor):
     # ledger inserts its transcript after the anchor in the same transaction.
     rows = members.recent_rows(room, reference=(number, ""), before_id=None if kind == "34" else anchor,
                                context=True, include_bot=True, include_commands=True, firsthand=True, limit=1)
-    if not rows or rows[0]["sender_id"] != members.account or not rows[0].get("bot_generated"):
+    if not rows:
         return None
     row = rows[0]
+    if (str(row.get("context_message_id") or "") != number or row.get("sender_id") != members.account
+            or not row.get("bot_generated") or kind != "34" and not 0 < row.get("id", 0) < anchor):
+        return None
     if kind == "34" and (row.get("session_id") != "observed-voice" or row.get("context_kind") != "voice"):
         return None
     return row

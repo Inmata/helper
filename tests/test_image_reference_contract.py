@@ -30,7 +30,7 @@ class QuotedImageContracts(TestCase):
         self.sequence = 3300
         self.route, self.mandate, self.legacy_votes = "edit", True, False
         self.plan_calls = []
-        self.quote_audience = "bot"
+        self.quote_audience, self.picture_relation = "bot", "use"
         original_choice = self.f.ctx._jev.choices
         original_noul = self.f.ctx._jev.noul
 
@@ -42,6 +42,9 @@ class QuotedImageContracts(TestCase):
                 if "quote_audience" in questions:
                     answer["quote_audience"] = {name: float(name == self.quote_audience)
                                                 for name in questions["quote_audience"][1]}
+                if "picture_relation" in questions:
+                    answer["picture_relation"] = {name: float(name == self.picture_relation)
+                                                  for name in questions["picture_relation"][1]}
                 if not self.mandate and "authority" in answer:
                     answer["authority"] = {"yes": 0.01, "no": 0.99}
                 return answer
@@ -123,7 +126,7 @@ class QuotedImageContracts(TestCase):
     def reply_text(self):
         return " ".join(text for _, text in self.f.backend.texts)
 
-    def native_quote(self, words, *, owner=B, number=BASE, mentioned="", ref_type=3):
+    def native_quote(self, words, *, owner=B, number=BASE, mentioned="", ref_type=3, quote_text=""):
         from xml.sax.saxutils import escape
         with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "native"), *sys.path]):
             from filehelper_service import ReceivedMediaMessageV5
@@ -132,7 +135,7 @@ class QuotedImageContracts(TestCase):
         service.router.set_account(BOT)
         payload = (f"{A}:\n<msg><appmsg><type>57</type><title>{escape(words)}</title>"
                    f"<refermsg><type>{ref_type}</type><svrid>{number}</svrid><fromusr>{ROOM}</fromusr>"
-                   f"<chatusr>{owner}</chatusr><content>&lt;msg&gt;&lt;img md5=&quot;{DIGEST}&quot;/&gt;&lt;/msg&gt;"
+                   f"<chatusr>{owner}</chatusr><content>{escape(quote_text or f'<msg><img md5="{DIGEST}"/></msg>')}"
                    "</content></refermsg></appmsg></msg>").encode()
         seq = self.sequence_next()
         source = (f"<msgsource><atuserlist>{mentioned}</atuserlist></msgsource>".encode() if mentioned else b"")
@@ -220,6 +223,7 @@ class QuotedImageContracts(TestCase):
         p.with_name(p.name + ".server.json").write_text(json.dumps({"local_id": 39421, "server_id": BASE}))
         receipts.check_reports(force=True)
         self.assertEqual(self.f.members.context_text(ROOM, BASE), words)
+        return words
 
     def test_outer_image_command_that_is_an_example_is_judged_not_executed(self):
         self.picture()
@@ -370,6 +374,42 @@ class QuotedImageContracts(TestCase):
         self.assertEqual(len(self.plan_calls), 1)
         self.assertEqual(len(self.f.backend.texts), 1)
         self.assertFalse(self.assets())
+
+    def test_change_style_on_a_verified_photo_keeps_it_as_a_reference_even_if_next_is_create(self):
+        original = self.picture()
+        self.picture(OTHER)
+        self.route = "create"
+        self.native_quote("照着这一张的构图做一张水彩版")
+        self.assertEqual([{str(original)}], self.assets())
+
+    def test_create_vote_is_not_permission_to_use_a_photo(self):
+        self.picture()
+        self.route, self.mandate = "create", False
+        self.native_quote("如果拿它做水彩版会有什么效果？")
+        self.assertFalse(self.assets())
+        self.assertEqual(len(self.f.backend.texts), 1)
+
+    def test_confirmed_bot_text_enters_the_normal_writer_as_her_own_words(self):
+        words = self.confirmed_bot_words()
+        self.route = "text"
+        writer = self.f.ctx._llm.complete_text
+        writer.reset_mock()
+        self.native_quote("啥意思？", owner=BOT, ref_type=1, quote_text=words)
+        self.assertEqual(len(self.f.backend.texts), 1)
+        prompt = writer.call_args.args[1]
+        self.assertIn('"机器人原话": [{', prompt)
+        self.assertIn('"原话": "' + words + '"', prompt)
+        self.assertIn('"本账号发言（手发或自动未确认）": []', prompt)
+
+    def test_confirmed_same_account_hand_sent_text_remains_distinct_from_bot_text(self):
+        body = "这句话是本账号手发的。"
+        self.case.ingress.submit(Message(body, ROOM, sender_id=BOT, is_group=True, is_self=True,
+                                         session_id=self.f.backend.session_id, sequence=self.sequence_next(),
+                                         data={"native_message_id": BASE, "dispatch_to_plugins": False}))
+        self.route, self.quote_audience = "silent", "ambient"
+        self.native_quote("啥意思？", owner=BOT, ref_type=1, quote_text=body)
+        self.assertFalse(self.plan_calls[0]["本轮明确叫机器人"])
+        self.assertFalse(self.f.backend.texts)
 
     def test_same_account_hand_sent_image_does_not_prove_the_bot_is_addressed(self):
         self.picture(sender=BOT)
@@ -633,7 +673,7 @@ class QuotedImageContracts(TestCase):
 
     def test_a_new_picture_can_explicitly_decline_to_use_the_existing_quote(self):
         self.picture()
-        self.route = "create"
+        self.route, self.picture_relation = "create", "independent"
         self.ask("不用这张图，另外给我画一只纸鸢，不参考它")
         self.assertEqual([set()], self.assets())
         self.assertIn("另外给我画一只纸鸢", self.case.draws[0][0])

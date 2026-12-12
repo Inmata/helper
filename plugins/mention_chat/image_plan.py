@@ -248,6 +248,9 @@ def explicit_image_plan(ctx, message, job, sources, references, profiles, *,
 
 def prepare_image(ctx, message, snapshot, sources, references, guard, profiles, *,
                   missing_reference, required_references, edit, job=None):
+    if missing_reference and sources["本条直接引用群图"]:
+        # The quoted attachment was required. Do not let selection recover a different nearby file.
+        return None, _reference_question(True, required_references, references)
     if getattr(job, "raw_create", False):
         return bounded_create(ctx, job, profiles, required_references=required_references,
                               missing_reference=missing_reference, edit=edit)

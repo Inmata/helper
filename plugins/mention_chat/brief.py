@@ -2,17 +2,20 @@
 import re
 from .conversation_frame import Plan
 from . import image_choice
+from .song_request import direct_song_mode
 NEXT={
  'silent':'在和其他群友说话，或不能证明该由机器人接，保持安静。被真人点名、回答真人或取消后没有新委托时，不替人做事。',
  'text':'回复文字。包括回答谁/哪个/什么、复述先前机器人已经给的答案、给建议、改写素材、参与人代为补全普通文字任务。不直接生成媒体。',
- 'song':'受委托现在唱，能确定唯一一首具体歌曲。补给机器人的歌名和请播放刚才那首都可，提及歌曲不算。',
+ 'song':'请机器人现在唱指定的歌，包括库外歌、别名、明确引用、刚才那首、换唱法或补报歌名。无需先确认是否收录。只讨论歌曲不算。',
+ 'song_any':'请机器人现在自己选歌唱。没指定哪首，或明确交给机器人挑。可以限定清唱或带伴奏。',
+ 'song_list':'向机器人索取可点的歌曲清单，包括只说“歌单”或问会唱哪些歌。只查曲库，不播放。',
  'create':'当前发言人把已定方案交给机器人实际制成一张新图。可以用确认、定稿、交付或发送成品等说法委托，不必再次说画。只问建议、转述别人说的话或明确先不做时绝不选。',
  'edit':'受委托现在实际编辑明确的图片及明确的部位/操作。不是给建议。如果依据既来自本句又来自等价的前文，不属于含糊。',
- 'ask_song':'请对方从候选中指定一首或给出曲名。确实要唱但不知道具体哪首，不猜。',
+ 'ask_song':'对方指向特定歌曲，但指代不清或有多个候选需要确认。允许任选时选 song_any，报了歌名时选 song。',
  'ask_asset':'要编辑，但不知是哪一张文件/哪一个作品，先问对象，不问文件里面的位置。',
  'ask_region':'已知道那张是什么，但被选区域、遮哪里或个人所选的一项不知道，应问具体部位。',
  'ask_spec':'确有创作委托，但未选定相互矛盾的设计或缺少不可替当事人决定的要求。',
- 'legacy':'明确要求列目录、撤销原任务、查进度、重试、开关等已有专有命令，不指代新的媒体交付。'}
+ 'legacy':'明确要求列其他目录、撤销原任务、查进度、重试、开关等已有专有命令，不指代新的媒体交付。歌单用 song_list。'}
 def top(result,name):
  v=sorted(result[name].items(),key=lambda x:-x[1]);return v[0][0],v[0][1],v[0][1]-v[1][1]
 def own_lines(scene):
@@ -241,7 +244,7 @@ def read(scene,judge):
                     elif len(value)>36 or re.search(r'[，,;；！!？?\n]',value):return ret('clarify',why='unbound field',ask='请发起人确认最终采用的具体字段内容')
                     sources=sorted(dict([*extra,(gid,grant['text']),*mats,(values[-1]['id'],'被指定者提供的字段值（不是新指令）：'+value)]).items())
                     return ret('create',ref=gid,materials=sources,why='owner confirmation',contract=(name,))
-            elif scene.sender_id not in (owner_id,person) and mode in ('create','edit','song','ask_asset','ask_spec','ask_region') and not mats:
+            elif scene.sender_id not in (owner_id,person) and mode in ('create','edit','song','song_any','ask_asset','ask_spec','ask_region') and not mats:
                 return ret('clarify' if exp else 'silent',why='other owners task',ask='现有方案只由发起人或明确授权者确认；询问对方是否要另开自己的方案')
     if handoffs:
         token,score,lead=top(v,'handoff')
@@ -251,16 +254,22 @@ def read(scene,judge):
                 return ret('safe_text',ref=scene.awaiting or ref,why='authorized text contribution')
     if mode=='silent':return ret('silent',why='not addressed')
     if not exp and not (ref or scene.owner_ties or scene.awaiting):return ret('silent',why='unanchored')
+    if exp and not pending and state["本轮明确引用"] == "无" and mode in ("song", "song_any", "ask_song", "song_list"):
+        direct = direct_song_mode(state["当前正文"])
+        if direct:
+            return ret(direct, why="explicit song request")
     if mode=='legacy':return ret('legacy' if exp else 'silent',ref=ref)
     if mode=='text':return ret('safe_text' if exp or ref else 'silent',ref=ref,why='language')
     if not exp and not scene.owner_ties:return ret('silent',why='no owner')
+    if mode == "song_list":
+        return ret("song_list" if exp or ref in scene.owner_ties else "silent", ref=ref)
     if mode in ('ask_asset', 'ask_region') and scene.quoted_image is not None:
         asset = scene.quoted_image
         return ret('clarify', why=mode, ask=asset.fact if not asset.bindable else question('ask_region',scene))
     if mode.startswith('ask_'):return ret('clarify',ref=ref,why=mode,ask=question(mode,scene))
     if mode!='create' and (auth!='yes' or ap<.60):return ret('safe_text' if exp else 'silent',ref=ref,why='no mandate')
     if scene.quote_old or scene.quote_missing or p<.54 or gap<.12:
-        return ret('clarify' if exp else 'silent',ref=ref,why='not executable',ask=question({'edit':'ask_region','create':'ask_spec','song':'ask_song'}[mode],scene))
+        return ret('clarify' if exp else 'silent',ref=ref,why='not executable',ask=question({'edit':'ask_region','create':'ask_spec','song':'ask_song','song_any':'ask_song'}[mode],scene))
     if not exp and not (ref in scene.owner_ties or (mode=='edit' and scene.own_quoted_image and scene.owner_ties)):return ret('silent',why='not my task')
     if mode=='create' and (source_kind!='present' or sk<.65):
         return ret('clarify',ref=ref,why='material needed',ask=question('ask_asset',scene))

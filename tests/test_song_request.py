@@ -98,6 +98,86 @@ class SongTests(unittest.TestCase):
                 return [0.01] * len(questions)
         self.ctx._jev = Judge()
 
+    def set_context_route(self, action, *, authorized=True):
+        class Judge:
+            def choices(inner, state, questions, **options):
+                picks = {"next": action, "authority": "yes" if authorized else "no", "source": "present",
+                         "ref": state.get("本轮明确引用") if state.get("正在引用的对象") else "none"}
+                if "next" in questions:
+                    self.assertIn(action, questions["next"][1])
+                return {key: {choice: float(choice == picks.get(key, "other")) for choice in choices}
+                        for key, (_, choices) in questions.items()}
+
+        self.plugin.contextual_routing = True
+        self.plugin.contextual_rooms = {ROOM}
+        self.ctx._jev = Judge()
+
+    def test_context_random_after_named_song_and_repeated_request(self):
+        self.post("/点歌 雨爱")
+        self.post("刚才那首听过了")
+        self.set_context_route("ask_song")
+        self.post("@A姐\u2005随便唱首", data={"at_members": ["wxid_robot"]})
+        self.set_context_route("ask_song", authorized=False)
+        self.post("@A姐\u2005随便唱首", data={"at_members": ["wxid_robot"]})
+        self.set_context_route("song_any")
+        self.post("@A姐\u2005随便唱一首", data={"at_members": ["wxid_robot"]})
+        self.ctx._llm.complete_json.assert_not_called()
+        self.ctx._llm.complete_json.return_value = {"任选": True, "清唱": False}
+        self.post("A姐，挑一首带伴奏的唱给我听")
+        self.assertEqual([prepare_voice(clip)[1] for _, clip in self.backend.voices], [500, 500, 500, 500, 1000])
+        self.assertFalse(self.backend.texts)
+
+    def test_context_catalog_query_does_not_require_playback_permission(self):
+        self.post("刚才聊到音乐")
+        self.set_context_route("song", authorized=False)
+        self.post("@A姐 歌单")
+        self.set_context_route("song_list", authorized=False)
+        self.post("@A姐 会唱哪些歌？")
+        self.assertEqual(len(self.backend.texts), 2)
+        for reply in self.backend.texts:
+            self.assertIn("《雨爱》", reply)
+        self.assertFalse(self.backend.voices)
+        self.ctx._llm.complete_json.assert_not_called()
+
+    def test_context_unrecorded_title_registers_once_and_keeps_the_reply_budget(self):
+        self.post("刚才聊到音乐")
+        self.set_context_route("song")
+        self.ctx._llm.complete_json.return_value = {"歌名": "爱错"}
+        with patch("wxbot_framework.conversation.mention_tools._within", wraps=_within) as timed:
+            self.post("@A姐 来一首爱错")
+        self.assertEqual(self.reply_facts()["结果"], "本次已新增")
+        self.assertGreater(timed.call_args.args[1], 8.65)
+        self.post("@A姐 唱《爱错》")
+        self.assertEqual(self.reply_facts()["结果"], "此前已登记")
+        self.assertEqual([row[0] for row in self.members.connection().execute("SELECT title FROM song_wishes")],
+                         ["爱错"])
+        self.assertFalse(self.backend.voices)
+
+    def test_context_verified_quote_supplies_a_song_but_not_permission(self):
+        number = "7483257944120001225"
+        self.post("我最近喜欢《雨爱》", sender="wxid_other", data={"native_message_id": number})
+        data = {"at_members": ["wxid_robot"], "quote": {"fromusr": ROOM, "chatusr": "wxid_other",
+                "ref_type": "1", "svrid": number, "text": "另一首歌"}}
+        self.set_context_route("song", authorized=False)
+        with patch.object(self.plugin, "_reply_turn", return_value=iter(())):
+            self.post("@A姐 这首谁唱的", data=data)
+        self.assertFalse(self.backend.voices)
+        self.set_context_route("song")
+        self.ctx._llm.complete_json.return_value = {"歌名": "雨爱"}
+        self.post("@A姐 唱这首", data=data)
+        self.assertEqual([prepare_voice(clip)[1] for _, clip in self.backend.voices], [500])
+        self.assertEqual(json.loads(self.ctx._llm.complete_json.call_args.args[1])["引用"], "我最近喜欢《雨爱》")
+
+    def test_context_song_request_does_not_borrow_unrelated_titles(self):
+        self.post("我喜欢《雨爱》", sender="wxid_other")
+        self.set_context_route("song")
+        self.ctx._llm.complete_json.return_value = {"歌名": "雨爱"}
+        self.post("@A姐 唱那首")
+        self.assertFalse(self.backend.voices)
+        self.assertTrue(self.backend.texts)
+        self.post("@A姐 带伴奏唱雨爱")
+        self.assertEqual([prepare_voice(clip)[1] for _, clip in self.backend.voices], [1000])
+
     def test_direct_random_and_named_deliver_native_voice_only(self):
         self.set_route([0.99, 0.99, 0.01])
         self.post("来首《雨爱》")

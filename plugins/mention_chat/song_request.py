@@ -40,7 +40,7 @@ QUOTED_TARGET = re.compile(r"(?:([^《》的，。？！,!?]{1,40})的\s*)?《([
 FOLLOW_STYLE = re.compile(r"(?:把)?(?:这首歌?|刚才那首|上一首)?(?:再|也)?(?:换回|换成|换个|换|来个|来|要|听)?"
                           r"(?:个)?(?P<style>清唱|纯人声|不要伴奏|加上伴奏|加伴奏|带伴奏|有伴奏|伴奏)(?:版)?(?:的)?[吧呗啊！!。？?\s]*")
 SENT_SONG = re.compile(r"唱了(?P<artist>.*?)的《(?P<title>[^《》]+)》(?:（(?P<version>[^（）]+)）)?")
-RANDOM_SONG = re.compile(r"(?:请|给我|帮我)?(?:随便|随机)?(?:来|清唱|唱|点|放|听)(?:一?首)?(?:歌|清唱版?)?[吧呗嘛啊呀啦！!。？?\s]*")
+RANDOM_SONG = re.compile(r"(?:请|给我|帮我)?(?P<choice>随便|随机)?(?:来|清唱|唱|点|放|听)(?:一?首)?(?:歌|清唱版?)?[吧呗嘛啊呀啦！!。？?\s]*")
 TARGET_PROMPT = """从当前点歌、明确引用与同一人的相关往来提取歌曲和唱法。只返回 JSON，键为 歌名、歌手、版本、清唱、任选。
 用正式曲库的歌名、别名、歌手和版本比对请求。歌名可返回请求人说的别名。同名时只保留请求人指定的条件。点了库外歌曲或歌手版本时保留原话，不能改选库中相似的曲目。
 歌名、指定的原唱和版本都要从原话逐字摘取，不从常识补歌手。星瞳和 A 姐作为演唱请求的接收人不用填。
@@ -80,6 +80,36 @@ def command_song(args):
         return ActionDecision("song", title=match["title"], artist=match["artist"] or "",
                               a_cappella=style not in ("伴奏", "带伴奏") and "伴奏" not in (match["style"] or ""))
     return ActionDecision("song" if title else "song_any", title=title, a_cappella=style not in ("伴奏", "带伴奏"))
+
+
+def direct_song_mode(text):
+    if re.fullmatch(r"(?:看(?:看|一下)?|查(?:查|一下)?)?(?:歌单|曲库)[吧呗嘛啊呀啦！!。？?\s]*", text):
+        return "song_list"
+    request = RANDOM_SONG.fullmatch(text)
+    if request and request["choice"]:
+        return "song_any"
+
+
+def contextual_song(text, plan, scene, current_song, previous):
+    if plan.mode == "song_list":
+        return ActionDecision("song_list")
+    if plan.mode == "song_any":
+        return ActionDecision("song_any", song_evidence=(text, ""))
+    if current_song:
+        return current_song
+    quote = scene.rows.get(scene.scoped_quote, {}).get("text", "")
+    last = previous.text if previous and previous.voice_action == "点歌" and not previous.other_recipient else ""
+    follow = follow_song(text, quote or last)
+    if follow:
+        return follow
+    materials = dict(plan.materials)
+    linked = scene.rows.get(plan.ref)
+    if linked and linked["sender_id"] == scene.sender_id and not linked.get("bot_generated") and not quote:
+        materials[plan.ref] = linked["text"]
+    evidence = (text, quote, *materials.values())
+    if last and not quote:
+        evidence += (last,)
+    return ActionDecision("song", song_evidence=evidence)
 
 
 def resolve_song_request(ctx, decision, songs, stopped):
@@ -207,7 +237,8 @@ class Songbook:
 
     def respond(self, message, ctx, action, guard, send_guard, stopped):
         def reply(intent, facts, *, verbatim=()):
-            text = write_reply(ctx, message, intent=intent, facts=facts, verbatim=verbatim, delivery_guard=guard)
+            text = write_reply(ctx, message, intent=intent, facts=facts, verbatim=verbatim, delivery_guard=guard,
+                               timeout=SONG_TARGET_SECONDS)
             return text if text and ctx.reply(message, text, delivery_guard=send_guard) else ""
 
         def list_songs(intent, entries):

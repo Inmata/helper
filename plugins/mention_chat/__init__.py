@@ -15,7 +15,7 @@ from .conversation_frame import FrameCache, Plan, build_scene, has_anchor
 from .brief import read as decide_frame
 from .direct_address import directly_called, asks_for_silence, first_delivery, restricted_answer
 from wxbot_framework.integrations.reply_measure import emit
-from .song_request import named_song
+from .song_request import contextual_song, named_song
 from .song_request import SONG_CAPABILITY, Songbook, command_song, follow_song, nickname_call
 from .image_plan import ImageProfiles
 from .image_reply import EDIT_HINT, PROGRESS_WORDS, ImageReply
@@ -824,36 +824,17 @@ class Plugin:
                     if frame_plan.mode in ("text_input","field_input"):
                         self._answer_input(message,ctx,clean_query,frame_plan,snapshot,turns)
                         return
-                    if frame_plan.mode in ("song","edit","create","clarify"):
+                    if frame_plan.mode in ("song", "song_any", "song_list"):
+                        action = contextual_song(clean_query, frame_plan, scene, current_song, previous_song)
+                        self._deliver_song(message, ctx, clean_query, action, snapshot, ctx.personality(message), turns, 0)
+                        return
+                    if frame_plan.mode in ("edit","create","clarify"):
                         def reply_question(needed):
                             reply_in_voice(ctx, message, intent="只问一个澄清问题，不执行或许诺操作",
                                            facts={"需要澄清": needed},
                                            required=tuple(re.findall(r"《[^《》]{1,40}》", needed)),
                                            delivery_guard=lambda: self._delivery_guard(
                                                message, ctx.response_guard, snapshot, ctx.personality(message)))
-                        if frame_plan.mode=="song":
-                            target=current_song
-                            if not target:
-                                # An unambiguous catalog entity from this requester does not depend on a second relevance probability.
-                                selected=[t for _,t in frame_plan.materials]
-                                def known_titles(rows):
-                                    out=set()
-                                    for text in rows:
-                                        for term in (text.strip(" 。！？!?"),*re.findall(r"《([^《》]{1,80})》",text)):
-                                            match=named_song(term,catalog)
-                                            if match and any(track.matches(match.title,match.artist,match.version) for track in catalog):out.add(match.title)
-                                    return out
-                                names=known_titles(selected)
-                                if not names and frame_plan.ref:
-                                    linked=scene.rows.get(frame_plan.ref,{})
-                                    if linked.get("sender_id")==message.sender_id:names=known_titles([linked["text"]])
-                                if len(names)==1:target=named_song(next(iter(names)),catalog)
-                            if target:
-                                self._deliver_song(message,ctx,clean_query,target,snapshot,ctx.personality(message),turns,0)
-                            else:
-                                from .brief import question
-                                reply_question(question("ask_song",scene))
-                            return
                         if frame_plan.mode in ("edit","create"):
                             native_edit = frame_plan.quoted_image is not None
                             previous_prompt, recent = ("", False) if native_edit else self.image_reply.routing_history(message)

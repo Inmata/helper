@@ -18,7 +18,7 @@ SYSTEM = """用本群当前口吻，给眼前这位群友写一条短回复。
 
 
 def write_reply(ctx, message, *, intent, facts, verbatim=(), personality=None,
-                delivery_guard=None, required=(), commands=(), max_bytes=920):
+                delivery_guard=None, required=(), commands=(), max_bytes=920, timeout=6):
     """Return model-written prose followed by unchanged caller data, or no reply.
 
     The writer doesn't get the verbatim payload to regenerate it. A failed,
@@ -41,7 +41,7 @@ def write_reply(ctx, message, *, intent, facts, verbatim=(), personality=None,
         with guard():
             model = ctx.llm_for(message, personality=personality, for_reply=True)
         prose = _within(lambda: model.complete_text(
-            SYSTEM, json.dumps(payload, ensure_ascii=False), brief_persona=True, max_tokens=128), 6)
+            SYSTEM, json.dumps(payload, ensure_ascii=False), brief_persona=True, max_tokens=128), timeout)
         if not isinstance(prose, str):
             return ""
         prose = prose.strip()

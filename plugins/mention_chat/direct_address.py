@@ -1,13 +1,44 @@
 """A direct address establishes an audience, never ownership of an action."""
 import re
 from contextlib import contextmanager, nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from wxbot_framework.conversation.dialogue import Dialogue, SYSTEM
 from wxbot_framework.conversation.turns import turn_key
 from wxbot_framework.integrations.reply_budget import CURRENT
 from wxbot_framework.integrations.reply_measure import emit
 from wxbot_framework.messaging.mentions import strip_at_labels, typed_at, visible_at_labels
+
+
+@dataclass(frozen=True)
+class Address:
+    source: str | None = None
+    direct: bool = False
+    other_only: bool = False
+    shared: bool = False
+    bot_message: dict | None = None
+
+
+def address_for(plugin, message, source):
+    """Identify the audience once, before recovery, commands or media routing."""
+    from wxbot_framework.conversation.authorship import bot_quotation
+
+    members = plugin.members
+    targets = set(message.data.get("at_members") or ())
+    shared = members.account in targets and len(targets) > 1
+    quote = message.data.get("quote")
+    bot_message = None
+    if isinstance(quote, dict) and quote.get("svrid") and message.dispatch_sequence and plugin.contextual_routing:
+        bot_message = bot_quotation(members, message.chat_id, quote, members.message_id(message))
+        if source == "quote" and not bot_message:
+            source = "typed" if typed_at(message.text, plugin._bot_names(message.chat_id)) else None
+        elif bot_message and not source:
+            source = "quote"
+    called = source in ("structural", "typed") and directly_called(
+        message, source, plugin._bot_names(message.chat_id), members.account)
+    other_only = bool(targets and members.account not in targets) or (shared and not called)
+    direct = (called or bool(bot_message)) and not other_only
+    return Address(source, direct, other_only, shared, bot_message)
 
 
 def directly_called(message, source, names, account):

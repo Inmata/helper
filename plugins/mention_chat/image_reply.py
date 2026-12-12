@@ -779,8 +779,8 @@ class ImageReply:
             source_quote = message.data.get("quote") or {}
             current_image = RECENT_IMAGES.resolve_quote(ctx.members, message.chat_id, source_quote, snapshot.anchor_time,
                                                         message.received_at)
-            if not (current_image.bindable and current_image.native_id == image_quote.native_id
-                    and current_image.generation == image_quote.generation):
+            if not (current_image.native_id == image_quote.native_id and
+                    (image_quote.generation < 0 or current_image.generation == image_quote.generation)):
                 inform({"引用素材": current_image.fact if not current_image.bindable else "本次引用图已发生变化，未开始编辑"})
                 return
             if portrait_answer is not None:
@@ -799,7 +799,7 @@ class ImageReply:
         text = supplement or reference_text
         edit = mode == "edit" or bool((prior is None or quoted) and EDIT_HINT.search(text))
         mentioned_another = quoted and RECENT_REFERENCE.search(text)
-        if image_quote is not None and image_quote.record.sender == message.sender_id:
+        if current_image is not None and current_image.record and current_image.record.sender == message.sender_id:
             mentioned_another = mentioned_another and ADDITIONAL_REFERENCE.search(text)
         paired = bool(PAIR_HINT.search(text) or (FIRST_IMAGE.search(text) and SECOND_IMAGE.search(text))
                       or mentioned_another)
@@ -820,10 +820,10 @@ class ImageReply:
             candidates = RECENT_IMAGES.recent(message.chat_id, message.sender_id, before=message.received_at,
                                                within=120) if required_references == 2 or not quoted else ()
             if quoted:
-                RECENT_IMAGES.restore_sent(ctx.members, message.chat_id, quote=quote, source_id=ctx.members.message_id(message))
                 if current_image is not None:
-                    primary = current_image.record
+                    primary = current_image.record if current_image.bindable else None
                 else:
+                    RECENT_IMAGES.restore_sent(ctx.members, message.chat_id, quote=quote, source_id=ctx.members.message_id(message))
                     primary = RECENT_IMAGES.quoted(message.chat_id, svrid=quote.get("svrid") or "",
                                                    md5=quote.get("image_md5") or "", members=ctx.members)
                 missing_reference = primary is None
@@ -936,7 +936,7 @@ class ImageReply:
             return
         ctx.logger.info("生图入队：消息=%s 原消息=%s task=%s mode=%s", snapshot.anchor_id, job.source_id, job.filename, mode)
         self._queue.put(job)
-        if prior is None:
+        if prior is None and not (current_image is not None and missing_reference):
             receipt_deadline = message.received_at + RECEIPT_SECONDS
             if queued:
                 self._notify(job, message, ctx, {"生图受理": "已接单，前面还有生图任务"}, stages=("queued",),

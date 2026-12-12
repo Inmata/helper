@@ -56,6 +56,7 @@ class Models:
         self.tasks = []
         self.needs_input = {"测试", "旧任务", "新任务"}
         self.route_to_legacy = False
+        self.frame_answers = {}
 
     def complete_json(self, system, user, **kwargs):
         facts = json.loads(user)
@@ -91,7 +92,7 @@ class Models:
         prefs = ("silent", "none", "no", "absent", "other")
         scores = {}
         for key, (_, options) in questions.items():
-            chosen = next((v for v in prefs if v in options), next(iter(options)))
+            chosen = self.frame_answers.get(key) or next((v for v in prefs if v in options), next(iter(options)))
             if key == "next" and self.route_to_legacy and "legacy" in options:
                 chosen = "legacy"
             scores[key] = {v: (0.99 if v == chosen else 0.01) for v in options}

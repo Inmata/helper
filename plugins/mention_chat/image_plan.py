@@ -286,8 +286,12 @@ def prepare_image(ctx, message, snapshot, sources, references, guard, profiles, 
             paths, names, guide, question = binding
             if question:
                 return None, question
-            plan = ImagePlan(guide + request.strip(), paths, edit or bool(job.base_reference))
-            return profiles.portraits.apply(plan, names, request=request)
+            if not (missing_reference and sources["本条直接引用群图"]):
+                plan = ImagePlan(guide + request.strip(), paths, edit or bool(job.base_reference))
+                return profiles.portraits.apply(plan, names, request=request)
+    if missing_reference and sources["本条直接引用群图"]:
+        # Missing quote: keep any role-specific clarification, but never substitute a local file.
+        return None, _reference_question(True, required_references, references)
     if sources["正文指定上图"] and not additions and not sources["本轮承接的上次绘图要求"]:
         if not references:
             return None, "我没找到你说的上图，能引用那张图再发一次吗？"

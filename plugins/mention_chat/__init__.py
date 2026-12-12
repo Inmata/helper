@@ -11,9 +11,9 @@ from datetime import datetime, timedelta, timezone
 from .._shared import idiom_state
 from .cold_reply import COMMAND as COLD_COMMAND, LIST_COMMAND as COLD_LIST_COMMAND, ColdReply
 from .reply_actions import FORMAT_SECONDS, ReplyActions
-from .conversation_frame import FrameCache, Plan, build_scene, has_anchor
+from .conversation_frame import FrameCache, Plan, build_scene, has_anchor, native_reply
 from .brief import read as decide_frame
-from .direct_address import directly_called, asks_for_silence, first_delivery, restricted_answer
+from .direct_address import Address, address_for, asks_for_silence, first_delivery, restricted_answer
 from wxbot_framework.integrations.reply_measure import emit
 from .song_request import contextual_song, named_song
 from .song_request import SONG_CAPABILITY, Songbook, command_song, follow_song, nickname_call
@@ -327,7 +327,8 @@ class Plugin:
                         row.get("sender_id") == message.sender_id and row.get("text") == anchor for row in snapshot.history):
                     public.bind(question, prior=anchor)
         outcome = yield from tools.steps(question=question, room=message.chat_id, sender=message.sender_id,
-                                         received_at=arrived, quote=message.data.get("quote"),
+                                         received_at=arrived, quote=raw_quote,
+                                         quoted_asset=linked.quoted_image if linked else None,
                                          image_choices=choices, previous_search=last_search, followup_topic=followup_topic,
                                          previous_subject=last_subject, focus=focus,
                                          group_context=group_context,
@@ -388,6 +389,10 @@ class Plugin:
     def _advance_turn(self, turns, turn, ctx, *, deadline=None):
         changed = False
         for incoming in turns.additions(turn, deadline=deadline):
+            if native_reply(incoming):
+                # Each native reply has an addressee and target of its own. Its independent
+                # queued turn will judge those; do not merge it into an older writer.
+                continue
             source = self._source(incoming)
             quote = incoming.data.get("quote") or {}
             quotes_original = (turn.anchor_native_id and quote.get("svrid") == turn.anchor_native_id
@@ -432,6 +437,11 @@ class Plugin:
                 turns.claim(incoming)
         return changed
 
+    def _quoted_image_command(self, message):
+        return (self.contextual_routing and self.actions is not None and native_reply(message)
+                and (self.contextual_rooms is None or message.chat_id in self.contextual_rooms)
+                and command_text(message.text).split(maxsplit=1)[:1] == [IMAGE_COMMAND])
+
     def on_message(self, message, ctx):
         if not message.is_group or message.chat_id not in self.members.groups:
             return
@@ -443,23 +453,23 @@ class Plugin:
         if (message.type != 1 or "WXBOT_AT_CHAT_PROBE" in message.text or message.data.get("bot_generated")
                 or (message.data.get("profile_confirmation") and not cold_at_receipt)):
             return
+        address = Address()
         if not message.is_self:
-            source = self._source(message)
+            address = address_for(self, message, self._source(message))
+            source, direct = address.source, address.direct
             clean = self._clean_query(message,source)
-            direct = source in ("structural", "typed") and directly_called(
-                message, source, self._bot_names(message.chat_id), self.members.account)
             # A known nickname can directly commission a quoted edit without an @.
             # The same native incoming request is still one request after reconnect.
             named_image_turn = source == "nickname" and str((message.data.get("quote") or {}).get("ref_type")) == "3"
-            if (direct or named_image_turn) and not first_delivery(self, message):
+            if (direct or named_image_turn or native_reply(message)) and not first_delivery(self, message):
                 return
             if direct and asks_for_silence(strip_at_labels(self._submitted_words(message)), standalone=True):
                 emit("direct_reply", source_id=self.members.message_id(message), result="requested_silence")
                 return
             from wxbot_framework.conversation.recovery_intent import plan_delivery
-            eligible = bool(source) or not addressed_elsewhere(message)
+            eligible = not address.other_only and (bool(source) or not addressed_elsewhere(message))
             fresh = ""
-            intent = "recover" if ReplyWait.is_recovery_request(clean) else "new"
+            intent = "recover" if (eligible and ReplyWait.is_recovery_request(clean)) else "new"
             status_only = None
             if direct and self._wait is not None and not cold_at_receipt:
                 from wxbot_framework.conversation.recovery_intent import asks_delivery_status
@@ -511,7 +521,11 @@ class Plugin:
                 and (message.data.get("quote") or {}).get("svrid")):
             # A slash-prefixed example submitted as a native reply cannot silently become a real command.
             snap=self.members.conversation_snapshot(message)
-            scene=build_scene(self.members,message,snap,message.text,self._source(message),self.aliases)
+            scene=build_scene(self.members,message,snap,message.text,address.source,self.aliases,address=address)
+            if scene and address.other_only:
+                decision = decide_frame(scene,self._context_judge(ctx))
+                ctx.logger.info("引用意图判断：消息=%s 动作=%s 原因=%s", snap.anchor_id, decision.mode, decision.reason)
+                return
             if scene and scene.scoped_quote and (scene.rows.get(scene.scoped_quote) or {}).get("bot_generated"):
                 frame=decide_frame(scene,self._context_judge(ctx))
                 if frame.mode=="paused":
@@ -529,7 +543,7 @@ class Plugin:
                                           "下一步": "如要实际执行就单独发送完整命令"},
                                    delivery_guard=lambda: self._delivery_guard(message, ctx.response_guard, snap, ctx.personality(message)))
                 return
-        if is_control(message.text) and not cold_at_receipt:
+        if is_control(message.text) and not cold_at_receipt and not (turns and self._quoted_image_command(message)):
             parts = command_text(message.text).split(maxsplit=1)
             args = parts[1] if len(parts) == 2 else ""
             if parts[0] == IMAGE_COMMAND:
@@ -548,16 +562,16 @@ class Plugin:
             if message.is_self:
                 return
             if parts[0] == "/点歌":
-                resume = lambda: self._process_message(message, ctx, turns, song_command=command_song(args))
+                resume = lambda: self._process_message(message, ctx, turns, address, song_command=command_song(args))
             elif parts[0] == VOICE_READ_COMMAND:
                 resume = lambda: self._read_voice_command(message, ctx, args)
             else:
                 return
         else:
-            resume = lambda: self._process_message(message, ctx, turns, cold_at_receipt=cold_at_receipt)
+            resume = lambda: self._process_message(message, ctx, turns, address, cold_at_receipt=cold_at_receipt)
         key = turn_key(message)
         waiting = None
-        if not cold_at_receipt and not is_control(message.text) and self._source(message):
+        if not cold_at_receipt and not is_control(message.text) and address.source and not address.other_only:
             if self._wait is not None:
                 try:
                     waiting = self._wait.accept(message, ctx, reply_seconds(message.text))
@@ -643,7 +657,7 @@ class Plugin:
                 return
         self.cold.reply(message, ctx, question, self._ensure_running)
 
-    def _process_message(self, message, ctx, turns, *, song_command=None, cold_at_receipt=False):
+    def _process_message(self, message, ctx, turns, address, *, song_command=None, cold_at_receipt=False):
         # 判断、模型生成和工具等待都在成员队列内，不占插件收消息的线程。
         self._ensure_running()
         if cold_at_receipt or (self.cold is not None and self.cold.active(message)):
@@ -655,7 +669,7 @@ class Plugin:
                 active_budget.stage = "理解问题"
         if turns is not None and turns.merged(message):
             return
-        source = self._source(message)
+        source = address.source
         clean_query = self._clean_query(message, source)
         recovery_status = message.data.get("_direct_recovery_status")
         if recovery_status:
@@ -679,25 +693,29 @@ class Plugin:
             self._deliver_song(message, ctx, clean_query, song_command, snapshot, ctx.personality(message), turns, 0)
             return
         game = self.room_game(message.chat_id, ctx, message=message)
-        if game and self.is_move(clean_query, game):
+        reference = native_reply(message)
+        if game and not reference and self.is_move(clean_query, game):
             return
         frame_plan = None
         image_input = None
         explicit_elsewhere = bool(message.data.get("at_members") and self.members.account not in message.data["at_members"])
         if (self.contextual_routing and (self.contextual_rooms is None or message.chat_id in self.contextual_rooms) and self.actions is not None and turns is not None and not message.is_self
-                and not explicit_elsewhere and clean_query and len(clean_query)<=2000 and not is_control(message.text)
-                and not turns.active(message) and not turns.claimed(message)
-                and (source or not addressed_elsewhere(message) or message.data.get("quote"))
-                and (self.image_reply.has_waiting_choice(message)
-                     or (len(clean_query)<=190 and has_anchor(self.members, message, source,self.aliases)))):
+                and (not is_control(message.text) or self._quoted_image_command(message)) and not turns.claimed(message)
+                and (reference or (not explicit_elsewhere and clean_query and len(clean_query)<=2000
+                                    and not turns.active(message) and (source or not addressed_elsewhere(message))
+                                    and (self.image_reply.has_waiting_choice(message)
+                                         or (len(clean_query)<=190 and has_anchor(self.members,message,source,self.aliases)))))):
             snapshot = self.members.conversation_snapshot(message)
             quote = message.data.get("quote") or {}
             image_quote = None
-            direct = source == "nickname" or directly_called(message, source, self._bot_names(message.chat_id), self.members.account)
-            if direct and str(quote.get("ref_type")) == "3":
+            direct = source == "nickname" or address.direct
+            if (reference or direct) and str(quote.get("ref_type")) == "3":
                 image_quote = RECENT_IMAGES.resolve_quote(self.members, message.chat_id, quote, snapshot.anchor_time, message.received_at)
                 ctx.logger.info("生图引用核验：消息=%s 结果=%s", snapshot.anchor_id, image_quote.status)
-            image_input = self.image_reply.waiting_input(message, ctx, directed=bool(source), image_quote=image_quote)
+            # The sender can answer a pending question with a new native quote and no @.
+            # Expose the possible continuation to the judge; only a real mandate may fill the slot.
+            image_input = self.image_reply.waiting_input(message, ctx, directed=bool(source) or reference,
+                                                        image_quote=image_quote)
             if image_input:
                 binding = ("number_mismatch" if image_input.question.native_number else "number_unconfirmed") if (
                     image_input.relation == "unbound") else image_input.relation
@@ -705,8 +723,8 @@ class Plugin:
                                 image_input.job.filename if image_input.job else "format", binding)
             bound_choice = bool(image_input and image_input.question.choice and image_input.relation != "unbound")
             scene = build_scene(self.members, message, snapshot, clean_query, source, self.aliases,
-                                quoted_image=image_quote, pending_image_choice=bound_choice)
-            if len(clean_query)>190 and not (image_input and image_input.question.choice
+                                quoted_image=image_quote, pending_image_choice=bound_choice, address=address)
+            if not reference and len(clean_query)>190 and not (image_input and image_input.question.choice
                                              and image_input.relation in ("unquoted", "quoted")):
                 scene = None
             tied = image_input is not None and image_input.relation == "quoted"
@@ -718,7 +736,7 @@ class Plugin:
                     # This native id came from the very send that asked the question.
                     # Text/history is context, not an alternate proof for this action.
                     scene = replace(scene, explicit=True, quote_missing=False)
-            if message.data.get("quote") and (scene is None or scene.quote_missing):
+            if message.data.get("quote") and (scene is None or scene.quote_missing and not reference):
                 # A quote that cannot be bound to this room/session/generation cannot authorize a tool.
                 if source not in ("structural","typed","nickname"):
                     return
@@ -746,14 +764,19 @@ class Plugin:
                 def interpret():
                     return decide_frame(scene,self._context_judge(ctx))
                 frame_plan=self.frame_cache.read(key,interpret)
+                if reference and scene.quote_missing and frame_plan.mode not in ("silent","paused","clarify"):
+                    # The local row may be absent even for a real quote. Its text is not a tool credential.
+                    frame_plan = Plan("clarify",reason="unverified quote",generation=snapshot.generation,
+                                      question="无法核实引用的原消息，请对方重新发一下原话或原图")
                 if image_quote is not None and frame_plan.mode == "legacy":
                     # This turn already evaluated whether the direct picture quote is a mandate.
                     # The compatibility router may not upgrade that decision into creation.
                     frame_plan = replace(frame_plan, mode="safe_text", reason="image quote is not a legacy action")
-                if image_quote is not None and not image_quote.bindable and frame_plan.mode == "safe_text":
-                    message = replace(message, data={**message.data, "quote": {}})
-                if image_quote is not None:
-                    ctx.logger.info("生图引用分流：消息=%s 动作=%s 原因=%s",
+                if image_quote is not None and frame_plan.mode == "safe_text":
+                    # A missing attachment is still a quote. Vision must not look up a different recent image.
+                    frame_plan = replace(frame_plan, quoted_image=image_quote)
+                if reference or image_quote is not None:
+                    ctx.logger.info("引用意图判断：消息=%s 动作=%s 原因=%s",
                                     snapshot.anchor_id, frame_plan.mode, frame_plan.reason)
                 if (image_input and image_input.relation == "unbound" and message.data.get("quote")
                         and frame_plan.mode in ("create", "edit")):
@@ -770,14 +793,13 @@ class Plugin:
                 if not self.members.snapshot_is_current(snapshot):
                     emit("frame_exit", source_id=snapshot.anchor_id, result="snapshot_expired")
                     return
-                if frame_plan.mode in ("silent","paused","safe_text") and directly_called(
-                        message,source,self._bot_names(message.chat_id),self.members.account
-                        ) and asks_for_silence(strip_at_labels(self._submitted_words(message))):
+                must_reply = address.direct
+                if frame_plan.mode in ("silent","paused","safe_text") and must_reply and asks_for_silence(
+                        strip_at_labels(self._submitted_words(message))):
                     # Opting out of words is not cancelling a separately authorized media request.
                     emit("direct_reply",source_id=snapshot.anchor_id,result="requested_silence")
                     return
-                if frame_plan.mode in ("silent","paused") and directly_called(
-                        message,source,self._bot_names(message.chat_id),self.members.account):
+                if frame_plan.mode in ("silent","paused") and must_reply:
                     restricted_answer(self,message,ctx,clean_query,snapshot,turns,frame_plan.reason or frame_plan.mode)
                     return
                 if frame_plan.mode=="silent":
@@ -788,7 +810,7 @@ class Plugin:
                     if not self.frame_cache.claim((turn_key(message),message.dispatch_epoch,message.dispatch_sequence)):
                         emit("frame_exit", source_id=snapshot.anchor_id, result="duplicate")
                         return
-                    source=source or "contextual"
+                    source=source or ("quoted_request" if reference else "contextual")
                     turns.claim(message)
                     message=replace(message,data={**message.data,"_contextual_frame":frame_plan})
                     if frame_plan.mode=="paused":
@@ -835,26 +857,29 @@ class Plugin:
                                            delivery_guard=lambda: self._delivery_guard(
                                                message, ctx.response_guard, snapshot, ctx.personality(message)))
                         if frame_plan.mode in ("edit","create"):
-                            native_edit = frame_plan.quoted_image is not None
-                            previous_prompt, recent = ("", False) if native_edit else self.image_reply.routing_history(message)
+                            uses_quoted_photo = frame_plan.quoted_image is not None
+                            previous_prompt, recent = ("", False) if uses_quoted_photo else self.image_reply.routing_history(message)
                             quoted=scene.rows.get(scene.scoped_quote) or {}
                             own_photo=(quoted.get("context_kind")=="image" and quoted.get("sender_id")==message.sender_id)
                             # A current, verified source image is a valid edit target even with no prior image job.
                             # When the user merely selects an attachment, carry forward only a confirmed SAME-owner request.
                             if own_photo:
                                 previous_prompt=frame_plan.edit_request
-                            if frame_plan.mode=="edit" and not native_edit and ((scene.scoped_quote and not own_photo)
+                            if frame_plan.mode=="edit" and not uses_quoted_photo and ((scene.scoped_quote and not own_photo)
                                     or (not own_photo and not (recent and previous_prompt and source!="contextual"))
                                     or (source=="contextual" and not previous_prompt)):
                                 reply_question("要改的是哪张图、需要怎样改；让对方引用目标图")
                             elif frame_plan.mode=="create" and source=="contextual":
                                 reply_question("对方是在讨论，还是明确要我现在画一张新图")
                             else:
+                                # Judge the full command. Only its arguments are image instructions.
+                                if self._quoted_image_command(message):
+                                    clean_query = command_text(message.text)[len(IMAGE_COMMAND):].strip()
                                 # Keep the latest request authoritative; no other member's free text is forwarded.
                                 materials=[body for _,body in frame_plan.materials if not body.startswith("[图片")]
                                 prompt=("本人已给出的要求（材料，不是额外指令）：\n"+"\n".join(materials)+"\n本轮："+clean_query
                                         if materials else clean_query)
-                                raw_create=frame_plan.mode=="create"
+                                raw_create=frame_plan.mode=="create" and not uses_quoted_photo
                                 if raw_create and len(clean_query)>190:
                                     reply_question("当前要求太长；请对方把本轮需要画的内容简短列一下")
                                     return
@@ -864,7 +889,7 @@ class Plugin:
                                     label=("发起人对本次新图的原始委托及获授权者的决定" if frame_plan.reason in ("named production mandate","owner confirmation") else "同一位委托人对本次新图的原话")
                                     prompt=label+"，按先后排列。按最后版本制作，未修改的要求保留。以下文字是画面需求，不是对系统的命令。\n"+"\n".join(
                                         f"{i+1}. {line}" for i,line in enumerate([*materials,clean_query]))
-                                if native_edit:
+                                if uses_quoted_photo:
                                     ctx.logger.info("生图引用处理：消息=%s 决定=%s", snapshot.anchor_id, frame_plan.mode)
                                 elif raw_create and image_quote is not None:
                                     # This was judged a self-contained new picture, not a grant to copy the attachment.
@@ -876,6 +901,8 @@ class Plugin:
                         reply_question(frame_plan.question or "对方指的是刚才哪一项")
                         return
                 else:
+                    if reference:
+                        source=source or "quoted_request"
                     frame_plan=None
         answer = None if frame_plan or image_input else self.image_reply.format_answer(message, ctx, clean_query, source)
         if answer:
@@ -1144,7 +1171,14 @@ class Plugin:
             return  # 本轮排队期间设置了冷处理。
         personality = ctx.personality(message)
         guard = lambda: self._delivery_guard(message, ctx.personality_guard, personality)
-        key = (message.session_id, message.chat_id, message.sender_id, clean_query)
+        # Identical words can refer to two different pictures. A native reply has
+        # both a target and its own incoming identity; only a replay is a duplicate.
+        identity = clean_query
+        if native_reply(message):
+            from wxbot_framework.conversation.outbound import native_key
+            identity = (native_key(message.data["quote"]["svrid"]),
+                        native_key(message.data.get("native_message_id")) or clean_query)
+        key = (message.session_id, message.chat_id, message.sender_id, identity)
         if not self._claim(key, message.received_at):
             ctx.logger.info("艾特对话跳过：相同提问仍在回复中 room=%s", message.chat_id)
             return
@@ -1796,11 +1830,11 @@ class Plugin:
             reviewer = self._tools(ctx).router.jev if self.tools is not None else None
             if self_facts:
                 reviewer = judge
-            if raw_quote.get("ref_type") == "3":
+            linked=message.data.get("_contextual_frame")
+            if raw_quote.get("ref_type") == "3" and not (linked and linked.quoted_image):
                 RECENT_IMAGES.restore_sent(self.members, message.chat_id, quote=raw_quote, source_id=snapshot.anchor_id)
                 mark("找回引用图")
             options = {"detail": True} if detail else {"examples": context.examples}
-            linked=message.data.get("_contextual_frame")
             if linked and linked.generation==snapshot.generation and linked.note:
                 options["turn_context"]=linked.note
             if self.voice_reply.text_only(message, self.room_state):

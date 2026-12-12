@@ -170,6 +170,16 @@ class QuotedImageContracts(TestCase):
         self.assertRegex(self.reply_text(), r"原图|底图")
         self.assertNotRegex(self.reply_text(), r"没有.*工具")
 
+    def test_a_material_resolver_cannot_substitute_a_missing_native_quote(self):
+        other = self.picture(OTHER)
+        # Even an otherwise complete plan must not backfill the missing native original.
+        with patch("plugins.mention_chat.image_plan.resolve_materials",
+                   return_value=((str(other),), (), "误选附近的图", "")):
+            self.native_quote("把这张图的背景改成绿色")
+        self.assertFalse(self.assets())
+        self.assertEqual(len(self.f.backend.texts), 1)
+        self.assertRegex(self.reply_text(), "原图|底图")
+
     def test_a_picture_quote_can_request_an_explanation_without_an_edit(self):
         self.route = "text"
         self.picture()

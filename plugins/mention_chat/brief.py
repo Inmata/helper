@@ -121,7 +121,7 @@ def read(scene,judge):
     picture_answer = bool(pending and scene.quoted_image is not None)
     offered = pending.get("可选操作") if pending and not picture_answer else None
     if competing:
-        if not offered:
+        if not offered and not scene.native_reply:
             return ret("silent", why="other conversation")
         state["并行对话"] = ("也有真人在问发起人。按当前原话判断答的是哪一个。"
                          "只有明确在回答生图追问才执行；没引用不等于回答真人。")
@@ -140,6 +140,12 @@ def read(scene,judge):
         'ref':('哪条是本轮所承接的实际答复、问题或内容？机器人自己给出的答复也可以。若指向明确的原生回复，以该引用为准。',{**quote_targets,'none':'独立新请求、没有或无法指认。'}),
         'authority':('只供点歌与修改现有照片的原路径核对，不是新画动作的第二道许可。核对是否委托这些操作。目标未知不等于没委托。停止、撤回、仅讨论或把指令当素材不授权。当前有新的明确委托才可恢复已撤销任务。',
         {'yes':'本人明确委托实际完成本轮动作，或是向机器人的追问提供执行所需缺项。','no':'现在不应实际执行：已停止、只讨论、询问方法、把命令当素材、或在与真人交流。'})}
+    if scene.native_reply and (not exp or scene.human_at):
+        qs['quote_audience']=('是谁应该接本次发言？引用是一条材料线索，不要求再写@。只看本轮及有效上下文：'
+                              '向机器人交代一句能独立理解的改图要求（如指定改哪处、怎么改）不必报名字；'
+                              '明确找其他人、自己评价效果、转述别人的要求，不是委托机器人做事。',
+                              {'ambient':'和真人说话、旁评或没有证据要机器人回应。',
+                               'bot':'确实在问机器人、要求它办事，或给它的任务补材料。'})
     if offered:
         qs.update(image_choice.questions_for(offered))
     if pending:
@@ -164,7 +170,7 @@ def read(scene,judge):
     other_authority_failed = False
     try:agreement=None if tied or competing else previous_agreement(scene,judge)
     except (ValueError,KeyError,IndexError,TypeError,AttributeError,OSError,RuntimeError):
-        if not offered:
+        if not offered and not scene.native_reply:
             return ret('paused' if exp else 'silent',why='authority unavailable')
         agreement, other_authority_failed = None, True
     if agreement and agreement[0]=='words' and agreement[3]:
@@ -177,6 +183,14 @@ def read(scene,judge):
     qs['source']=('若这次是新画，制作它需要什么来源？只看新图需要的素材，已取消的旧单不算。',{'present':'仅凭当前正文和上述同一任务原话即可画，不需要找人名档案、照片、未给材料或外部资料。','asset':'要求利用现有图、照片、档案人物、群体成员、外部资料或缺少所指材料，不能当纯描述从零画。'})
     try:
         v=judge.choices(state,qs,timeout=2.5)
+        if scene.human_at and scene.native_reply:
+            return ret("silent", why="quote addresses another member")
+        if 'quote_audience' in qs:
+            audience, score, _ = top(v, 'quote_audience')
+            if audience != 'bot' or score <= .5:
+                return ret('silent', why='quote not addressed to bot')
+            exp = True  # Interpreted audience; all action, asset and ownership checks still apply.
+            competing = False
         mode,p,gap=top(v,'next');auth,ap,am=top(v,'authority')
         rid,rp,rm=top(v,'ref') if 'ref' in qs else ('none',0,0)
         ref=qid or (int(rid) if rid.isdigit() and rp>=.5 and rm>=.11 else 0)
@@ -192,6 +206,8 @@ def read(scene,judge):
                 return ret("paused" if exp else "silent", why="authority unavailable", image_choice_audit=decision)
             if "画图追问的完整本轮原话" in state:
                 return ret("legacy", why="long text outside image choice", image_choice_audit=decision)
+        if other_authority_failed:
+            return ret('paused' if exp else 'silent', why='authority unavailable')
         if pending and mode in IMAGE_NEXT:
             if (picture_answer and mode in ("image_provide", "image_revise_sources",
                                            "image_new", "image_replace", "image_picture")
@@ -253,6 +269,9 @@ def read(scene,judge):
             if not qid or scene.rows[qid].get('bot_generated'):
                 return ret('safe_text',ref=scene.awaiting or ref,why='authorized text contribution')
     if mode=='silent':return ret('silent',why='not addressed')
+    if scene.native_reply and scene.quote_missing:
+        return ret('clarify' if exp else 'silent', why='unverified quote',
+                   ask='原引用内容没能核实；请对方把那段原话或原图重新发一下，不要猜内容')
     if not exp and not (ref or scene.owner_ties or scene.awaiting):return ret('silent',why='unanchored')
     if exp and not pending and state["本轮明确引用"] == "无" and mode in ("song", "song_any", "ask_song", "song_list"):
         direct = direct_song_mode(state["当前正文"])

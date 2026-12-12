@@ -30,6 +30,7 @@ class QuotedImageContracts(TestCase):
         self.sequence = 3300
         self.route, self.mandate, self.legacy_votes = "edit", True, False
         self.plan_calls = []
+        self.quote_audience = "bot"
         original_choice = self.f.ctx._jev.choices
         original_noul = self.f.ctx._jev.noul
 
@@ -38,6 +39,9 @@ class QuotedImageContracts(TestCase):
                 self.plan_calls.append(state)
                 case.route = self.route
                 answer = original_choice(state, questions, **options)
+                if "quote_audience" in questions:
+                    answer["quote_audience"] = {name: float(name == self.quote_audience)
+                                                for name in questions["quote_audience"][1]}
                 if not self.mandate and "authority" in answer:
                     answer["authority"] = {"yes": 0.01, "no": 0.99}
                 return answer
@@ -119,6 +123,134 @@ class QuotedImageContracts(TestCase):
     def reply_text(self):
         return " ".join(text for _, text in self.f.backend.texts)
 
+    def native_quote(self, words, *, owner=B, number=BASE, mentioned="", ref_type=3):
+        from xml.sax.saxutils import escape
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "native"), *sys.path]):
+            from filehelper_service import ReceivedMediaMessageV5
+            from text_service import NativeTextService
+        service = NativeTextService(pid=123)
+        service.router.set_account(BOT)
+        payload = (f"{A}:\n<msg><appmsg><type>57</type><title>{escape(words)}</title>"
+                   f"<refermsg><type>{ref_type}</type><svrid>{number}</svrid><fromusr>{ROOM}</fromusr>"
+                   f"<chatusr>{owner}</chatusr><content>&lt;msg&gt;&lt;img md5=&quot;{DIGEST}&quot;/&gt;&lt;/msg&gt;"
+                   "</content></refermsg></appmsg></msg>").encode()
+        seq = self.sequence_next()
+        source = (f"<msgsource><atuserlist>{mentioned}</atuserlist></msgsource>".encode() if mentioned else b"")
+        packet = ReceivedMediaMessageV5(type=49, sequence=seq, sender=ROOM.encode(), receiver=BOT.encode(),
+                                        native_message_id=7483257944120080000 + seq,
+                                        mention_source=source, payload_size=len(payload))
+        packet.payload[:len(payload)] = payload
+        request = Message.from_native(11046, service._map_message(packet), self.f.backend.session_id)
+        self.case.ingress.submit(request)
+        self.f.wait_done()
+        return request
+
+    def test_outer_wechat_quote_without_at_edits_the_exact_source_once(self):
+        image = self.picture()
+        self.picture(OTHER)
+        portrait = self.f.portrait(self.f.knowledge.entity(ROOM, "于先泽", pinned=True))
+        self.case.portrait_roles["于先泽"] = "portrait"
+        req = self.native_quote("右边人脸也换成于先泽表情不变")
+        self.case.ingress.submit(replace(req, sequence=req.sequence + 1))
+        self.f.wait_done()
+        self.assertEqual(len(self.plan_calls), 1)
+        self.assertEqual([{str(image), str(portrait)}], self.assets())
+        self.assertIn("表情不变", self.case.draws[0][0])
+        self.assertEqual(len(self.f.backend.images), 1)
+
+    def test_outer_wechat_quote_missing_file_is_judged_and_asks_for_original(self):
+        self.picture(OTHER)  # identical digest: never silently use the nearby image
+        self.native_quote("右边人脸也换成于先泽表情不变")
+        self.assertEqual(len(self.plan_calls), 1)
+        self.assertEqual([], self.assets())
+        self.assertEqual(len(self.f.backend.texts), 1)
+        self.assertRegex(self.reply_text(), r"原图|底图")
+        self.assertNotRegex(self.reply_text(), r"没有.*工具")
+
+    def test_a_picture_quote_can_request_an_explanation_without_an_edit(self):
+        self.route = "text"
+        self.picture()
+        self.ask("这张要怎么换脸？只教我步骤", at=False)
+        self.assertEqual(len(self.plan_calls), 1)
+        self.assertIn("可以先只调背景色", self.reply_text())
+        self.assertFalse(self.assets())
+
+    def test_even_a_quote_tagging_only_another_human_is_judged_not_executed(self):
+        self.picture()
+        self.native_quote("@小周 请把右边那个人换一下，改好发我", mentioned="wxid_other_recipient")
+        self.assertEqual(len(self.plan_calls), 1)
+        self.assertFalse(self.assets())
+        self.assertFalse(self.f.backend.texts)
+
+    def test_long_quote_is_judged_with_the_final_qualification_intact(self):
+        self.picture()
+        self.route = "text"
+        ending = "不要动手，我想听原理。"
+        self.ask("先说说照片的背景、构图和光线。" * 145 + ending, at=False)
+        self.assertEqual(len(self.plan_calls), 1)
+        self.assertIn(ending, self.plan_calls[0]["当前正文"])
+        self.assertFalse(self.assets())
+        self.assertTrue(self.f.backend.texts)
+
+    def test_unknown_text_quote_still_decides_without_inventing_a_source(self):
+        self.route = "text"
+        self.native_quote("刚才那句话具体指什么？", ref_type=1)
+        self.assertEqual(len(self.plan_calls), 1)
+        self.assertFalse(self.assets())
+        self.assertTrue(self.f.backend.texts)
+
+    def test_human_conversation_quote_can_remain_silent_after_judgment(self):
+        self.quote_audience = "ambient"
+        self.native_quote("我下班就到，你们在哪儿等？", ref_type=1)
+        self.assertEqual(len(self.plan_calls), 1)
+        self.assertFalse(self.f.backend.texts)
+        self.assertFalse(self.assets())
+
+    def confirmed_bot_words(self):
+        from time import monotonic
+        from wxbot_framework.messaging.text_receipts import RecentTextSubmissions
+        words = "这张图有两个相似的标志。"
+        p = self.f.root / "test-send.json"
+        receipts = RecentTextSubmissions()
+        ticket = receipts.add(ROOM, words, [], monotonic(), {
+            "success": True, "report_path": str(p), "report": {"local_id": 39421}
+        }, watch_server=True, preserve_report=True)
+        with patch.object(self.f.backend, "send_text", return_value=ticket):
+            self.assertTrue(self.f.ctx.reply(self.f.message("这张图怎么样？", sender=A), words))
+        p.with_name(p.name + ".server.json").write_text(json.dumps({"local_id": 39421, "server_id": BASE}))
+        receipts.check_reports(force=True)
+        self.assertEqual(self.f.members.context_text(ROOM, BASE), words)
+
+    def test_confirmed_bot_quote_gets_one_reply_even_if_judged_silent(self):
+        self.confirmed_bot_words()
+        self.route = "silent"
+        req = self.native_quote("你刚说的第二个标志指哪个？", owner=BOT, ref_type=1)
+        self.case.ingress.submit(replace(req, sequence=req.sequence + 20))
+        self.f.wait_done()
+        self.assertEqual(len(self.plan_calls), 1)
+        self.assertEqual(len(self.f.backend.texts), 1)
+        self.assertFalse(self.assets())
+
+    def test_confirmed_bot_quote_decision_outage_still_gets_one_text(self):
+        self.confirmed_bot_words()
+        with patch.object(self.f.ctx._jev, "choices", side_effect=RuntimeError("offline decision unavailable")):
+            self.native_quote("你刚说的第二个标志指哪个？", owner=BOT, ref_type=1)
+        self.assertEqual(len(self.f.backend.texts), 1)
+        self.assertFalse(self.assets())
+
+    def test_quoted_bot_can_still_be_told_not_to_answer(self):
+        self.confirmed_bot_words()
+        self.route = "silent"
+        self.native_quote("不用回了", owner=BOT, ref_type=1)
+        self.assertFalse(self.f.backend.texts)
+        self.assertFalse(self.assets())
+
+    def test_literal_quotation_is_not_a_wechat_reply(self):
+        self.f.members.clear(ROOM)
+        self.ask("引用：右边人脸也换成于先泽表情不变", with_quote=False, at=False)
+        self.assertEqual([], self.plan_calls)
+        self.assertFalse(self.assets())
+
     def test_another_members_exact_quoted_image_and_named_archive_face_are_the_two_inputs(self):
         original = self.picture()
         self.picture(OTHER)  # newer *different* message with same fingerprint
@@ -182,6 +314,7 @@ class QuotedImageContracts(TestCase):
     def test_merged_forward_and_unaddressed_group_conversation_are_not_edit_requests(self):
         self.picture()
         self.ask("把里面那张改成冷色", ref_type="49")
+        self.quote_audience = "ambient"  # The edit vote alone cannot turn a comment into a commission.
         self.ask("这张背景改白会更好", at=False, at_sender="wxid_ambient")
         self.assertEqual([], self.assets())
 

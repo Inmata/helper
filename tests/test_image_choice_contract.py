@@ -28,8 +28,7 @@ class ImageChoiceContractTests(unittest.TestCase):
         self.fail_ordinary_routing = False
         self.candidate = VOICE
         self.valid_candidate = True
-        self.mixed_excerpt = ""
-        self.old_scores = {"image_delegate": .68, "image_portrait_fiction": .30, "silent": .02}
+        self.aside = ""
         self.old_choices = self.f.ctx._jev.choices
         self.f.ctx._jev.choices = self.judge
         self.old_check = self.f.ctx._jev.noul
@@ -62,8 +61,9 @@ class ImageChoiceContractTests(unittest.TestCase):
         for key, (_, options) in questions.items():
             if key == "任务范围" and "plan" in options:
                 result[key] = {"direct": 0.0, "plan": 1.0}
-            if key == "next" and "image_portrait_fiction" in options:
-                result[key] = {code: self.old_scores.get(code, 0.0) for code in options}
+            if key.startswith("image_line"):
+                pick = "other" if self.aside and self.aside in questions[key][0] else "same"
+                result[key] = {code: float(code == pick) for code in options}
             if key == "image_answer":
                 pick = {"yes": "invent_appearance", "no": "other", "cancel": "cancel",
                         "status": "status", "unsure": "unclear",
@@ -73,9 +73,6 @@ class ImageChoiceContractTests(unittest.TestCase):
                                if self.scores is not None else {code: float(code == pick) for code in options})
             if key == "image_answer_relation":
                 pick = self.relation or ("other" if self.choice in ("no", "new") else "answering")
-                result[key] = {code: float(code == pick) for code in options}
-            if key == "replacement_request":
-                pick = next(code for code, value in options.items() if value == "现在换成画一只戴蓝围巾的猫")
                 result[key] = {code: float(code == pick) for code in options}
         return result
 
@@ -116,13 +113,12 @@ class ImageChoiceContractTests(unittest.TestCase):
         self.assert_one_original_image()
 
     def test_natural_appearance_delegation_is_not_ordinary_creative_delegation(self):
-        self.old_scores = {"image_delegate": .90, "image_portrait_fiction": .09, "silent": .01}
+        self.replay.harness.route = "image_delegate"
         self.ask()
         self.send("不发照片了，你来定他长什么样吧")
         self.assert_one_original_image()
 
     def test_noisy_room_does_not_erase_a_confirmed_question(self):
-        self.old_scores = {"image_portrait_fiction": 1.0}
         self.ask()
         for i in range(9):
             self.send("真人插话 " + str(i), sender="wxid_else")
@@ -130,13 +126,40 @@ class ImageChoiceContractTests(unittest.TestCase):
         self.assert_one_original_image()
 
     def test_mixed_reply_preserves_only_the_related_sentence(self):
-        self.old_scores = {"image_portrait_fiction": 1.0}
         self.ask()
         self.choice = "mixed"
-        self.mixed_excerpt = "长相你定，生鱼片要保留"
-        self.send(self.mixed_excerpt + "。对了老王，第二张配第一张的教程去哪找？")
+        self.aside = "老王"
+        self.send("长相你定，衣服改蓝色，生鱼片要保留。对了老王，第二张配第一张的教程去哪找？")
         self.assert_one_original_image()
+        self.assertIn("长相你定，衣服改蓝色，生鱼片要保留", self.replay.harness.draws[0][0])
         self.assertNotIn("老王", self.replay.harness.draws[0][0])
+
+    def test_revisions_keep_every_version_in_order_when_accepting_a_portrait(self):
+        self.ask(REQUEST + "，穿红衣服")
+        changes = "长相你定。衣服改成蓝色。刚才那句撤回，还是红色。再加一顶黄帽子。"
+        self.send(changes)
+        self.assert_one_original_image()
+        instruction, _ = self.replay.harness.draws[0]
+        self.assertIn(changes, instruction)
+        self.assertLess(instruction.index("穿红衣服"), instruction.index(changes))
+
+    def test_changes_while_waiting_for_a_photo_reach_the_drawing_in_order(self):
+        self.ask()
+        self.choice = "photo_later"
+        first = "先等照片，给他穿红衣服"
+        second = "照片再等等，撤回红衣服，换成蓝色"
+        final = "不等照片了，脸你定，再加一顶黄帽子"
+        self.send(first)
+        self.send("改成绿衣服", sender="wxid_bystander")
+        self.send(second)
+        self.assertEqual([], self.replay.harness.draws)
+        self.choice = "yes"
+        self.send(final)
+        self.assert_one_original_image()
+        instruction, _ = self.replay.harness.draws[0]
+        self.assertLess(instruction.index(first), instruction.index(second))
+        self.assertLess(instruction.index(second), instruction.index(final))
+        self.assertNotIn("绿衣服", instruction)
 
     def test_chat_to_someone_else_cannot_consent(self):
         self.ask()
@@ -186,7 +209,7 @@ class ImageChoiceContractTests(unittest.TestCase):
         self.send("长相你想一个吧")
         self.assert_one_original_image()
 
-    def test_uncertain_option_asks_once_and_the_second_question_can_be_quoted(self):
+    def ask_again(self):
         first = self.ask()
         self.scores = {"invent_appearance": .45, "await_photo": .40, "unclear": .10, "other": .05}
         self.send("脸我还没想好，要不要找张照片给你啊")
@@ -197,7 +220,19 @@ class ImageChoiceContractTests(unittest.TestCase):
         self.assertEqual([], self.replay.harness.draws)
         self.scores = None
         self.replay.ack(ticket=asks[1], number=waiting.OLD_NUMBER)
-        self.send_quoting("不等照片了，长相我交给你", asks[1], waiting.OLD_NUMBER)
+        return asks[1]
+
+    def test_uncertain_option_asks_once_and_the_second_question_can_be_quoted(self):
+        second = self.ask_again()
+        self.send_quoting("不等照片了，长相我交给你", second, waiting.OLD_NUMBER)
+        self.assert_one_original_image()
+
+    def test_second_question_quote_without_contextual_routing_requires_the_right_number(self):
+        second = self.ask_again()
+        self.f.plugin.contextual_routing = False
+        self.send_quoting("不等照片了，长相我交给你", second, "7500155465011111111")
+        self.assertEqual([], self.replay.harness.draws)
+        self.send_quoting("不等照片了，长相我交给你", second, waiting.OLD_NUMBER)
         self.assert_one_original_image()
 
     def test_uncertain_subject_does_not_disturb_unrelated_group_chat(self):
@@ -264,10 +299,33 @@ class ImageChoiceContractTests(unittest.TestCase):
     def test_explicit_current_cancellation_can_be_paired_with_an_immediate_new_image(self):
         self.ask()
         self.choice = "replace"
-        self.send("@a姐\u2005菜润蜂吃生鱼片那张先别画，现在换成画一只戴蓝围巾的猫")
+        request = "菜润蜂吃生鱼片那张先别画，现在换成画一只戴蓝围巾的猫"
+        self.send("@a姐\u2005" + request)
+        self.assertEqual([(request, ())], self.replay.harness.draws)
+
+    def test_new_drawing_can_come_before_the_cancellation(self):
+        self.ask()
+        self.choice = "replace"
+        request = "画一只蓝猫，戴黄帽子，原来那张生鱼片取消"
+        self.send("@a姐\u2005" + request)
+        self.assertEqual([(request, ())], self.replay.harness.draws)
+
+    def test_replacement_does_not_require_punctuation(self):
+        self.ask()
+        self.choice = "replace"
+        request = "原来那张生鱼片取消现在画一只蓝猫"
+        self.send("@a姐\u2005" + request)
+        self.assertEqual([(request, ())], self.replay.harness.draws)
+
+    def test_replacement_preserves_retractions_without_unrelated_chat(self):
+        self.ask()
+        self.choice = "replace"
+        self.aside = "快递"
+        self.send("@a姐\u2005原单取消。画蓝鲸。老王快递到了。换成猫。撤回上一句，还是蓝鲸。加一顶黄帽子。")
         self.assertEqual(1, len(self.replay.harness.draws))
-        self.assertIn("戴蓝围巾的猫", self.replay.harness.draws[0][0])
-        self.assertNotIn("菜润蜂", self.replay.harness.draws[0][0])
+        instruction, refs = self.replay.harness.draws[0]
+        self.assertEqual("原单取消。画蓝鲸。换成猫。撤回上一句，还是蓝鲸。加一顶黄帽子。", instruction.replace("\n", ""))
+        self.assertEqual((), refs)
 
     def test_same_lines_in_different_chat_or_old_quoter_do_not_own_the_task(self):
         ask = self.ask()
@@ -280,6 +338,7 @@ class ImageChoiceContractTests(unittest.TestCase):
 
     def test_long_mixed_reply_keeps_end_and_never_confuses_the_drawing_references(self):
         self.ask()
+        self.aside = "公司群"
         line = "老王你要的照片整理教程在公司群，我没带电脑。" * 12 + "a姐，菜润蜂长相你定，不用等照片了。"
         self.send(line)
         self.assert_one_original_image()

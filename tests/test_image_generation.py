@@ -94,10 +94,8 @@ class Backend:
 
     def send_text(self, room, text):
         self.texts.append((room, text))
-        if "可用的档案照" in text and "长相交给我" in text:
-            from wxbot_framework.messaging.message import IdentifiedSubmission
-            return IdentifiedSubmission("text", str(7700000000000000000 + len(self.texts)))
-        return True
+        from wxbot_framework.messaging.message import IdentifiedSubmission
+        return IdentifiedSubmission("text", str(7700000000000000000 + len(self.texts)))
 
     def send_at_text(self, room, text, members):
         return self.send_text(room, text)

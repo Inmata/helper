@@ -147,6 +147,22 @@ class ImageSubjectScope(unittest.TestCase):
         self.assertEqual(len(self.f.backend.images), len(examples))
         self.assertFalse(self.f.ctx._llm.plans)
 
+    def test_each_revision_of_the_same_commission_reaches_the_artist_in_order(self):
+        self.prior = "草图"
+        self.route = "silent"
+        changes = ["草图画蓝鲸", "草图换成猫", "草图撤回上一句，还是蓝鲸", "按草图画，加一顶黄帽子"]
+        for line in changes[:-1]:
+            self.send(line, at=False)
+        self.send("草图放个路灯", sender="wxid_bystander", at=False)
+        self.route = "create"
+        self.send(changes[-1])
+        self.assertEqual(1, len(self.draws))
+        prompt, refs = self.draws[0]
+        positions = [prompt.index(line) for line in changes]
+        self.assertEqual(sorted(positions), positions)
+        self.assertNotIn("路灯", prompt)
+        self.assertEqual((), refs)
+
     def test_ambiguous_then_explicit_correction_keeps_the_original_request(self):
         first = "生成一张鲶鱼照片"
         for i, (route, answer) in enumerate([("image_provide", "动物鲶鱼的照片 不要关联鲶鱼这个人"),

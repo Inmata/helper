@@ -192,10 +192,19 @@ class ImageWaitingTests(unittest.TestCase):
     def test_cancel_and_new_draw_do_not_leak_the_old_prompt(self):
         self.ask()
         self.harness.route = "image_replace"
-        self.submit(self.msg("先别画原来那张，另外画一只蓝色纸风筝", quoted=True))
-        self.assertEqual(1, len(self.f.backend.images))
-        self.assertIn("蓝色纸风筝", self.harness.draws[0][0])
-        self.assertNotIn("test", self.harness.draws[0][0])
+        request = "原来的鲸鱼取消，另外画一只蓝色纸风筝"
+        self.submit(self.msg(request, quoted=True))
+        self.assertEqual([(request, ())], self.harness.draws)
+
+    def test_new_request_alone_cannot_discard_a_waiting_description(self):
+        self.ask()
+        self.harness.route = "image_new"
+        self.submit(self.msg("@a姐\u2005再画只蓝猫"))
+        self.assertEqual([], self.harness.draws)
+        self.harness.route = "image_delegate"
+        self.submit(self.msg(CONTINUATION, quoted=True))
+        self.assertEqual(1, len(self.harness.draws))
+        self.assertIn("test", self.harness.draws[0][0])
 
     def test_unquoted_clear_continuation_by_owner(self):
         self.ask()

@@ -308,6 +308,17 @@ class ImageGenerationTests(unittest.TestCase):
                 self.assertEqual(self.backend.images, [])
                 self.assertEqual(sum(c["name"] == "generate_image" for c in self.server.calls), 1)
 
+    def test_interrupted_image_result_explains_the_failure_without_resubmitting(self):
+        self.server.errors = {"generation_result": "no image: unexpected EOF"}
+        self.plugin.on_message(self.message(), self.ctx)
+        self.wait_done()
+        reply = self.backend.texts[-1][1]
+        self.assertIn("中断", reply)
+        self.assertNotIn("审核", reply)
+        self.assertNotIn("EOF", reply)
+        self.assertEqual([], self.backend.images)
+        self.assertEqual(["generate_image", "generation_result"], [call["name"] for call in self.server.calls])
+
     def test_image_service_connection_timeout_is_silent(self):
         def timeout(*args, **kwargs):
             self.wait_for(lambda: bool(self.backend.texts))

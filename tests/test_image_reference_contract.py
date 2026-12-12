@@ -2,6 +2,8 @@
 from dataclasses import replace
 from datetime import timedelta
 import json
+from pathlib import Path
+import sys
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -220,6 +222,37 @@ class QuotedImageContracts(TestCase):
         self.picture(OTHER)
         self.ask("把这张我发的图调暖色", owner=A)
         self.assertEqual([{str(original)}], self.assets())
+
+    def test_long_native_quote_reaches_image_edit_with_the_original_and_named_portrait(self):
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "native"), *sys.path]):
+            from filehelper_service import ReceivedMediaMessageV5
+            from text_service import NativeTextService
+
+        original = self.picture(sender=A)
+        self.picture(OTHER)
+        portrait = self.f.portrait(self.f.knowledge.entity(ROOM, "小岚", aliases=["小蓝"], pinned=True))
+        self.case.portrait_roles.update({"小蓝": "portrait", "小岚": "portrait"})
+        service = NativeTextService(pid=123)
+        service.router.set_account(BOT)
+        payload = (
+            f"{A}:\n<msg><appmsg><type>57</type><title>@a姐 把这张图的脸换成小蓝</title>"
+            f"<refermsg><type>3</type><svrid>{BASE}</svrid><fromusr>{ROOM}</fromusr><chatusr>{A}</chatusr>"
+            f'<content>&lt;msg&gt;&lt;img md5="{DIGEST}" description="{"x" * 9000}"/&gt;&lt;/msg&gt;</content>'
+            "</refermsg></appmsg></msg>"
+        ).encode()
+        message = ReceivedMediaMessageV5(type=49, sequence=self.sequence_next(), sender=ROOM.encode(),
+                                         receiver=BOT.encode(), native_message_id=7483257944120083321,
+                                         mention_source=f"<msgsource><atuserlist>{BOT}</atuserlist></msgsource>".encode(),
+                                         payload_size=len(payload))
+        message.payload[:len(payload)] = payload
+        data = service._map_message(message)
+        self.assertIsNotNone(data)
+        request = Message.from_native(11046, data, self.f.backend.session_id)
+        self.case.ingress.submit(request)
+        self.f.wait_done()
+        self.assertTrue(self.f.members.message_id(request))
+        self.assertEqual([{str(original), str(portrait)}], self.assets())
+        self.assertEqual(1, len(self.f.backend.images))
 
     def test_a_new_generation_does_not_reuse_the_same_number_from_cleared_history(self):
         self.picture()

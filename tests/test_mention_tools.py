@@ -200,6 +200,21 @@ class QuoteParsingTests(unittest.TestCase):
                          {"ref_type": "3", "svrid": "1234567890123", "image_md5": MD5})
         self.assertFalse(any(AESKEY in line or "cdn/mid" in line for line in logs.output))
 
+    def test_broken_quote_is_traceable_without_logging_the_card(self):
+        with patch.object(sys, "path", [str(NATIVE), *sys.path]):
+            from filehelper_service import ReceivedTextMessage
+            from text_service import NativeTextService
+        service = NativeTextService(pid=123)
+        service.router.set_account(ROBOT)
+        body = SENDER + ":\n" + self.quote_xml().removesuffix("</msg>")
+        message = ReceivedTextMessage(type=49, sequence=42, sender=ROOM.encode(), receiver=ROBOT.encode(),
+                                      text=body.encode())
+        with self.assertLogs("NativeText", "WARNING") as logs:
+            self.assertIsNone(service._map_message(message))
+        self.assertIn("序号=42", logs.output[0])
+        self.assertIn(f"字符数={len(body)}", logs.output[0])
+        self.assertFalse(any(value in repr(logs.output) for value in (AESKEY, "cdn/mid", SENDER, "这是啥")))
+
 
 class NativeIndexTests(unittest.TestCase):
     def setUp(self):

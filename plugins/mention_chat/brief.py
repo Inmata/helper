@@ -232,7 +232,7 @@ def read(scene,judge):
             if pick=='same' and prob>=.70:mats.append((i,t))
         source_kind,sk,_=top(v,'source')
     except (ValueError,KeyError,IndexError,TypeError,AttributeError,OSError,RuntimeError):
-        return ret('paused' if exp else 'silent',why='decision unavailable')
+        return ret('paused' if exp and not scene.human_at else 'silent',why='decision unavailable')
     if agreement:
         kind,grant,partner,extra,bot=agreement
         if kind=='uninvited':return ret('silent',why='answer requested from a different person')

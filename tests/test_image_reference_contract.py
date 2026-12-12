@@ -238,6 +238,14 @@ class QuotedImageContracts(TestCase):
         self.assertEqual(len(self.f.backend.texts), 1)
         self.assertFalse(self.assets())
 
+    def test_quoted_bot_but_at_other_human_never_sends_even_on_decision_outage(self):
+        self.confirmed_bot_words()
+        with patch.object(self.f.ctx._jev, "choices", side_effect=RuntimeError("offline decision unavailable")) as vote:
+            self.native_quote("@小周 你看懂 A姐说的那个标志了吗", owner=BOT, ref_type=1, mentioned="wxid_zhou")
+        self.assertTrue(vote.called)
+        self.assertFalse(self.f.backend.texts)
+        self.assertFalse(self.assets())
+
     def test_quoted_bot_can_still_be_told_not_to_answer(self):
         self.confirmed_bot_words()
         self.route = "silent"
